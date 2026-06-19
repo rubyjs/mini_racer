@@ -7,6 +7,7 @@
 #include <pthread.h>
 #include <unistd.h>
 #include <errno.h>
+#include <time.h>
 #include <math.h>
 
 #include "ruby.h"
@@ -177,6 +178,7 @@ static const rb_data_type_t snapshot_type = {
 static VALUE mini_racer_error;
 static VALUE platform_init_error;
 static VALUE context_disposed_error;
+static VALUE pause_timeout_error;
 static VALUE parse_error;
 static VALUE memory_error;
 static VALUE script_error;
@@ -206,6 +208,174 @@ static void ensure_engine_loaded(void)
 {
     if (!atomic_load_explicit(&engine_loaded, memory_order_acquire))
         rb_raise(mini_racer_error, "MiniRacer V8 engine is not loaded");
+}
+
+#ifndef __APPLE__
+#define MINI_RACER_PAUSE_CLOCK CLOCK_MONOTONIC
+#else
+#define MINI_RACER_PAUSE_CLOCK CLOCK_REALTIME
+#endif
+
+#define MINI_RACER_MAX_PAUSE_TIMEOUT (10.0 * 365.0 * 24.0 * 60.0 * 60.0)
+
+// Number of operations this native thread is inside of. Only the outermost one
+// has to pass the pause gate: a callback must be able to use MiniRacer during a
+// pause, or the operation that called it never ends.
+static __thread int mini_racer_operation_depth;
+
+static struct
+{
+    pthread_mutex_t mtx; // protects everything except |pid|
+    pthread_cond_t cv;
+    int pending;         // number of pauses that wait for operations to end
+    int held;            // number of pauses in effect, until MiniRacer.resume
+    int active;          // number of threads that are inside an operation
+    atomic_long pid;     // to detect forks; only changes with the GVL held
+} pause_state = {
+    .mtx = PTHREAD_MUTEX_INITIALIZER,
+};
+
+struct mini_racer_gate_wait
+{
+    atomic_int interrupted;
+    int ends_others, entered;
+};
+
+struct mini_racer_pause_wait
+{
+    atomic_int interrupted;
+    int timed, active, result;
+    struct timespec deadline;
+};
+
+static void mini_racer_pause_state_init(int reset_mutex)
+{
+    pthread_condattr_t cattr;
+
+    if (reset_mutex) {
+        // Forked children inherit the bytes of parent pthread mutexes/conds,
+        // but not the parent threads that may have owned or waited on them.
+        // POSIX is not kind to reinitializing an already-initialized object;
+        // this mirrors Ruby's pragmatic atfork approach and avoids touching
+        // parent-owned synchronization state in the child.
+        pthread_mutex_init(&pause_state.mtx, NULL);
+    }
+    pthread_condattr_init(&cattr);
+#ifndef __APPLE__
+    pthread_condattr_setclock(&cattr, MINI_RACER_PAUSE_CLOCK);
+#endif
+    pthread_cond_init(&pause_state.cv, &cattr);
+    pthread_condattr_destroy(&cattr);
+    pause_state.pending = 0;
+    pause_state.held = 0;
+    pause_state.active = 0;
+    atomic_store(&pause_state.pid, (long)getpid());
+    mini_racer_operation_depth = 0;
+}
+
+static int mini_racer_pause_state_inherited(void)
+{
+    return atomic_load(&pause_state.pid) != (long)getpid();
+}
+
+// called with GVL held, so that only one thread does this
+static void mini_racer_pause_recover_after_fork(void)
+{
+    if (mini_racer_pause_state_inherited())
+        mini_racer_pause_state_init(1);
+}
+
+static void mini_racer_pause_wakeup_all(void)
+{
+    pthread_mutex_lock(&pause_state.mtx);
+    pthread_cond_broadcast(&pause_state.cv);
+    pthread_mutex_unlock(&pause_state.mtx);
+}
+
+// Waits while MiniRacer is paused. |ends_others| is for operations that make
+// other ones end: a pause that still waits for those must not block them.
+// Returns EINTR, without having entered, if it has to wait and |interrupted| is
+// set. Whoever sets that has to call mini_racer_pause_wakeup_all next.
+static int mini_racer_operation_enter_nogvl(atomic_int *interrupted, int ends_others)
+{
+    int r;
+
+    if (mini_racer_operation_depth > 0) {
+        mini_racer_operation_depth++;
+        return 0;
+    }
+    r = 0;
+    pthread_mutex_lock(&pause_state.mtx);
+    while (!r && (pause_state.held || (pause_state.pending && !ends_others))) {
+        if (atomic_load(interrupted))
+            r = EINTR;
+        else
+            pthread_cond_wait(&pause_state.cv, &pause_state.mtx);
+    }
+    if (!r) {
+        pause_state.active++;
+        mini_racer_operation_depth = 1;
+    }
+    pthread_mutex_unlock(&pause_state.mtx);
+    return r;
+}
+
+static void *mini_racer_gate_wait_nogvl(void *arg)
+{
+    struct mini_racer_gate_wait *w;
+
+    w = arg;
+    w->entered = !mini_racer_operation_enter_nogvl(&w->interrupted, w->ends_others);
+    return NULL;
+}
+
+static void mini_racer_gate_wait_ubf(void *arg)
+{
+    struct mini_racer_gate_wait *w;
+
+    w = arg;
+    atomic_store(&w->interrupted, 1);
+    mini_racer_pause_wakeup_all();
+}
+
+// Called with GVL held. Only raises exceptions if it did not enter, so there's
+// nothing to undo then. After it returns, call mini_racer_operation_leave from
+// the same native thread, no matter what happens in between.
+static void mini_racer_operation_enter(int ends_others)
+{
+    struct mini_racer_gate_wait w;
+
+    mini_racer_pause_recover_after_fork();
+    w.ends_others = ends_others;
+    w.entered = 0;
+    atomic_init(&w.interrupted, 1); // don't wait, this still holds the GVL
+    mini_racer_gate_wait_nogvl(&w);
+    while (!w.entered) {
+        rb_thread_check_ints(); // see also rendezvous_no_des_body
+        atomic_store(&w.interrupted, 0);
+        rb_nogvl(mini_racer_gate_wait_nogvl, &w, mini_racer_gate_wait_ubf, &w,
+                 RB_NOGVL_INTR_FAIL);
+    }
+}
+
+static void mini_racer_operation_leave(void)
+{
+    // a child forked from a callback isn't in the operation that called it
+    if (mini_racer_pause_state_inherited())
+        return;
+    if (mini_racer_operation_depth == 0 || --mini_racer_operation_depth > 0)
+        return;
+    pthread_mutex_lock(&pause_state.mtx);
+    if (--pause_state.active == 0)
+        pthread_cond_broadcast(&pause_state.cv);
+    pthread_mutex_unlock(&pause_state.mtx);
+}
+
+static VALUE mini_racer_operation_leave_ensure(VALUE arg)
+{
+    (void)arg;
+    mini_racer_operation_leave();
+    return Qnil;
 }
 
 // arg == &(struct rendezvous_nogvl){...}
@@ -1304,6 +1474,7 @@ static void rendezvous_release(struct rendezvous_nogvl *a)
     c->depth--;
     a->has_rr_mtx = 0;
     pthread_mutex_unlock(&c->rr_mtx);
+    mini_racer_operation_leave();
 }
 
 static inline void *rendezvous_nogvl(void *arg)
@@ -1315,6 +1486,8 @@ static inline void *rendezvous_nogvl(void *arg)
     a = arg;
     c = a->context;
     if (!a->started) {
+        if ((r = mini_racer_operation_enter_nogvl(&a->interrupted, 0)))
+            return (void *)(intptr_t)r;
         pthread_mutex_lock(&c->rr_mtx);
         a->has_rr_mtx = 1;
         if (c->depth > 0 && c->depth%50 == 0) { // TODO stop steep recursion
@@ -1402,6 +1575,7 @@ static void rendezvous_ubf(void *arg)
     atomic_store(&a->interrupted, 1);
     pthread_cond_broadcast(&c->cv);
     pthread_mutex_unlock(&c->mtx);
+    mini_racer_pause_wakeup_all(); // it can also be waiting for the pause to end
 }
 
 static void *rendezvous_cancel_nogvl(void *arg)
@@ -1514,6 +1688,7 @@ static void rendezvous_no_des(Context *c, Buf *req, Buf *res)
         buf_reset(req);
         goto fail;
     }
+    mini_racer_pause_recover_after_fork();
     a.context = c;
     a.req = req;
     a.res = res;
@@ -1872,17 +2047,13 @@ static void *context_dispose_do(void *arg)
     return NULL;
 }
 
-static VALUE context_dispose(VALUE self)
+static VALUE context_dispose_body(VALUE arg)
 {
     Context *c;
     void *p;
     int r;
 
-    TypedData_Get_Struct(self, Context, &context_type, c);
-    if (!c->initialized) {
-        atomic_store(&c->quit, 1);
-        return Qnil;
-    }
+    c = (void *)arg;
     if (single_threaded && (r = single_threaded_recover_after_fork(c)))
         goto fail;
     // no unblock function: it already stops v8, so it doesn't wait for long
@@ -1893,6 +2064,21 @@ static VALUE context_dispose(VALUE self)
 fail:
     rb_raise(runtime_error, "context dispose: %s", strerror(r));
     return Qnil; // pacify compiler
+}
+
+static VALUE context_dispose(VALUE self)
+{
+    Context *c;
+
+    TypedData_Get_Struct(self, Context, &context_type, c);
+    if (!c->initialized) {
+        atomic_store(&c->quit, 1);
+        return Qnil;
+    }
+    mini_racer_operation_enter(1);
+    rb_ensure(context_dispose_body, (VALUE)c, mini_racer_operation_leave_ensure, Qnil);
+    RB_GC_GUARD(self); // other threads can run the gc while this one waits
+    return Qnil;
 }
 
 static VALUE context_stop(VALUE self)
@@ -2181,8 +2367,166 @@ fail:
     rb_raise(platform_init_error, "platform already initialized");
 }
 
-static VALUE context_initialize(int argc, VALUE *argv, VALUE self)
+static struct timespec mini_racer_pause_deadline(double timeout)
 {
+    struct timespec t;
+    double seconds;
+
+    clock_gettime(MINI_RACER_PAUSE_CLOCK, &t);
+    t.tv_nsec += (long)(modf(timeout, &seconds) * 1e9);
+    t.tv_sec += (time_t)seconds;
+    if (t.tv_nsec >= 1000000000L) {
+        t.tv_nsec -= 1000000000L;
+        t.tv_sec++;
+    }
+    return t;
+}
+
+static void *mini_racer_pause_nogvl(void *arg)
+{
+    struct mini_racer_pause_wait *w;
+    int r;
+
+    w = arg;
+    r = 0;
+    pthread_mutex_lock(&pause_state.mtx);
+    pause_state.pending++;
+    while (!r && pause_state.active > 0) {
+        if (atomic_load(&w->interrupted))
+            r = EINTR;
+        else if (w->timed)
+            r = pthread_cond_timedwait(&pause_state.cv, &pause_state.mtx, &w->deadline);
+        else
+            r = pthread_cond_wait(&pause_state.cv, &pause_state.mtx);
+    }
+    pause_state.pending--;
+    w->active = pause_state.active;
+    if (w->active) {
+        pthread_cond_broadcast(&pause_state.cv); // gave up
+    } else {
+        pause_state.held++;
+        r = 0; // the last operation can end just in time
+    }
+    pthread_mutex_unlock(&pause_state.mtx);
+    w->result = r;
+    return NULL;
+}
+
+static void mini_racer_pause_ubf(void *arg)
+{
+    struct mini_racer_pause_wait *w;
+
+    w = arg;
+    atomic_store(&w->interrupted, 1);
+    mini_racer_pause_wakeup_all();
+}
+
+static double mini_racer_parse_pause_timeout(int argc, VALUE *argv, int *timed)
+{
+    VALUE kwargs, vals[1];
+    ID keys[1];
+    double timeout;
+
+    rb_scan_args(argc, argv, ":", &kwargs);
+    *timed = 0;
+    if (NIL_P(kwargs))
+        return 0;
+    keys[0] = rb_intern("timeout");
+    rb_get_kwargs(kwargs, keys, 0, 1, vals);
+    if (vals[0] == Qundef || NIL_P(vals[0]))
+        return 0;
+    if (!RTEST(rb_obj_is_kind_of(vals[0], rb_cNumeric)))
+        rb_raise(rb_eArgError, "timeout must be a number");
+    timeout = NUM2DBL(vals[0]);
+    if (!isfinite(timeout) || timeout < 0 || timeout > MINI_RACER_MAX_PAUSE_TIMEOUT)
+        rb_raise(rb_eArgError, "timeout must be a finite number between 0 and 10 years");
+    *timed = 1;
+    return timeout;
+}
+
+// returns 0 if there is no pause to end
+static int mini_racer_pause_end(void)
+{
+    int paused;
+
+    if (mini_racer_pause_state_inherited()) {
+        mini_racer_pause_state_init(1); // ends all pauses that the child inherited
+        return 1;
+    }
+    pthread_mutex_lock(&pause_state.mtx);
+    paused = pause_state.held > 0;
+    if (paused && --pause_state.held == 0)
+        pthread_cond_broadcast(&pause_state.cv);
+    pthread_mutex_unlock(&pause_state.mtx);
+    return paused;
+}
+
+static VALUE mini_racer_resume(VALUE self)
+{
+    (void)self;
+    if (!mini_racer_pause_end())
+        rb_raise(runtime_error, "MiniRacer.resume called without a matching pause");
+    return Qnil;
+}
+
+static VALUE mini_racer_pause_yield(VALUE arg)
+{
+    (void)arg;
+    return rb_yield(Qnil);
+}
+
+static VALUE mini_racer_pause_ensure(VALUE arg)
+{
+    (void)arg;
+    mini_racer_pause_end(); // the block can have called MiniRacer.resume
+    return Qnil;
+}
+
+static VALUE mini_racer_pause(int argc, VALUE *argv, VALUE self)
+{
+    struct mini_racer_pause_wait w;
+    double timeout;
+
+    (void)self;
+    mini_racer_pause_recover_after_fork();
+    if (mini_racer_operation_depth > 0)
+        rb_raise(runtime_error, "cannot pause MiniRacer from inside an active MiniRacer operation");
+
+    timeout = mini_racer_parse_pause_timeout(argc, argv, &w.timed);
+    if (w.timed)
+        w.deadline = mini_racer_pause_deadline(timeout);
+    for (;;) {
+        atomic_init(&w.interrupted, 0);
+        w.active = 0;
+        w.result = EINTR; // rb_nogvl doesn't call us if an interrupt is pending
+        // RB_NOGVL_INTR_FAIL because rb_nogvl must not raise an exception after
+        // the pause began: nobody would end it.
+        rb_nogvl(mini_racer_pause_nogvl, &w, mini_racer_pause_ubf, &w,
+                 RB_NOGVL_INTR_FAIL);
+        if (w.result != EINTR)
+            break;
+        rb_thread_check_ints(); // see also rendezvous_no_des_body
+    }
+    if (w.result == ETIMEDOUT)
+        rb_raise(pause_timeout_error, "MiniRacer.pause timed out waiting for %d active operation%s",
+                 w.active, w.active == 1 ? "" : "s");
+    if (w.result)
+        rb_raise(runtime_error, "MiniRacer.pause: %s", strerror(w.result));
+    if (rb_block_given_p())
+        return rb_ensure(mini_racer_pause_yield, Qnil, mini_racer_pause_ensure, Qnil);
+    return Qtrue;
+}
+
+struct context_initialize_args
+{
+    int argc;
+    VALUE *argv;
+    VALUE self;
+};
+
+static VALUE context_initialize_body(VALUE arg)
+{
+    struct context_initialize_args *args;
     VALUE kwargs, a, k, v;
     pthread_attr_t attr;
     const char *cause;
@@ -2192,12 +2536,13 @@ static VALUE context_initialize(int argc, VALUE *argv, VALUE self)
     char *s;
     int r;
 
-    TypedData_Get_Struct(self, Context, &context_type, c);
+    args = (void *)arg;
+    TypedData_Get_Struct(args->self, Context, &context_type, c);
     if (c->initialized)
         rb_raise(mini_racer_error, "context already initialized");
     if (atomic_load(&c->quit))
         rb_raise(context_disposed_error, "disposed context");
-    rb_scan_args(argc, argv, ":", &kwargs);
+    rb_scan_args(args->argc, args->argv, ":", &kwargs);
     if (NIL_P(kwargs))
         goto init;
     a = rb_ary_new();
@@ -2266,6 +2611,18 @@ init:
 fail:
     rb_raise(runtime_error, "Context.initialize: %s: %s", cause, strerror(r));
     return Qnil; // pacify compiler
+}
+
+static VALUE context_initialize(int argc, VALUE *argv, VALUE self)
+{
+    struct context_initialize_args args;
+
+    args.argc = argc;
+    args.argv = argv;
+    args.self = self;
+    mini_racer_operation_enter(0);
+    return rb_ensure(context_initialize_body, (VALUE)&args,
+                     mini_racer_operation_leave_ensure, Qnil);
 }
 
 static VALUE snapshot_alloc(VALUE klass)
@@ -2601,12 +2958,17 @@ void Init_mini_racer_extension(void)
                   load_encodings, Qnil);
 
     m = rb_define_module("MiniRacer");
+    mini_racer_pause_state_init(0);
     rb_define_private_method(rb_singleton_class(m), "__load_engine", mini_racer_load_engine, 3);
 
     c = mini_racer_error = rb_define_class_under(m, "Error", rb_eStandardError);
     snapshot_error = rb_define_class_under(m, "SnapshotError", c);
     platform_init_error = rb_define_class_under(m, "PlatformAlreadyInitialized", c);
     context_disposed_error = rb_define_class_under(m, "ContextDisposedError", c);
+    pause_timeout_error = rb_define_class_under(m, "PauseTimeoutError", c);
+
+    rb_define_singleton_method(m, "pause", mini_racer_pause, -1);
+    rb_define_singleton_method(m, "resume", mini_racer_resume, 0);
 
     c = rb_define_class_under(m, "EvalError", c);
     parse_error = rb_define_class_under(m, "ParseError", c);

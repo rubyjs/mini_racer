@@ -144,6 +144,447 @@ class MiniRacerTest < Minitest::Test
     refute_nil ::MiniRacer::VERSION
   end
 
+  def test_pause_blocks_new_operations_until_resume
+    unless MiniRacer.respond_to?(:pause)
+      skip "MiniRacer.pause is only implemented for CRuby"
+    end
+
+    context = MiniRacer::Context.new
+    paused = false
+    result = Queue.new
+    thread = nil
+
+    MiniRacer.pause(timeout: 1)
+    paused = true
+    thread = Thread.new { result << context.eval("1 + 1") }
+    sleep 0.1
+
+    assert thread.alive?, "eval should wait while MiniRacer is paused"
+    assert result.empty?, "eval should not finish while MiniRacer is paused"
+
+    MiniRacer.resume
+    paused = false
+
+    assert_equal 2, result.pop
+    assert thread.join(3), "eval did not finish after MiniRacer.resume"
+  ensure
+    begin
+      MiniRacer.resume if paused
+    rescue StandardError
+      nil
+    end
+    thread&.kill if thread&.alive?
+    thread&.join
+  end
+
+  def test_pause_times_out_while_operation_is_active
+    unless MiniRacer.respond_to?(:pause)
+      skip "MiniRacer.pause is only implemented for CRuby"
+    end
+
+    started_r, started_w = IO.pipe
+    release_r, release_w = IO.pipe
+    context = MiniRacer::Context.new
+    context.attach(
+      "block",
+      proc do
+        started_w.write("x")
+        started_w.flush
+        release_r.read(1)
+        42
+      end
+    )
+
+    worker = Thread.new { context.eval("block()") }
+    started_r.read(1)
+
+    paused = false
+    begin
+      MiniRacer.pause(timeout: 0.05)
+      paused = true
+      flunk "MiniRacer.pause should time out while an operation is active"
+    rescue MiniRacer::PauseTimeoutError
+      # expected
+    ensure
+      begin
+        MiniRacer.resume if paused
+      rescue StandardError
+        nil
+      end
+    end
+
+    release_w.write("x")
+    release_w.flush
+    assert worker.join(3), "active eval did not finish"
+    assert_equal 2, context.eval("1 + 1")
+  ensure
+    begin
+      release_w&.write("x")
+    rescue StandardError
+      nil
+    end
+    worker&.kill if worker&.alive?
+    worker&.join
+    [started_r, started_w, release_r, release_w].each do |io|
+      begin
+        io&.close
+      rescue StandardError
+        nil
+      end
+    end
+  end
+
+  def test_pause_block_resumes_after_exception
+    unless MiniRacer.respond_to?(:pause)
+      skip "MiniRacer.pause is only implemented for CRuby"
+    end
+
+    assert_raises(::RuntimeError) do
+      MiniRacer.pause(timeout: 1) { raise "boom" }
+    end
+
+    assert_equal 2, MiniRacer::Context.new.eval("1 + 1")
+  end
+
+  def test_pause_allows_reentrant_callback_work_to_drain
+    unless MiniRacer.respond_to?(:pause)
+      skip "MiniRacer.pause is only implemented for CRuby"
+    end
+
+    started_r, started_w = IO.pipe
+    release_r, release_w = IO.pipe
+    context = MiniRacer::Context.new
+    context.attach(
+      "reenter",
+      proc do
+        started_w.write("x")
+        started_w.flush
+        release_r.read(1)
+        context.eval("20 + 22")
+      end
+    )
+
+    worker = Thread.new { context.eval("reenter()") }
+    started_r.read(1)
+
+    paused = false
+    pause_thread =
+      Thread.new do
+        MiniRacer.pause(timeout: 1)
+        paused = true
+      end
+
+    sleep 0.1
+    release_w.write("x")
+    release_w.flush
+
+    assert pause_thread.join(3),
+           "pause did not wait for reentrant callback work to drain"
+    assert worker.join(3), "eval did not finish"
+    assert_equal 42, worker.value
+  ensure
+    begin
+      MiniRacer.resume if paused
+    rescue StandardError
+      nil
+    end
+    begin
+      release_w&.write("x")
+    rescue StandardError
+      nil
+    end
+    worker&.kill if worker&.alive?
+    pause_thread&.kill if pause_thread&.alive?
+    worker&.join
+    pause_thread&.join
+    [started_r, started_w, release_r, release_w].each do |io|
+      begin
+        io&.close
+      rescue StandardError
+        nil
+      end
+    end
+  end
+
+  def test_pause_block_preserves_original_exception_if_block_resumes
+    unless MiniRacer.respond_to?(:pause)
+      skip "MiniRacer.pause is only implemented for CRuby"
+    end
+
+    error =
+      assert_raises(::RuntimeError) do
+        MiniRacer.pause(timeout: 1) do
+          MiniRacer.resume
+          raise "original"
+        end
+      end
+    assert_equal "original", error.message
+  end
+
+  def test_pause_is_nested_until_all_resumes_run
+    thread = nil
+    paused = 0
+
+    unless MiniRacer.respond_to?(:pause)
+      skip "MiniRacer.pause is only implemented for CRuby"
+    end
+
+    context = MiniRacer::Context.new
+    result = Queue.new
+
+    MiniRacer.pause(timeout: 1)
+    paused += 1
+    MiniRacer.pause(timeout: 1)
+    paused += 1
+
+    thread = Thread.new { result << context.eval("20 + 22") }
+    sleep 0.1
+    assert thread.alive?, "eval should wait while nested pause is held"
+
+    MiniRacer.resume
+    paused -= 1
+    sleep 0.1
+    assert thread.alive?, "eval should still wait until the outer pause resumes"
+
+    MiniRacer.resume
+    paused -= 1
+    assert_equal 42, result.pop
+    assert thread.join(3), "eval did not finish after outer resume"
+  ensure
+    paused.times do
+      begin
+        MiniRacer.resume
+      rescue StandardError
+        nil
+      end
+    end
+    thread&.kill if thread&.alive?
+    thread&.join
+  end
+
+  def test_pause_after_operations_nested_in_callbacks
+    unless MiniRacer.respond_to?(:pause)
+      skip "MiniRacer.pause is only implemented for CRuby"
+    end
+
+    context = MiniRacer::Context.new
+    context.attach(
+      "nested",
+      proc do
+        other = MiniRacer::Context.new
+        assert_raises(MiniRacer::RuntimeError) do
+          MiniRacer::Context.new(bad: 1)
+        end
+        result = other.eval("20 + 22")
+        other.dispose
+        result
+      end
+    )
+    assert_equal 42, context.eval("nested()")
+
+    # raises if one of the operations is still counted as active
+    assert MiniRacer.pause(timeout: 1) { true }
+  end
+
+  def test_pause_after_operations_that_end_early
+    unless MiniRacer.respond_to?(:pause)
+      skip "MiniRacer.pause is only implemented for CRuby"
+    end
+    require "timeout"
+
+    context = MiniRacer::Context.new
+    context.attach("jump", proc { throw :done, 42 })
+    context.attach("kill", proc { Thread.current.kill })
+    context.attach("fail", proc { raise ArgumentError, "boom" })
+    context.attach("dispose", proc { context.dispose })
+
+    assert_equal 42, catch(:done) { context.eval("jump()") }
+    assert Thread.new { context.eval("kill()") }.join(5)
+    assert_raises(ArgumentError) { context.eval("fail()") }
+    assert_raises(MiniRacer::RuntimeError) { context.eval("dispose()") }
+    assert_raises(Timeout::Error) do
+      Timeout.timeout(0.05) { context.eval("while (true) {}") }
+    end
+    context.dispose
+    assert_raises(MiniRacer::ContextDisposedError) { context.eval("1") }
+
+    assert MiniRacer.pause(timeout: 1) { true }
+  end
+
+  def test_interrupted_pause_is_rolled_back
+    skip "MiniRacer.pause is CRuby-specific" unless RUBY_ENGINE == "ruby"
+
+    assert_ruby_script <<~'RUBY'
+      require "timeout"
+
+      release = Queue.new
+      started = Queue.new
+      busy = MiniRacer::Context.new
+      busy.attach("block", proc { started << 1; release.pop })
+      worker = Thread.new { busy.eval("block()") }
+      started.pop
+
+      begin
+        Timeout.timeout(0.05) { MiniRacer.pause }
+        raise "pause did not wait"
+      rescue Timeout::Error
+      end
+
+      result = Timeout.timeout(5) { MiniRacer::Context.new.eval("1 + 1") }
+      raise "bad eval" unless result == 2
+      release << 42
+      raise "bad worker" unless worker.value == 42
+
+      # an interrupt that arrives together with the pause must not leak it either
+      200.times do |i|
+        begin
+          Timeout.timeout(0.0001 * (i % 5 + 1)) { loop { MiniRacer.pause {} } }
+        rescue Timeout::Error
+        end
+      end
+      Timeout.timeout(5) { MiniRacer::Context.new.eval("1 + 1") }
+    RUBY
+  end
+
+  def test_signal_handler_does_not_end_the_wait_for_a_pause
+    skip "Signal/UBF behavior is CRuby-specific" unless RUBY_ENGINE == "ruby"
+
+    assert_ruby_script <<~'RUBY'
+      handled = 0
+      Signal.trap("USR1") { handled += 1 }
+      signal = proc do
+        seen = handled
+        sleep 0.05
+        Process.kill("USR1", Process.pid)
+        sleep 0.005 until handled > seen
+      end
+
+      # MiniRacer.pause, while it waits for an operation
+      release = Queue.new
+      started = Queue.new
+      busy = MiniRacer::Context.new
+      busy.attach("block", proc { started << 1; release.pop })
+      worker = Thread.new { busy.eval("block()") }
+      started.pop
+      sender = Thread.new { signal.call; release << 42 }
+      MiniRacer.pause(timeout: 10)
+      raise "handler did not run" unless handled == 1
+      raise "bad worker" unless worker.value == 42
+      MiniRacer.resume
+      sender.join
+
+      # operations, while they wait for the end of a pause
+      context = MiniRacer::Context.new
+      operations = [
+        proc { context.eval("1 + 1") == 2 },
+        proc { MiniRacer::Context.new.eval("1 + 1") == 2 },
+        proc { context.dispose.nil? }
+      ]
+      operations.each_with_index do |operation, i|
+        MiniRacer.pause
+        sender = Thread.new { signal.call; MiniRacer.resume }
+        raise "operation #{i} failed" unless operation.call
+        raise "handler did not run" unless handled == i + 2
+        sender.join
+      end
+    RUBY
+  end
+
+  def test_timeout_ends_the_wait_for_a_pause
+    skip "MiniRacer.pause is CRuby-specific" unless RUBY_ENGINE == "ruby"
+
+    assert_ruby_script <<~'RUBY'
+      require "timeout"
+
+      context = MiniRacer::Context.new
+      operations = [
+        proc { context.eval("1 + 1") },
+        proc { MiniRacer::Context.new },
+        proc { MiniRacer::Snapshot.new },
+        proc { context.dispose }
+      ]
+      MiniRacer.pause do
+        operations.each_with_index do |operation, i|
+          begin
+            Timeout.timeout(0.05, &operation)
+            raise "operation #{i} did not wait"
+          rescue Timeout::Error
+          end
+        end
+      end
+
+      raise "context is unusable" unless context.eval("1 + 1") == 2
+      MiniRacer.pause(timeout: 1) {}
+    RUBY
+  end
+
+  def test_dispose_stops_the_script_that_a_pause_waits_for
+    unless MiniRacer.respond_to?(:pause)
+      skip "MiniRacer.pause is only implemented for CRuby"
+    end
+
+    started = Queue.new
+    context = MiniRacer::Context.new
+    context.attach("started", proc { started << true })
+    worker =
+      Thread.new do
+        context.eval("started(); while (true) {}")
+      rescue MiniRacer::Error => e
+        e
+      end
+    started.pop
+
+    pauser = Thread.new { MiniRacer.pause(timeout: 10) { true } }
+    sleep 0.1
+    assert pauser.alive?, "pause did not wait for the script"
+
+    disposer = Thread.new { context.dispose }
+    assert pauser.join(5), "dispose and pause wait for each other"
+    assert pauser.value
+    assert disposer.join(5)
+    assert_kind_of MiniRacer::Error, worker.value
+    assert_raises(MiniRacer::ContextDisposedError) { context.eval("1") }
+  end
+
+  def test_resume_without_pause_raises
+    unless MiniRacer.respond_to?(:pause)
+      skip "MiniRacer.pause is only implemented for CRuby"
+    end
+
+    assert_raises(MiniRacer::RuntimeError) { MiniRacer.resume }
+  end
+
+  def test_pause_rejects_invalid_timeout
+    unless MiniRacer.respond_to?(:pause)
+      skip "MiniRacer.pause is only implemented for CRuby"
+    end
+
+    assert_raises(ArgumentError) { MiniRacer.pause(timeout: -1) }
+    assert_raises(ArgumentError) { MiniRacer.pause(timeout: Float::NAN) }
+    assert_raises(ArgumentError) { MiniRacer.pause(timeout: Float::INFINITY) }
+    assert_raises(ArgumentError) { MiniRacer.pause(timeout: "5") }
+    assert_raises(ArgumentError) { MiniRacer.pause(timeout: 1e300) }
+  end
+
+  def test_fork_hooks_reject_invalid_timeout
+    unless MiniRacer.respond_to?(:install_fork_hooks!) &&
+             Process.respond_to?(:_fork, true)
+      skip "MiniRacer.install_fork_hooks! is only implemented for CRuby"
+    end
+
+    assert_raises(ArgumentError) { MiniRacer.install_fork_hooks!(timeout: -1) }
+    assert_raises(ArgumentError) do
+      MiniRacer.install_fork_hooks!(timeout: Float::NAN)
+    end
+    assert_raises(ArgumentError) do
+      MiniRacer.install_fork_hooks!(timeout: Float::INFINITY)
+    end
+    assert_raises(ArgumentError) { MiniRacer.install_fork_hooks!(timeout: "5") }
+    assert_raises(ArgumentError) do
+      MiniRacer.install_fork_hooks!(timeout: 1e300)
+    end
+  end
+
   def test_types
     context = MiniRacer::Context.new
     assert_equal 2, context.eval("2")
@@ -3766,6 +4207,8 @@ class MiniRacerTest < Minitest::Test
     sleep 1.5
     a.kill
     b.kill
+    assert a.join(3), "stop thread did not stop"
+    assert b.join(3), "heap stats thread did not stop"
   end
 
   def test_ruby_exception

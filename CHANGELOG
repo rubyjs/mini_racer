@@ -1,3 +1,6 @@
+- Unreleased
+  - Add `MiniRacer.pause(timeout:)` / `MiniRacer.resume` to quiesce MiniRacer globally, plus opt-in fork hooks built on that pause gate
+
 - 0.23.0.pre3 - 23-12-2026
   - Add `module: true` to `Context#eval_await` on CRuby. It runs the source as an ES module, which can use top-level `await` and `export`, and returns the exports as a `Hash`. Imports raise `MiniRacer::RuntimeError`, so bundle them first (#353)
 
