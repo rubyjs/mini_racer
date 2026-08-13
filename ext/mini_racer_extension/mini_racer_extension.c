@@ -44,9 +44,23 @@ static inline void rb_thread_lock_native_thread(void)
 #define BIGINT_MAX_BYTES (16 * 1024 * 1024)
 #define SERIALIZE_MAX_DEPTH 512
 
-// mostly RO: assigned once by platform_set_flag1 while holding |flags_mtx|,
-// from then on read-only and accessible without holding locks
+// mostly RO: assigned by platform_set_flag1 while holding |flags_mtx|, read-only
+// and accessible without holding locks once V8 initialization starts
 static int single_threaded;
+
+// These tell a forked child what it inherited, see v8_check_fork. V8 initializes
+// while a ruby thread that creates a context holds the GVL.
+static atomic_long v8_init_pid; // process that initialized V8, 0 if none did yet
+static atomic_int v8_init_done;
+
+// used like errno values, see raise_errno
+enum
+{
+    FORK_CONTEXT_ERROR = 0x4d01,
+    FORK_PLATFORM_ERROR,
+    FORK_BUSY_ERROR,
+    FORK_INIT_ERROR,
+};
 
 // work around missing pthread_barrier_t on macOS
 typedef struct Barrier
@@ -123,8 +137,8 @@ typedef struct Context
     Buf v8_req;        // stable v8-side copy of a request returned by v8_roundtrip
     int res_ready;     // protected by |mtx|; response may be filled before ready
     Buf snapshot;
+    pid_t pid;         // to detect forks; protected by the GVL
     pthread_t single_threaded_thr;
-    pid_t single_threaded_pid; // to detect forks; protected by the GVL
     int single_threaded_thr_started; // protected by |mtx|
     // |rr_mtx| stands for "recursive ruby mutex"; it's used to exclude
     // other ruby threads but allow reentrancy from the same ruby thread
@@ -179,6 +193,7 @@ static VALUE mini_racer_error;
 static VALUE platform_init_error;
 static VALUE context_disposed_error;
 static VALUE pause_timeout_error;
+static VALUE fork_error;
 static VALUE parse_error;
 static VALUE memory_error;
 static VALUE script_error;
@@ -208,6 +223,31 @@ static void ensure_engine_loaded(void)
 {
     if (!atomic_load_explicit(&engine_loaded, memory_order_acquire))
         rb_raise(mini_racer_error, "MiniRacer V8 engine is not loaded");
+}
+
+NORETURN(static void raise_errno(const char *operation, int r));
+
+static void raise_errno(const char *operation, int r)
+{
+    const char *message;
+
+    switch (r) {
+    case FORK_CONTEXT_ERROR:
+        message = "inherited default-platform context cannot be used after fork; configure :single_threaded in the parent before creating any Context or Snapshot";
+        break;
+    case FORK_PLATFORM_ERROR:
+        message = "V8's default platform was initialized before fork and cannot be used in the child; configure :single_threaded in the parent before creating any Context or Snapshot";
+        break;
+    case FORK_BUSY_ERROR:
+        message = "inherited single-threaded context was not quiescent at fork and cannot be recovered";
+        break;
+    case FORK_INIT_ERROR:
+        message = "V8 initialization was in progress in another thread at fork and cannot continue in the child";
+        break;
+    default:
+        rb_raise(runtime_error, "%s: %s", operation, strerror(r));
+    }
+    rb_raise(fork_error, "%s: %s", operation, message);
 }
 
 #ifndef __APPLE__
@@ -1191,6 +1231,7 @@ static void v8_once_init_cb(void)
     Buf local_flags;
     int is_single_threaded;
 
+    atomic_store(&v8_init_pid, (long)getpid());
     buf_init(&local_flags);
     pthread_mutex_lock(&flags_mtx);
     if (flags.len) {
@@ -1210,12 +1251,28 @@ static void v8_once_init_cb(void)
         local_flags.len,
         is_single_threaded);
     buf_reset(&local_flags);
+    atomic_store(&v8_init_done, 1);
 }
 
 static void v8_once_init(void)
 {
     static pthread_once_t once = PTHREAD_ONCE_INIT;
     pthread_once(&once, v8_once_init_cb);
+}
+
+// Returns an error if this process can't create contexts. The default platform
+// has worker threads, which don't exist in a forked child, and V8 can't be
+// initialized twice. The single-threaded platform has none.
+static int v8_check_fork(void)
+{
+    long pid;
+
+    pid = atomic_load(&v8_init_pid);
+    if (!pid || pid == (long)getpid())
+        return 0;
+    if (!atomic_load(&v8_init_done))
+        return FORK_INIT_ERROR;
+    return single_threaded ? 0 : FORK_PLATFORM_ERROR;
 }
 
 static void *v8_thread_start(void *arg)
@@ -1421,12 +1478,12 @@ static int single_threaded_recover_after_fork(Context *c)
     int r;
 
     pid = getpid();
-    if (c->single_threaded_pid == pid)
+    if (c->pid == pid)
         return 0;
     if (!c->single_threaded_thr_started)
         goto out;
     if (c->depth || c->req.len || c->res.len)
-        return EBUSY;
+        return FORK_BUSY_ERROR;
 
     if ((r = pthread_condattr_init(&cattr)))
         return r;
@@ -1440,8 +1497,23 @@ static int single_threaded_recover_after_fork(Context *c)
 
     c->single_threaded_thr_started = 0;
 out:
-    c->single_threaded_pid = pid;
+    c->pid = pid;
     return 0;
+}
+
+// The v8 thread of an inherited context doesn't exist in this process and the
+// locks and V8 state it left behind can't be touched. Called with GVL held.
+static int context_inherited_default(Context *c)
+{
+    return !single_threaded && c->pid != getpid();
+}
+
+// Returns an error if this process can't use |c|. Called with GVL held.
+static int context_recover_after_fork(Context *c)
+{
+    if (single_threaded)
+        return single_threaded_recover_after_fork(c);
+    return context_inherited_default(c) ? FORK_CONTEXT_ERROR : 0;
 }
 
 // called with |mtx| held
@@ -1684,7 +1756,7 @@ static void rendezvous_no_des(Context *c, Buf *req, Buf *res)
         buf_reset(req);
         rb_raise(context_disposed_error, "disposed context");
     }
-    if (single_threaded && (r = single_threaded_recover_after_fork(c))) {
+    if ((r = context_recover_after_fork(c))) {
         buf_reset(req);
         goto fail;
     }
@@ -1706,7 +1778,7 @@ static void rendezvous_no_des(Context *c, Buf *req, Buf *res)
     if (!r)
         return;
 fail:
-    rb_raise(runtime_error, "single-threaded runner: %s", strerror(r));
+    raise_errno("MiniRacer operation", r);
 }
 
 // send request to & receive reply from v8 thread; takes ownership of |req|
@@ -1932,7 +2004,9 @@ static void context_free(void *arg)
         context_destroy(c);
         return;
     }
-    if (single_threaded) {
+    if (context_inherited_default(c)) {
+        context_abandon(c);
+    } else if (single_threaded) {
         // Free synchronously. A detached cleanup thread can race normal Ruby
         // process shutdown and trip glibc malloc corruption checks while V8 is
         // tearing down single-threaded contexts.
@@ -2054,7 +2128,7 @@ static VALUE context_dispose_body(VALUE arg)
     int r;
 
     c = (void *)arg;
-    if (single_threaded && (r = single_threaded_recover_after_fork(c)))
+    if ((r = context_recover_after_fork(c)))
         goto fail;
     // no unblock function: it already stops v8, so it doesn't wait for long
     p = rb_thread_call_without_gvl(context_dispose_do, c, NULL, NULL);
@@ -2062,7 +2136,7 @@ static VALUE context_dispose_body(VALUE arg)
     if (!r)
         return Qnil;
 fail:
-    rb_raise(runtime_error, "context dispose: %s", strerror(r));
+    raise_errno("context dispose", r);
     return Qnil; // pacify compiler
 }
 
@@ -2071,8 +2145,8 @@ static VALUE context_dispose(VALUE self)
     Context *c;
 
     TypedData_Get_Struct(self, Context, &context_type, c);
-    if (!c->initialized) {
-        atomic_store(&c->quit, 1);
+    if (!c->initialized || context_inherited_default(c)) {
+        atomic_store(&c->quit, 1); // there's nothing to stop in this process
         return Qnil;
     }
     mini_racer_operation_enter(1);
@@ -2084,12 +2158,15 @@ static VALUE context_dispose(VALUE self)
 static VALUE context_stop(VALUE self)
 {
     Context *c;
+    int r;
 
     TypedData_Get_Struct(self, Context, &context_type, c);
     if (!c->initialized)
         rb_raise(mini_racer_error, "uninitialized context");
     if (atomic_load(&c->quit))
         rb_raise(context_disposed_error, "disposed context");
+    if ((r = context_recover_after_fork(c)))
+        raise_errno("context stop", r);
     // can't deadlock: the v8 thread doesn't hold |mtx| while it runs JS
     pthread_mutex_lock(&c->mtx);
     if (c->pst)
@@ -2310,6 +2387,9 @@ static int platform_set_flag1(VALUE k, VALUE v)
         *r = '\0';
     }
     p = buf;
+    // don't touch |flags_mtx| if it's possibly inherited from the parent process
+    if (atomic_load(&v8_init_pid))
+        return 0;
     pthread_mutex_lock(&flags_mtx);
     if (!flags.buf)
         buf_init(&flags);
@@ -2365,6 +2445,22 @@ static VALUE platform_set_flags(int argc, VALUE *argv, VALUE klass)
     return Qnil;
 fail:
     rb_raise(platform_init_error, "platform already initialized");
+}
+
+static VALUE platform_fork_safety_status(VALUE klass)
+{
+    const char *status;
+
+    (void)klass;
+    if (v8_check_fork() == FORK_INIT_ERROR)
+        status = "inherited_initialization";
+    else if (single_threaded)
+        status = "single_threaded";
+    else if (atomic_load(&v8_init_pid))
+        status = "default_initialized";
+    else
+        status = "default";
+    return ID2SYM(rb_intern(status));
 }
 
 static struct timespec mini_racer_pause_deadline(double timeout)
@@ -2583,13 +2679,15 @@ static VALUE context_initialize_body(VALUE arg)
         }
     }
 init:
+    if ((r = v8_check_fork()))
+        raise_errno("Context.initialize", r);
+    c->pid = getpid();
     if (single_threaded) {
         v8_once_init();
         c->pst = engine_api.v8_thread_init(c, c->snapshot.buf, c->snapshot.len,
                                            c->max_memory, c->verbose_exceptions);
         if (!c->pst)
             rb_raise(runtime_error, "Context.initialize: failed to initialize V8 state");
-        c->single_threaded_pid = getpid();
         c->initialized = 1;
     } else {
         cause = "pthread_attr_init";
@@ -2966,6 +3064,7 @@ void Init_mini_racer_extension(void)
     platform_init_error = rb_define_class_under(m, "PlatformAlreadyInitialized", c);
     context_disposed_error = rb_define_class_under(m, "ContextDisposedError", c);
     pause_timeout_error = rb_define_class_under(m, "PauseTimeoutError", c);
+    fork_error = rb_define_class_under(m, "ForkError", c);
 
     rb_define_singleton_method(m, "pause", mini_racer_pause, -1);
     rb_define_singleton_method(m, "resume", mini_racer_resume, 0);
@@ -3006,6 +3105,8 @@ void Init_mini_racer_extension(void)
 
     c = rb_define_class_under(m, "Platform", rb_cObject);
     rb_define_singleton_method(c, "set_flags!", platform_set_flags, -1);
+    rb_define_private_method(rb_singleton_class(c), "_fork_safety_status",
+                             platform_fork_safety_status, 0);
 
     date_class = Qnil; // lazy init
     date_time_class = Qnil; // lazy init

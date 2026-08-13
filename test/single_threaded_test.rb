@@ -18,6 +18,12 @@ class MiniRacerSingleThreadedTest < Minitest::Test
 
       MiniRacer::Platform.set_flags!(:single_threaded)
 
+      Thread.new do
+        sleep 15
+        warn "single-threaded script timed out"
+        exit! 98
+      end
+
       #{script}
     RUBY
     file.close
@@ -423,6 +429,84 @@ class MiniRacerSingleThreadedTest < Minitest::Test
     RUBY
   end
 
+  def test_non_idle_inherited_context_raises_fork_error
+    assert_single_threaded_script <<~'RUBY'
+      exit 0 unless Process.respond_to?(:fork)
+
+      started_r, started_w = IO.pipe
+      release_r, release_w = IO.pipe
+      context = MiniRacer::Context.new
+      context.attach("block", proc do
+        started_w.write("x")
+        started_w.flush
+        release_r.read(1)
+        42
+      end)
+
+      worker = Thread.new { context.eval("block()") }
+      started_r.read(1)
+
+      pid = fork do
+        Thread.new do
+          sleep 3
+          warn "child timed out"
+          exit! 99
+        end
+
+        begin
+          context.eval("1 + 1")
+          exit! 1
+        rescue MiniRacer::ForkError => e
+          exit!(e.message.include?("was not quiescent at fork") ? 0 : 2)
+        end
+      end
+      _, status = Process.wait2(pid)
+      raise "child failed with status #{status.inspect}" unless status.success?
+
+      release_w.write("x")
+      release_w.flush
+      raise "parent worker did not finish" unless worker.join(3)
+      raise "parent context broke" unless context.eval("1 + 1") == 2
+    RUBY
+  end
+
+  def test_non_idle_inherited_context_cannot_be_stopped_or_disposed
+    assert_single_threaded_script <<~'RUBY'
+      exit 0 unless Process.respond_to?(:fork)
+
+      started = Queue.new
+      release = Queue.new
+      context = MiniRacer::Context.new
+      context.attach("block", proc { started << 1; release.pop })
+      worker = Thread.new { context.eval("block()") }
+      started.pop
+
+      %i[stop dispose].each do |method|
+        pid = fork do
+          Thread.new do
+            sleep 3
+            warn "child timed out"
+            exit! 99
+          end
+
+          begin
+            context.public_send(method)
+            exit! 1
+          rescue MiniRacer::ForkError
+            # this must not count as an active operation
+            MiniRacer.pause(timeout: 1) {}
+            exit! 0
+          end
+        end
+        _, status = Process.wait2(pid)
+        raise "#{method} child failed with #{status.inspect}" unless status.success?
+      end
+
+      release << 42
+      raise "parent worker failed" unless worker.value == 42
+    RUBY
+  end
+
   def test_fork_after_low_memory_notification
     assert_single_threaded_script <<~'RUBY'
       exit 0 unless Process.respond_to?(:fork)
@@ -579,6 +663,34 @@ class MiniRacerSingleThreadedTest < Minitest::Test
       end
       raise "bad result: #{thread.value}" unless thread.value == :stopped
       raise "context is unusable" unless context.eval("1 + 1") == 2
+    RUBY
+  end
+
+  def test_fork_child_can_create_new_context_after_parent_initialization
+    assert_single_threaded_script <<~'RUBY'
+      exit 0 unless Process.respond_to?(:fork)
+
+      parent_context = MiniRacer::Context.new
+      parent_context.eval("var answer = 42")
+
+      pid = fork do
+        Thread.new do
+          sleep 3
+          warn "child timed out"
+          exit! 99
+        end
+
+        begin
+          child_context = MiniRacer::Context.new
+          exit!(child_context.eval("6 * 7") == 42 ? 0 : 1)
+        rescue MiniRacer::ForkError => e
+          warn "single-threaded child was incorrectly rejected: #{e.message}"
+          exit! 2
+        end
+      end
+      _, status = Process.wait2(pid)
+      raise "child failed with status #{status.inspect}" unless status.success?
+      raise "parent context broke" unless parent_context.eval("answer") == 42
     RUBY
   end
 
