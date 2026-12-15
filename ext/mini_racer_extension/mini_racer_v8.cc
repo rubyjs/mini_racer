@@ -173,51 +173,38 @@ private:
     bool limit_exceeded_ = false;
 };
 
+enum class ReplyMode { Internal, Result, Diagnostic };
+
 struct Serialized
 {
     uint8_t *data = nullptr;
     size_t   size = 0;
     bool     limit_exceeded = false;
 
-    Serialized(State& st, v8::Local<v8::Value> v, bool enforce_marshal_limit = false)
+    Serialized(State& st, v8::Local<v8::Value> v, bool bounded = false)
     {
-        if (enforce_marshal_limit && st.max_marshal_size > 0) {
-            size_t limit = static_cast<size_t>(
-                std::min<uint64_t>(static_cast<uint64_t>(st.max_marshal_size),
-                                   std::numeric_limits<size_t>::max()));
-            size_t max_payload =
-                limit <= std::numeric_limits<size_t>::max() - 64
-                    ? limit + 64
-                    : std::numeric_limits<size_t>::max();
-            size_t max_capacity =
-                max_payload <= (std::numeric_limits<size_t>::max() - 4096) / 2
-                    ? max_payload * 2 + 4096
-                    : std::numeric_limits<size_t>::max();
-            BoundedSerializerDelegate delegate(st.isolate, max_capacity);
-            v8::ValueSerializer ser(st.isolate, &delegate);
-            ser.WriteHeader();
-            if (!ser.WriteValue(st.context, v).FromMaybe(false)) {
-                limit_exceeded = delegate.limit_exceeded();
-                return;
-            }
-            auto pair = ser.Release();
-            if (pair.second > max_payload) {
-                free(pair.first);
-                limit_exceeded = true;
-                auto msg = v8::String::NewFromUtf8Literal(
-                    st.isolate, "marshal size limit exceeded");
-                st.isolate->ThrowException(v8::Exception::Error(msg));
-                return;
-            }
-            data = pair.first;
-            size = pair.second;
+        bool enforce = bounded && st.max_marshal_size > 0;
+        uint64_t payload64 = enforce ? static_cast<uint64_t>(st.max_marshal_size) + 64 : 0;
+        size_t max_payload = static_cast<size_t>(
+            std::min<uint64_t>(payload64, std::numeric_limits<size_t>::max()));
+        size_t max_capacity = static_cast<size_t>(
+            std::min<uint64_t>(payload64 * 2 + 4096, std::numeric_limits<size_t>::max()));
+        BoundedSerializerDelegate delegate(st.isolate, max_capacity);
+        v8::ValueSerializer ser(st.isolate, enforce ? &delegate : nullptr);
+        ser.WriteHeader();
+        if (!ser.WriteValue(st.context, v).FromMaybe(false)) {
+            limit_exceeded = enforce && delegate.limit_exceeded();
             return;
         }
-
-        v8::ValueSerializer ser(st.isolate);
-        ser.WriteHeader();
-        if (!ser.WriteValue(st.context, v).FromMaybe(false)) return; // exception pending
         auto pair = ser.Release();
+        if (enforce && pair.second > max_payload) {
+            free(pair.first);
+            limit_exceeded = true;
+            auto msg = v8::String::NewFromUtf8Literal(
+                st.isolate, "marshal size limit exceeded");
+            st.isolate->ThrowException(v8::Exception::Error(msg));
+            return;
+        }
         data = pair.first;
         size = pair.second;
     }
@@ -360,12 +347,13 @@ bool bubble_up_ruby_exception(State& st, v8::TryCatch *try_catch)
 }
 
 // throws JS exception on serialization error
-bool reply(State& st, v8::Local<v8::Value> v, bool enforce_marshal_limit = false,
-           uint8_t marker = 0)
+bool reply(State& st, v8::Local<v8::Value> v, ReplyMode mode = ReplyMode::Internal)
 {
+    bool bounded = (mode == ReplyMode::Result);
+    uint8_t marker = (mode == ReplyMode::Diagnostic) ? 'x' : 0;
     v8::TryCatch try_catch(st.isolate);
     {
-        Serialized serialized(st, v, enforce_marshal_limit);
+        Serialized serialized(st, v, bounded);
         if (serialized.data) {
             if (marker) v8_reply(st.ruby_context, &marker, 1);
             v8_reply(st.ruby_context, serialized.data, serialized.size);
@@ -385,7 +373,7 @@ bool reply(State& st, v8::Local<v8::Value> v, bool enforce_marshal_limit = false
         try_catch.ReThrow();
         return false;
     }
-    Serialized serialized(st, v, enforce_marshal_limit);
+    Serialized serialized(st, v, bounded);
     if (serialized.data) {
         if (marker) v8_reply(st.ruby_context, &marker, 1);
         v8_reply(st.ruby_context, serialized.data, serialized.size);
@@ -396,7 +384,7 @@ bool reply(State& st, v8::Local<v8::Value> v, bool enforce_marshal_limit = false
 }
 
 bool reply(State& st, v8::Local<v8::Value> result, v8::Local<v8::Value> err,
-           bool enforce_marshal_limit = false, uint8_t marker = 0)
+           ReplyMode mode = ReplyMode::Internal)
 {
     v8::TryCatch try_catch(st.isolate);
     try_catch.SetVerbose(st.verbose_exceptions);
@@ -407,7 +395,7 @@ bool reply(State& st, v8::Local<v8::Value> result, v8::Local<v8::Value> err,
     }
     response->Set(st.context, 0, result).Check();
     response->Set(st.context, 1, err).Check();
-    if (reply(st, response, enforce_marshal_limit, marker)) return true;
+    if (reply(st, response, mode)) return true;
     if (!try_catch.CanContinue()) { // termination exception?
         try_catch.ReThrow();
         return false;
@@ -435,7 +423,7 @@ bool reply(State& st, v8::Local<v8::Value> result, v8::Local<v8::Value> err,
     }
     error->Set(st.context, key, val).Check();
     response->Set(st.context, 0, error).Check();
-    if (!reply(st, response, enforce_marshal_limit, marker)) {
+    if (!reply(st, response, mode)) {
         try_catch.ReThrow();
         return false;
     }
@@ -957,7 +945,7 @@ fail:
                           cause == MEMORY_ERROR ? "out of memory" : "terminated");
         err = string_from_bytes(st.isolate, buf);
     }
-    if (!reply(st, result, err, cause == NO_ERROR, cause != NO_ERROR ? 'x' : 0)) {
+    if (!reply(st, result, err, cause == NO_ERROR ? ReplyMode::Result : ReplyMode::Diagnostic)) {
         assert(try_catch.HasCaught());
         goto fail; // retry; can be termination exception
     }
@@ -1052,7 +1040,7 @@ fail:
                           cause == MEMORY_ERROR ? "out of memory" : "terminated");
         err = string_from_bytes(st.isolate, buf);
     }
-    if (!reply(st, result, err, cause == NO_ERROR, cause != NO_ERROR ? 'x' : 0)) {
+    if (!reply(st, result, err, cause == NO_ERROR ? ReplyMode::Result : ReplyMode::Diagnostic)) {
         assert(try_catch.HasCaught());
         goto fail; // retry; can be termination exception
     }

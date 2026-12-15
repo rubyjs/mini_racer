@@ -2982,6 +2982,21 @@ class MiniRacerTest < Minitest::Test
 
     assert_equal 2, context.eval("1 + 1")
 
+    shared = context.eval(<<~JS)
+      (() => {
+        const o = { a: "ok" };
+        const s = new String("hi");
+        const u = new Uint8Array([1, 2, 3]);
+        return [o, o, s, s, u, u];
+      })();
+    JS
+    assert_same shared[0], shared[1]
+    assert_equal({ "a" => "ok" }, shared[0])
+    assert_equal "hi", shared[2]
+    assert_equal "hi", shared[3]
+    assert_equal "\x01\x02\x03".b, shared[4]
+    assert_equal "\x01\x02\x03".b, shared[5]
+
     unlimited = MiniRacer::Context.new
     cyclic = unlimited.eval("const a = []; a.push(a); a")
     assert_same cyclic, cyclic[0]

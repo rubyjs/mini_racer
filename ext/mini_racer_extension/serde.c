@@ -8,22 +8,22 @@
 
 static void des_null(void *arg);
 static void des_undefined(void *arg);
-static void des_bool(void *arg, int v);
+static void des_bool(void *arg, int v, int is_ref);
 static void des_int(void *arg, int64_t v);
-static void des_num(void *arg, double v);
+static void des_num(void *arg, double v, int is_ref);
 static void des_date(void *arg, double v);
 // des_bigint: |p| points to |n|/8 quadwords in little-endian order
 // des_bigint: |p| is not quadword aligned
 // des_bigint: |n| is in bytes, not quadwords
 // des_bigint: |n| is zero when bigint is zero
 // des_bigint: |sign| is 1 or -1
-static void des_bigint(void *arg, const void *p, size_t n, int sign);
-static void des_string(void *arg, const char *s, size_t n);
-static void des_string8(void *arg, const uint8_t *s, size_t n);
+static void des_bigint(void *arg, const void *p, size_t n, int sign, int is_ref);
+static void des_string(void *arg, const char *s, size_t n, int is_ref);
+static void des_string8(void *arg, const uint8_t *s, size_t n, int is_ref);
 // des_string16: |s| is not word aligned
 // des_string16: |n| is in bytes, not code points
-static void des_string16(void *arg, const void *s, size_t n);
-static void des_arraybuffer(void *arg, const void *s, size_t n);
+static void des_string16(void *arg, const void *s, size_t n, int is_ref);
+static uint32_t des_arraybuffer(void *arg, const void *s, size_t n);
 static void des_array_begin(void *arg);
 static void des_array_end(void *arg);
 // called if e.g. an array object has named properties
@@ -34,9 +34,8 @@ static void des_object_end(void *arg);
 static void des_map_begin(void *arg);
 static void des_map_end(void *arg);
 static void des_object_ref(void *arg, uint32_t id);
-static void des_register_last_ref(void *arg);
-static void des_error_props_begin(void *arg);
-// des_error_begin: followed by des_error_props_begin + des_error_end calls
+static void des_alias_ref(void *arg, uint32_t id);
+// des_error_begin: followed by des_error_end
 static void des_error_begin(void *arg);
 static void des_error_end(void *arg);
 
@@ -399,16 +398,44 @@ static int des1_num(const uint8_t **p, const uint8_t *pe, double *d)
     return 0;
 }
 
+static int des1_string(char (*err)[64], const uint8_t **p, const uint8_t *pe,
+                       void *arg, int is_ref, const char *bad_msg)
+{
+    uint64_t u;
+    uint8_t c;
+
+    skip_padding(p, pe);
+    if (*p >= pe)
+        return bail(err, "input too short");
+    c = *(*p)++;
+    if (c != '"' && c != 'S' && c != 'c')
+        return bail(err, bad_msg);
+    if (r_varint(p, pe, &u))
+        return bail(err, "bad varint");
+    if (pe-*p < (int64_t)u)
+        return bail(err, "input too short");
+    if (c == '"') {
+        des_string8(arg, *p, u, is_ref);
+    } else if (c == 'S') {
+        des_string(arg, (const char *)*p, u, is_ref);
+    } else {
+        if (u & 1)
+            return bail(err, "bad utf16 string size");
+        des_string16(arg, *p, u, is_ref);
+    }
+    *p += u;
+    return 0;
+}
+
 static int des1(char (*err)[64], const uint8_t **p, const uint8_t *pe,
                 void *arg, int depth)
 {
     uint64_t s, t, u;
+    uint32_t ref_id;
     uint8_t c;
     int64_t i;
     double d;
 
-    if (**err)
-        return -1;
     if (depth < 0)
         return bail(err, "too much recursion");
 again:
@@ -430,8 +457,7 @@ again:
         if (r_varint(p, pe, &u))
             goto bad_varint;
         des_object_ref(arg, u);
-        if (**err)
-            return -1;
+        ref_id = (uint32_t)u;
         // object refs can (but need not be) followed by a typed array
         // that is a view over the arraybufferview
         goto typed_array;
@@ -446,8 +472,6 @@ again:
             goto bad_varint;
         t = u;
         des_array_begin(arg);
-        if (**err)
-            return -1;
         while (u--) {
             if (*p >= pe)
                 goto too_short;
@@ -457,8 +481,6 @@ again:
             if (**p == '-') {
                 (*p)++;
                 des_undefined(arg);
-                if (**err)
-                    return -1;
             } else {
                 if (des1(err, p, pe, arg, depth-1))
                     return -1;
@@ -469,11 +491,8 @@ again:
                 goto too_short;
             if (**p == '$')
                 break;
-            if (s < 1) {
+            if (s < 1)
                 des_named_props_begin(arg);
-                if (**err)
-                    return -1;
-            }
             if (des1(err, p, pe, arg, depth-1)) // key
                 return -1;
             if (des1(err, p, pe, arg, depth-1)) // value
@@ -501,9 +520,7 @@ again:
                 goto bad_varint;
         if (pe-*p < (int64_t)u)
             goto too_short;
-        des_arraybuffer(arg, *p, u);
-        if (**err)
-            return -1;
+        ref_id = des_arraybuffer(arg, *p, u);
         *p += u;
         // arraybuffers can (but need not be) followed by a typed array
         // that is a view over the arraybufferview
@@ -538,15 +555,13 @@ again:
             goto bad_varint;
         if (r_varint(p, pe, &t)) // flags, only non-zero when backed by RAB
             goto bad_varint;
-        des_register_last_ref(arg);
+        des_alias_ref(arg, ref_id);
         break;
     case 'a': // sparse array
         // total element count; ignored because we drop sparse entries
         if (r_varint(p, pe, &t))
             goto bad_varint;
         des_array_begin(arg);
-        if (**err)
-            return -1;
         for (u = s = 0;;) {
             if (*p >= pe)
                 goto too_short;
@@ -560,11 +575,8 @@ again:
                 if (des1(err, p, pe, arg, depth-1))
                     return -1;
             } else {
-                if (!s++) {
+                if (!s++)
                     des_named_props_begin(arg);
-                    if (**err)
-                        return -1;
-                }
                 if (des1(err, p, pe, arg, depth-1)) // key
                     return -1;
                 if (des1(err, p, pe, arg, depth-1)) // value
@@ -589,18 +601,12 @@ again:
         des_date(arg, d);
         break;
     case 'F': // primitive boolean
-        des_bool(arg, 0);
-        break;
     case 'x': // new Boolean(...)
-        des_bool(arg, 0);
-        des_register_last_ref(arg);
+        des_bool(arg, 0, c == 'x');
         break;
     case 'T': // primitive boolean
-        des_bool(arg, 1);
-        break;
     case 'y': // new Boolean(...)
-        des_bool(arg, 1);
-        des_register_last_ref(arg);
+        des_bool(arg, 1, c == 'y');
         break;
     case 'I':
         if (r_zigzag(p, pe, &i))
@@ -608,15 +614,10 @@ again:
         des_int(arg, i);
         break;
     case 'N': // primitive number
-        if (des1_num(p, pe, &d))
-            goto too_short;
-        des_num(arg, d);
-        break;
     case 'n': // new Number(...)
         if (des1_num(p, pe, &d))
             goto too_short;
-        des_num(arg, d);
-        des_register_last_ref(arg);
+        des_num(arg, d, c == 'n');
         break;
     case 'Z':
     case 'z':
@@ -632,75 +633,28 @@ again:
             return bail(err, "negative zero bigint");
         if (pe-*p < (int64_t)u)
             goto too_short;
-        des_bigint(arg, *p, u, 1-2*t);
+        des_bigint(arg, *p, u, 1-2*t, c == 'z');
         *p += u;
-        if (c == 'z')
-            des_register_last_ref(arg);
         break;
     case 'R': // RegExp, deserialized as string
-        skip_padding(p, pe);
-        if (*p >= pe)
-            goto too_short;
-        switch (**p) {
-        default:
-            return bail(err, "bad regexp");
-        case '"':
-        case 'S':
-        case 'c':
-            break;
-        }
-        if (des1(err, p, pe, arg, depth-1)) // pattern
+        if (des1_string(err, p, pe, arg, 1, "bad regexp")) // pattern
             return -1;
         if (r_varint(p, pe, &t)) // flags; ignored
             goto bad_varint;
-        des_register_last_ref(arg);
         break;
     case 's': // string object, decoded as primitive string
-        skip_padding(p, pe);
-        if (*p >= pe)
-            goto too_short;
-        switch (**p) {
-        case '"':
-        case 'S':
-        case 'c':
-            if (des1(err, p, pe, arg, depth-1))
-                return -1;
-            des_register_last_ref(arg);
-            break;
-        default:
-            return bail(err, "bad string object");
-        }
+        if (des1_string(err, p, pe, arg, 1, "bad string object"))
+            return -1;
         break;
     case '"': // ascii/latin1
-        if (r_varint(p, pe, &u))
-            goto bad_varint;
-        if (pe-*p < (int64_t)u)
-            goto too_short;
-        des_string8(arg, *p, u);
-        *p += u;
-        break;
     case 'S': // utf8
-        if (r_varint(p, pe, &u))
-            goto bad_varint;
-        if (pe-*p < (int64_t)u)
-            goto too_short;
-        des_string(arg, (void *)*p, u);
-        *p += u;
-        break;
     case 'c': // utf16-le
-        if (r_varint(p, pe, &u))
-            goto bad_varint;
-        if (pe-*p < (int64_t)u)
-            goto too_short;
-        if (u & 1)
-            return bail(err, "bad utf16 string size");
-        des_string16(arg, *p, u);
-        *p += u;
+        (*p)--;
+        if (des1_string(err, p, pe, arg, 0, "bad string"))
+            return -1;
         break;
     case 'o':
         des_object_begin(arg);
-        if (**err)
-            return -1;
         for (u = 0;; u++) {
             if (pe-*p < 1)
                 goto too_short;
@@ -720,8 +674,6 @@ again:
         break;
     case ';': // Map
         des_map_begin(arg);
-        if (**err)
-            return -1;
         for (u = 0; /*empty*/; u++) {
             if (*p >= pe)
                 goto too_short;
@@ -741,8 +693,6 @@ again:
         break;
     case '\'': // Set
         des_array_begin(arg);
-        if (**err)
-            return -1;
         for (u = 0; /*empty*/; u++) {
             if (*p >= pe)
                 goto too_short;
@@ -763,11 +713,6 @@ again:
         // longest error is /r[EFRSTU]m<string>c<any>s<string>[.]/ where
         // EFRSTU is one of {Eval,Reference,Range,Syntax,Type,URI}Error
         des_error_begin(arg);
-        if (**err)
-            return -1;
-        des_error_props_begin(arg);
-        if (**err)
-            return -1;
         if (*p >= pe)
             goto too_short;
         c = *(*p)++;
@@ -779,15 +724,8 @@ again:
     r_message:
         if (c != 'm')
             goto r_stack;
-        des_string(arg, "message", sizeof("message")-1);
-        if (**err)
-            return -1;
-        skip_padding(p, pe);
-        if (*p >= pe)
-            goto too_short;
-        if (!strchr("\"Sc", **p))
-            return bail(err, "error .message is not a string");
-        if (des1(err, p, pe, arg, depth-1))
+        des_string(arg, "message", sizeof("message")-1, 0);
+        if (des1_string(err, p, pe, arg, 0, "error .message is not a string"))
             return -1;
         if (*p >= pe)
             goto too_short;
@@ -795,15 +733,8 @@ again:
     r_stack:
         if (c != 's')
             goto r_cause;
-        des_string(arg, "stack", sizeof("stack")-1);
-        if (**err)
-            return -1;
-        skip_padding(p, pe);
-        if (*p >= pe)
-            goto too_short;
-        if (!strchr("\"Sc", **p))
-            return bail(err, "error .stack is not a string");
-        if (des1(err, p, pe, arg, depth-1))
+        des_string(arg, "stack", sizeof("stack")-1, 0);
+        if (des1_string(err, p, pe, arg, 0, "error .stack is not a string"))
             return -1;
         if (*p >= pe)
             goto too_short;
@@ -811,9 +742,7 @@ again:
     r_cause:
         if (c != 'c')
             goto r_end;
-        des_string(arg, "cause", sizeof("cause")-1);
-        if (**err)
-            return -1;
+        des_string(arg, "cause", sizeof("cause")-1, 0);
         if (des1(err, p, pe, arg, depth-1))
             return -1;
         if (*p >= pe)
@@ -825,7 +754,7 @@ again:
         des_error_end(arg);
         break;
     }
-    return **err ? -1 : 0;
+    return 0;
 too_short:
     return bail(err, "input too short");
 bad_varint:
