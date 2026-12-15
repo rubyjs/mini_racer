@@ -889,6 +889,191 @@ class MiniRacerTest < Minitest::Test
     assert_raises(ArgumentError) { MiniRacer::Context.new(max_memory: 2**32) }
   end
 
+  def test_max_memory_rejects_oversized_single_buffer
+    if RUBY_ENGINE == "truffleruby"
+      skip "TruffleRuby does not yet implement max_memory"
+    end
+
+    context = MiniRacer::Context.new(max_memory: 10_000_000)
+
+    error =
+      assert_raises(MiniRacer::RuntimeError) do
+        context.eval("new ArrayBuffer(20_000_000)")
+      end
+    assert_match(/RangeError/, error.message)
+
+    error =
+      assert_raises(MiniRacer::RuntimeError) do
+        context.eval("new Uint8Array(20_000_000)")
+      end
+    assert_match(/RangeError/, error.message)
+
+    error =
+      assert_raises(MiniRacer::RuntimeError) do
+        context.eval("new ArrayBuffer(0, { maxByteLength: 20_000_000 })")
+      end
+    assert_match(/RangeError/, error.message)
+
+    error =
+      assert_raises(MiniRacer::RuntimeError) do
+        context.eval("new SharedArrayBuffer(20_000_000)")
+      end
+    assert_match(/RangeError/, error.message)
+
+    assert_equal "\x01\x02\x03".b, context.eval("new Uint8Array([1, 2, 3])")
+  ensure
+    context&.dispose
+  end
+
+  def test_max_memory_counts_external_typed_arrays
+    if RUBY_ENGINE == "truffleruby"
+      skip "TruffleRuby does not yet implement max_memory"
+    end
+
+    context = MiniRacer::Context.new(max_memory: 10_000_000)
+
+    assert_raises(MiniRacer::V8OutOfMemoryError) { context.eval(<<~JS) }
+        const buffers = [];
+        for (let i = 0; i < 4; i++) {
+          buffers.push(new Uint8Array(4_000_000).fill(1));
+        }
+        buffers.length;
+      JS
+
+    combined = MiniRacer::Context.new(max_memory: 10_000_000)
+    assert_raises(MiniRacer::V8OutOfMemoryError) { combined.eval(<<~JS) }
+        globalThis.kept = [
+          new Array(1_500_000).fill(1),
+          new Uint8Array(6_000_000).fill(1)
+        ];
+        globalThis.kept.length;
+      JS
+
+    getter_ctx = MiniRacer::Context.new(max_memory: 10_000_000)
+    assert_raises(MiniRacer::V8OutOfMemoryError) { getter_ctx.eval(<<~JS) }
+        ({
+          get size() {
+            globalThis.kept = [
+              new Array(1_500_000).fill(1),
+              new Uint8Array(6_000_000).fill(1)
+            ];
+            return kept.length;
+          }
+        })
+      JS
+  ensure
+    context&.dispose
+    combined&.dispose
+    getter_ctx&.dispose
+  end
+
+  def test_max_memory_counts_shared_array_buffers
+    if RUBY_ENGINE == "truffleruby"
+      skip "TruffleRuby does not yet implement max_memory"
+    end
+
+    context = MiniRacer::Context.new(max_memory: 10_000_000)
+
+    assert_raises(MiniRacer::V8OutOfMemoryError) { context.eval(<<~JS) }
+        const buffers = [];
+        for (let i = 0; i < 4; i++) {
+          buffers.push(new Uint8Array(new SharedArrayBuffer(4_000_000)).fill(1));
+        }
+        buffers.length;
+      JS
+  ensure
+    context&.dispose
+  end
+
+  def test_max_memory_allows_external_buffer_churn_within_limit
+    if RUBY_ENGINE == "truffleruby"
+      skip "TruffleRuby does not yet implement max_memory"
+    end
+
+    context = MiniRacer::Context.new(max_memory: 10_000_000)
+
+    result = context.eval(<<~JS)
+      let n = 0;
+      for (let i = 0; i < 200; i++) {
+        const a = new Uint8Array(4_000_000);
+        a[0] = 1;
+        n += a[0];
+      }
+      n;
+    JS
+    assert_equal 200, result
+
+    20.times do
+      assert_equal 6_000_000, context.eval("new Uint8Array(6_000_000).length")
+    end
+  ensure
+    context&.dispose
+  end
+
+  def test_max_memory_restores_snapshot_larger_than_limit_without_aborting
+    if RUBY_ENGINE == "truffleruby"
+      skip "TruffleRuby does not yet implement max_memory"
+    end
+
+    snapshot = MiniRacer::Snapshot.new("var big = new Uint8Array(20_000_000)")
+    context = MiniRacer::Context.new(snapshot: snapshot, max_memory: 10_000_000)
+
+    assert_raises(MiniRacer::V8OutOfMemoryError) { context.eval("big.length") }
+  ensure
+    context&.dispose
+  end
+
+  def test_max_memory_counts_resizable_array_buffers
+    if RUBY_ENGINE == "truffleruby"
+      skip "TruffleRuby does not yet implement max_memory"
+    end
+
+    context = MiniRacer::Context.new(max_memory: 10_000_000)
+    context.attach("forceGc", proc { context.low_memory_notification })
+
+    assert_raises(MiniRacer::V8OutOfMemoryError) { context.eval(<<~JS) }
+        const buffers = [];
+        for (let i = 0; i < 4; i++) {
+          const ab = new ArrayBuffer(0, { maxByteLength: 4_000_000 });
+          ab.resize(4_000_000);
+          new Uint8Array(ab).fill(1);
+          buffers.push(ab);
+        }
+        forceGc();
+      JS
+  ensure
+    context&.dispose
+  end
+
+  def test_max_memory_counts_wasm_memory
+    if RUBY_ENGINE == "truffleruby"
+      skip "TruffleRuby does not yet implement max_memory"
+    end
+
+    context = MiniRacer::Context.new(max_memory: 10_000_000)
+    context.attach("forceGc", proc { context.low_memory_notification })
+
+    assert_raises(MiniRacer::V8OutOfMemoryError) { context.eval(<<~JS) }
+        const mem = new WebAssembly.Memory({ initial: 200 });
+        forceGc();
+        mem.buffer.byteLength;
+      JS
+  ensure
+    context&.dispose
+  end
+
+  def test_max_memory_serializes_small_typed_array_without_crashing
+    if RUBY_ENGINE == "truffleruby"
+      skip "TruffleRuby does not yet implement max_memory"
+    end
+
+    context = MiniRacer::Context.new(max_memory: 1_000_000)
+    assert_equal "\x01\x02\x03\x04".b,
+                 context.eval("new Uint8Array([1, 2, 3, 4])")
+  ensure
+    context&.dispose
+  end
+
   module Echo
     def self.say(thing)
       thing
