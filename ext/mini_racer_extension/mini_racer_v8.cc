@@ -76,60 +76,6 @@ enum : unsigned
     WATCHDOG_TERMINATION = 2,
 };
 
-class BoundedArrayBufferAllocator final : public v8::ArrayBuffer::Allocator
-{
-public:
-    explicit BoundedArrayBufferAllocator(size_t max_allocation_size)
-        : inner_(v8::ArrayBuffer::Allocator::NewDefaultAllocator()),
-          max_allocation_size_(std::min(inner_->MaxAllocationSize(), max_allocation_size)),
-          allocated_bytes_(0)
-    {
-    }
-
-    void *Allocate(size_t length) override
-    {
-        void *p = inner_->Allocate(length);
-        if (p)
-            allocated_bytes_.fetch_add(length, std::memory_order_relaxed);
-        return p;
-    }
-
-    void *AllocateUninitialized(size_t length) override
-    {
-        void *p = inner_->AllocateUninitialized(length);
-        if (p)
-            allocated_bytes_.fetch_add(length, std::memory_order_relaxed);
-        return p;
-    }
-
-    void Free(void *data, size_t length) override
-    {
-        if (data)
-            allocated_bytes_.fetch_sub(length, std::memory_order_relaxed);
-        inner_->Free(data, length);
-    }
-
-    size_t MaxAllocationSize() const override
-    {
-        return max_allocation_size_;
-    }
-
-    v8::PageAllocator *GetPageAllocator() override
-    {
-        return inner_->GetPageAllocator();
-    }
-
-    size_t allocated_bytes() const
-    {
-        return allocated_bytes_.load(std::memory_order_relaxed);
-    }
-
-private:
-    std::unique_ptr<v8::ArrayBuffer::Allocator> inner_;
-    size_t max_allocation_size_;
-    std::atomic<size_t> allocated_bytes_;
-};
-
 // NOTE: do *not* use thread_locals to store state. In single-threaded
 // mode, V8 runs on the same thread as Ruby and the Ruby runtime clobbers
 // thread-locals when it context-switches threads. Ruby 3.4.0 has a new
@@ -166,13 +112,53 @@ struct State
     bool verbose_exceptions;
     bool in_external_memory_check;
     std::atomic<bool> external_memory_check_pending;
+    std::atomic<size_t> allocated_external_bytes;
     std::vector<Callback*> callbacks;
     std::unique_ptr<v8::ArrayBuffer::Allocator> allocator;
-    BoundedArrayBufferAllocator *bounded_allocator;
     inline ~State();
 };
 
 namespace {
+
+class BoundedArrayBufferAllocator final : public v8::ArrayBuffer::Allocator
+{
+public:
+    BoundedArrayBufferAllocator(size_t max_allocation_size,
+                                std::atomic<size_t>& allocated_bytes)
+        : inner_(v8::ArrayBuffer::Allocator::NewDefaultAllocator()),
+          max_allocation_size_(std::min(inner_->MaxAllocationSize(), max_allocation_size)),
+          allocated_bytes_(allocated_bytes)
+    {
+    }
+
+    void *Allocate(size_t length) override
+    {
+        void *p = inner_->Allocate(length);
+        if (p) allocated_bytes_.fetch_add(length, std::memory_order_relaxed);
+        return p;
+    }
+
+    void *AllocateUninitialized(size_t length) override
+    {
+        void *p = inner_->AllocateUninitialized(length);
+        if (p) allocated_bytes_.fetch_add(length, std::memory_order_relaxed);
+        return p;
+    }
+
+    void Free(void *data, size_t length) override
+    {
+        if (data) allocated_bytes_.fetch_sub(length, std::memory_order_relaxed);
+        inner_->Free(data, length);
+    }
+
+    size_t MaxAllocationSize() const override { return max_allocation_size_; }
+    v8::PageAllocator *GetPageAllocator() override { return inner_->GetPageAllocator(); }
+
+private:
+    std::unique_ptr<v8::ArrayBuffer::Allocator> inner_;
+    size_t max_allocation_size_;
+    std::atomic<size_t>& allocated_bytes_;
+};
 
 // deliberately leaked on program exit,
 // not safe to destroy after main() returns
@@ -182,6 +168,21 @@ struct Serialized
 {
     uint8_t *data = nullptr;
     size_t   size = 0;
+
+    Serialized() = default;
+    Serialized(const Serialized&) = delete;
+    Serialized& operator=(const Serialized&) = delete;
+    Serialized& operator=(Serialized&& other) noexcept
+    {
+        if (this != &other) {
+            free(data);
+            data = other.data;
+            size = other.size;
+            other.data = nullptr;
+            other.size = 0;
+        }
+        return *this;
+    }
 
     Serialized(State& st, v8::Local<v8::Value> v)
     {
@@ -316,21 +317,13 @@ bool bubble_up_ruby_exception(State& st, v8::TryCatch *try_catch)
 bool confirm_external_memory_exceeded(State& st);
 void trigger_memory_error(State& st);
 
-// throws JS exception on serialization error
-bool reply(State& st, v8::Local<v8::Value> v, bool check_memory = false)
+bool serialize_reply(State& st, v8::Local<v8::Value> v, Serialized *out)
 {
     v8::TryCatch try_catch(st.isolate);
     {
         Serialized serialized(st, v);
         if (serialized.data) {
-            if (check_memory && confirm_external_memory_exceeded(st)) {
-                if (st.javascript_call_depth > 1)
-                    trigger_memory_error(st);
-                else
-                    st.err_reason = MEMORY_ERROR;
-                return false;
-            }
-            v8_reply(st.ruby_context, serialized.data, serialized.size);
+            *out = std::move(serialized);
             return true;
         }
     }
@@ -345,18 +338,27 @@ bool reply(State& st, v8::Local<v8::Value> v, bool check_memory = false)
     }
     Serialized serialized(st, v);
     if (serialized.data) {
-        if (check_memory && confirm_external_memory_exceeded(st)) {
-            if (st.javascript_call_depth > 1)
-                trigger_memory_error(st);
-            else
-                st.err_reason = MEMORY_ERROR;
-            return false;
-        }
-        v8_reply(st.ruby_context, serialized.data, serialized.size);
+        *out = std::move(serialized);
         return true;
     }
     try_catch.ReThrow();
-    return false; // exception pending if false
+    return false;
+}
+
+// throws JS exception on serialization error
+bool reply(State& st, v8::Local<v8::Value> v, bool check_memory = false)
+{
+    Serialized serialized;
+    if (!serialize_reply(st, v, &serialized)) return false;
+    if (check_memory && confirm_external_memory_exceeded(st)) {
+        if (st.javascript_call_depth > 1)
+            trigger_memory_error(st);
+        else
+            st.err_reason = MEMORY_ERROR;
+        return false;
+    }
+    v8_reply(st.ruby_context, serialized.data, serialized.size);
+    return true;
 }
 
 bool reply(State& st, v8::Local<v8::Value> result, v8::Local<v8::Value> err,
@@ -544,23 +546,25 @@ extern "C" void v8_global_init(void)
     v8::V8::Initialize();
 }
 
-uint64_t external_used_memory(State& st, v8::HeapStatistics& s)
+struct MemoryUsage
 {
-    uint64_t external = static_cast<uint64_t>(s.external_memory());
-    if (st.bounded_allocator) {
-        uint64_t allocated = static_cast<uint64_t>(st.bounded_allocator->allocated_bytes());
-        if (allocated > external) external = allocated;
-    }
-    return external;
-}
+    uint64_t heap;
+    uint64_t external;
 
-uint64_t total_used_memory(State& st, uint64_t *external_out = nullptr)
+    bool exceeds(int64_t limit) const
+    {
+        return limit > 0 && heap + external > static_cast<uint64_t>(limit);
+    }
+};
+
+MemoryUsage measure_memory(State& st)
 {
     v8::HeapStatistics s;
     st.isolate->GetHeapStatistics(&s);
-    uint64_t external = external_used_memory(st, s);
-    if (external_out) *external_out = external;
-    return static_cast<uint64_t>(s.used_heap_size()) + external;
+    uint64_t external = std::max<uint64_t>(
+        s.external_memory(),
+        st.allocated_external_bytes.load(std::memory_order_relaxed));
+    return {static_cast<uint64_t>(s.used_heap_size()), external};
 }
 
 void trigger_memory_error(State& st)
@@ -574,16 +578,14 @@ bool confirm_external_memory_exceeded(State& st)
 {
     if (st.max_memory <= 0 || st.isolate->IsExecutionTerminating())
         return false;
-    uint64_t external = 0;
-    uint64_t total = total_used_memory(st, &external);
-    uint64_t limit = static_cast<uint64_t>(st.max_memory);
-    if (external == 0 || total <= limit)
+    MemoryUsage usage = measure_memory(st);
+    if (usage.external == 0 || !usage.exceeds(st.max_memory))
         return false;
     st.in_external_memory_check = true;
     st.isolate->LowMemoryNotification();
     st.in_external_memory_check = false;
-    total = total_used_memory(st, &external);
-    return external > 0 && total > limit;
+    usage = measure_memory(st);
+    return usage.external > 0 && usage.exceeds(st.max_memory);
 }
 
 void v8_check_external_memory(v8::Isolate*, void *data)
@@ -599,17 +601,14 @@ void v8_gc_callback(v8::Isolate*, v8::GCType, v8::GCCallbackFlags, void *data)
     State& st = *static_cast<State*>(data);
     if (st.in_external_memory_check)
         return;
-    v8::HeapStatistics s;
-    st.isolate->GetHeapStatistics(&s);
-    uint64_t limit = static_cast<uint64_t>(st.max_memory);
-    if (static_cast<uint64_t>(s.used_heap_size()) > limit) {
+    MemoryUsage usage = measure_memory(st);
+    if (usage.heap > static_cast<uint64_t>(st.max_memory)) {
         trigger_memory_error(st);
         return;
     }
-    uint64_t external = external_used_memory(st, s);
-    if (external > 0 && static_cast<uint64_t>(s.used_heap_size()) + external > limit) {
-        if (!st.external_memory_check_pending.exchange(true, std::memory_order_acq_rel))
-            st.isolate->RequestInterrupt(v8_check_external_memory, data);
+    if (usage.external > 0 && usage.exceeds(st.max_memory) &&
+        !st.external_memory_check_pending.exchange(true, std::memory_order_acq_rel)) {
+        st.isolate->RequestInterrupt(v8_check_external_memory, data);
     }
 }
 
@@ -627,9 +626,8 @@ extern "C" State *v8_thread_init(Context *c, const uint8_t *snapshot_buf,
                                std::numeric_limits<size_t>::max()));
         if (snapshot_len > limit)
             limit = snapshot_len;
-        auto *bounded = new BoundedArrayBufferAllocator(limit);
-        st.bounded_allocator = bounded;
-        st.allocator.reset(bounded);
+        st.allocator.reset(
+            new BoundedArrayBufferAllocator(limit, st.allocated_external_bytes));
     } else {
         st.allocator.reset(v8::ArrayBuffer::Allocator::NewDefaultAllocator());
     }
