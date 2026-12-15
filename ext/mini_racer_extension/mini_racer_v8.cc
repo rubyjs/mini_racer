@@ -986,7 +986,10 @@ fail:
     if (!reply(st, result, err, cause == NO_ERROR)) {
         if (st.err_reason == MEMORY_ERROR) {
             cause = MEMORY_ERROR;
-            if (!nested) st.err_reason = NO_ERROR;
+            if (!nested && !st.terminate_requested.load() &&
+                !st.isolate->IsExecutionTerminating()) {
+                st.err_reason = NO_ERROR;
+            }
             goto fail;
         }
         assert(try_catch.HasCaught());
@@ -1086,7 +1089,10 @@ fail:
     if (!reply(st, result, err, cause == NO_ERROR)) {
         if (st.err_reason == MEMORY_ERROR) {
             cause = MEMORY_ERROR;
-            if (!nested) st.err_reason = NO_ERROR;
+            if (!nested && !st.terminate_requested.load() &&
+                !st.isolate->IsExecutionTerminating()) {
+                st.err_reason = NO_ERROR;
+            }
             goto fail;
         }
         assert(try_catch.HasCaught());

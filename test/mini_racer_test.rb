@@ -961,10 +961,37 @@ class MiniRacerTest < Minitest::Test
           }
         })
       JS
+
+    heap_getter_ctx = MiniRacer::Context.new(max_memory: 10_000_000)
+    assert_raises(MiniRacer::V8OutOfMemoryError) { heap_getter_ctx.eval(<<~JS) }
+        ({
+          get x() {
+            let s = [];
+            while (true) s.push("x".repeat(1000) + s.length);
+          }
+        })
+      JS
+
+    call_getter_ctx = MiniRacer::Context.new(max_memory: 10_000_000)
+    call_getter_ctx.eval(<<~JS)
+      function heapGetter() {
+        return {
+          get x() {
+            let s = [];
+            while (true) s.push("x".repeat(1000) + s.length);
+          }
+        };
+      }
+    JS
+    assert_raises(MiniRacer::V8OutOfMemoryError) do
+      call_getter_ctx.call("heapGetter")
+    end
   ensure
     context&.dispose
     combined&.dispose
     getter_ctx&.dispose
+    heap_getter_ctx&.dispose
+    call_getter_ctx&.dispose
   end
 
   def test_max_memory_counts_shared_array_buffers
