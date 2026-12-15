@@ -2,6 +2,7 @@
 #include "v8-profiler.h"
 #include "libplatform/libplatform.h"
 #include "mini_racer_v8.h"
+#include <algorithm>
 #include <atomic>
 #include <memory>
 #include <vector>
@@ -97,6 +98,7 @@ struct State
     v8::Persistent<v8::Value> ruby_exception;
     Context *ruby_context;
     int64_t max_memory;
+    int64_t max_marshal_size;
     int err_reason;
     // TerminateExecution() while idle doesn't make IsExecutionTerminating() true
     std::atomic<unsigned> terminate_requested;
@@ -120,17 +122,89 @@ namespace {
 // not safe to destroy after main() returns
 v8::Platform *platform;
 
+class BoundedSerializerDelegate final : public v8::ValueSerializer::Delegate
+{
+public:
+    BoundedSerializerDelegate(v8::Isolate *isolate, size_t max_capacity)
+        : isolate_(isolate), max_capacity_(max_capacity)
+    {
+    }
+
+    void ThrowDataCloneError(v8::Local<v8::String> message) override
+    {
+        if (limit_exceeded_) {
+            message = v8::String::NewFromUtf8Literal(
+                isolate_, "marshal size limit exceeded");
+        }
+        isolate_->ThrowException(v8::Exception::Error(message));
+    }
+
+    v8::Maybe<uint32_t> GetWasmModuleTransferId(
+        v8::Isolate *isolate, v8::Local<v8::WasmModuleObject>) override
+    {
+        auto msg = v8::String::NewFromUtf8Literal(
+            isolate, "#<Module> could not be cloned.");
+        ThrowDataCloneError(msg);
+        return v8::Nothing<uint32_t>();
+    }
+
+    void *ReallocateBufferMemory(void *old_buffer, size_t size,
+                                 size_t *actual_size) override
+    {
+        if (size > max_capacity_) {
+            limit_exceeded_ = true;
+            return nullptr;
+        }
+        void *p = realloc(old_buffer, size);
+        if (p) *actual_size = size;
+        return p;
+    }
+
+    void FreeBufferMemory(void *buffer) override
+    {
+        free(buffer);
+    }
+
+    bool limit_exceeded() const { return limit_exceeded_; }
+
+private:
+    v8::Isolate *isolate_;
+    size_t max_capacity_;
+    bool limit_exceeded_ = false;
+};
+
+enum class ReplyMode { Internal, Result, Diagnostic };
+
 struct Serialized
 {
     uint8_t *data = nullptr;
     size_t   size = 0;
+    bool     limit_exceeded = false;
 
-    Serialized(State& st, v8::Local<v8::Value> v)
+    Serialized(State& st, v8::Local<v8::Value> v, bool bounded = false)
     {
-        v8::ValueSerializer ser(st.isolate);
+        bool enforce = bounded && st.max_marshal_size > 0;
+        uint64_t payload64 = enforce ? static_cast<uint64_t>(st.max_marshal_size) + 64 : 0;
+        size_t max_payload = static_cast<size_t>(
+            std::min<uint64_t>(payload64, std::numeric_limits<size_t>::max()));
+        size_t max_capacity = static_cast<size_t>(
+            std::min<uint64_t>(payload64 * 2 + 4096, std::numeric_limits<size_t>::max()));
+        BoundedSerializerDelegate delegate(st.isolate, max_capacity);
+        v8::ValueSerializer ser(st.isolate, enforce ? &delegate : nullptr);
         ser.WriteHeader();
-        if (!ser.WriteValue(st.context, v).FromMaybe(false)) return; // exception pending
+        if (!ser.WriteValue(st.context, v).FromMaybe(false)) {
+            limit_exceeded = enforce && delegate.limit_exceeded();
+            return;
+        }
         auto pair = ser.Release();
+        if (enforce && pair.second > max_payload) {
+            free(pair.first);
+            limit_exceeded = true;
+            auto msg = v8::String::NewFromUtf8Literal(
+                st.isolate, "marshal size limit exceeded");
+            st.isolate->ThrowException(v8::Exception::Error(msg));
+            return;
+        }
         data = pair.first;
         size = pair.second;
     }
@@ -140,6 +214,19 @@ struct Serialized
         free(data);
     }
 };
+
+size_t bounded_error_len(const State& st, const char *p, size_t n)
+{
+    if (st.max_marshal_size <= 0) return n;
+    size_t cap = std::min<size_t>(
+        std::max<size_t>(static_cast<size_t>(st.max_marshal_size), 4096),
+        65536);
+    if (n <= cap) return n;
+    size_t len = cap;
+    while (len > 0 && (static_cast<unsigned char>(p[len]) & 0xC0) == 0x80)
+        len--;
+    return len;
+}
 
 void append_bytes(std::vector<char>& out, const char *p, size_t n)
 {
@@ -219,7 +306,11 @@ void set_fallback_error(State& st, v8::TryCatch *try_catch, int cause,
     if (cause == TERMINATED_ERROR) message = "terminated";
     if (message) {
         set_error_message(out, cause, message);
-    } else if (!set_error_message(out, cause, s)) {
+    } else if (*s) {
+        out.clear();
+        out.push_back(static_cast<char>(cause));
+        append_bytes(out, *s, bounded_error_len(st, *s, s.length()));
+    } else {
         set_error_message(out, cause, "unexpected failure");
     }
 }
@@ -256,14 +347,21 @@ bool bubble_up_ruby_exception(State& st, v8::TryCatch *try_catch)
 }
 
 // throws JS exception on serialization error
-bool reply(State& st, v8::Local<v8::Value> v)
+bool reply(State& st, v8::Local<v8::Value> v, ReplyMode mode = ReplyMode::Internal)
 {
+    bool bounded = (mode == ReplyMode::Result);
+    uint8_t marker = (mode == ReplyMode::Diagnostic) ? 'x' : 0;
     v8::TryCatch try_catch(st.isolate);
     {
-        Serialized serialized(st, v);
+        Serialized serialized(st, v, bounded);
         if (serialized.data) {
+            if (marker) v8_reply(st.ruby_context, &marker, 1);
             v8_reply(st.ruby_context, serialized.data, serialized.size);
             return true;
+        }
+        if (serialized.limit_exceeded) {
+            try_catch.ReThrow();
+            return false;
         }
     }
     if (!try_catch.CanContinue()) {
@@ -275,15 +373,18 @@ bool reply(State& st, v8::Local<v8::Value> v)
         try_catch.ReThrow();
         return false;
     }
-    Serialized serialized(st, v);
-    if (serialized.data)
+    Serialized serialized(st, v, bounded);
+    if (serialized.data) {
+        if (marker) v8_reply(st.ruby_context, &marker, 1);
         v8_reply(st.ruby_context, serialized.data, serialized.size);
-    else
+    } else {
         try_catch.ReThrow();
+    }
     return serialized.data != nullptr; // exception pending if false
 }
 
-bool reply(State& st, v8::Local<v8::Value> result, v8::Local<v8::Value> err)
+bool reply(State& st, v8::Local<v8::Value> result, v8::Local<v8::Value> err,
+           ReplyMode mode = ReplyMode::Internal)
 {
     v8::TryCatch try_catch(st.isolate);
     try_catch.SetVerbose(st.verbose_exceptions);
@@ -294,7 +395,7 @@ bool reply(State& st, v8::Local<v8::Value> result, v8::Local<v8::Value> err)
     }
     response->Set(st.context, 0, result).Check();
     response->Set(st.context, 1, err).Check();
-    if (reply(st, response)) return true;
+    if (reply(st, response, mode)) return true;
     if (!try_catch.CanContinue()) { // termination exception?
         try_catch.ReThrow();
         return false;
@@ -315,12 +416,14 @@ bool reply(State& st, v8::Local<v8::Value> result, v8::Local<v8::Value> err)
     }
     auto key = v8::String::NewFromUtf8Literal(st.isolate, "error");
     v8::Local<v8::String> val;
-    if (!v8::String::NewFromUtf8(st.isolate, message).ToLocal(&val)) {
+    size_t msg_len = *s ? bounded_error_len(st, *s, s.length()) : strlen(message);
+    if (!v8::String::NewFromUtf8(st.isolate, message, v8::NewStringType::kNormal,
+                                 static_cast<int>(msg_len)).ToLocal(&val)) {
         val = v8::String::NewFromUtf8Literal(st.isolate, "unexpected error");
     }
     error->Set(st.context, key, val).Check();
     response->Set(st.context, 0, error).Check();
-    if (!reply(st, response)) {
+    if (!reply(st, response, mode)) {
         try_catch.ReThrow();
         return false;
     }
@@ -379,9 +482,9 @@ v8::Local<v8::Value> to_error(State& st, v8::TryCatch *try_catch, int cause)
         v8::String::Utf8Value name(st.isolate, message->GetScriptResourceName());
         if (*s && *name) {
             buf.push_back(static_cast<char>(cause));
-            append_utf8(buf, s);
+            append_bytes(buf, *s, bounded_error_len(st, *s, s.length()));
             append_literal(buf, " at ");
-            append_utf8(buf, name);
+            append_bytes(buf, *name, bounded_error_len(st, *name, name.length()));
             auto line = message->GetLineNumber(st.context).FromMaybe(0);
             auto column = message->GetStartColumn(st.context).FromMaybe(0);
             append_format(buf, ":%d:%d", line, column);
@@ -419,20 +522,21 @@ v8::Local<v8::Value> to_error(State& st, v8::TryCatch *try_catch, int cause)
                         length = nl ? static_cast<size_t>(nl - *s) : slen;
                     }
                     buf.push_back(static_cast<char>(cause));
-                    append_bytes(buf, text, length);
+                    append_bytes(buf, text, bounded_error_len(st, text, length));
                     auto error = string_from_bytes(st.isolate, buf);
                     // A matching header can contain any number of message
                     // newlines; only the remaining stack belongs in backtrace.
                     size_t offset = length < slen ? length + 1 : slen;
                     buf.clear();
-                    append_bytes(buf, *s + offset, slen - offset);
+                    append_bytes(buf, *s + offset,
+                                 bounded_error_len(st, *s + offset, slen - offset));
                     auto stack = string_from_bytes(st.isolate, buf);
                     v8::Local<v8::Value> fields[] = {error, stack};
                     v8::Context::Scope context_scope(st.safe_context);
                     return v8::Array::New(st.isolate, fields, 2);
                 }
                 buf.push_back(static_cast<char>(cause));
-                append_utf8(buf, s);
+                append_bytes(buf, *s, bounded_error_len(st, *s, s.length()));
             } else {
                 set_fallback_error(st, try_catch, cause, buf);
             }
@@ -480,6 +584,7 @@ void v8_gc_callback(v8::Isolate*, v8::GCType, v8::GCCallbackFlags, void *data)
 
 extern "C" State *v8_thread_init(Context *c, const uint8_t *snapshot_buf,
                                  size_t snapshot_len, int64_t max_memory,
+                                 int64_t max_marshal_size,
                                  int verbose_exceptions)
 {
     State *pst = new State{};
@@ -497,6 +602,7 @@ extern "C" State *v8_thread_init(Context *c, const uint8_t *snapshot_buf,
     }
     st.isolate = v8::Isolate::New(params);
     st.max_memory = max_memory;
+    st.max_marshal_size = max_marshal_size;
     if (st.max_memory > 0)
         st.isolate->AddGCEpilogueCallback(v8_gc_callback, pst);
     {
@@ -555,7 +661,7 @@ void v8_api_callback(const v8::FunctionCallbackInfo<v8::Value>& info)
     auto id = v8::Int32::New(st.isolate, cb->id);
     request->Set(st.context, info.Length(), id).Check(); // callback id
     {
-        Serialized serialized(st, request);
+        Serialized serialized(st, request, true);
         if (!serialized.data) return; // exception pending
         uint8_t marker = 'c'; // callback marker
         v8_reply(st.ruby_context, &marker, 1);
@@ -839,7 +945,7 @@ fail:
                           cause == MEMORY_ERROR ? "out of memory" : "terminated");
         err = string_from_bytes(st.isolate, buf);
     }
-    if (!reply(st, result, err)) {
+    if (!reply(st, result, err, cause == NO_ERROR ? ReplyMode::Result : ReplyMode::Diagnostic)) {
         assert(try_catch.HasCaught());
         goto fail; // retry; can be termination exception
     }
@@ -934,7 +1040,7 @@ fail:
                           cause == MEMORY_ERROR ? "out of memory" : "terminated");
         err = string_from_bytes(st.isolate, buf);
     }
-    if (!reply(st, result, err)) {
+    if (!reply(st, result, err, cause == NO_ERROR ? ReplyMode::Result : ReplyMode::Diagnostic)) {
         assert(try_catch.HasCaught());
         goto fail; // retry; can be termination exception
     }

@@ -388,4 +388,30 @@ class MiniRacerSingleThreadedTest < Minitest::Test
       raise "child failed with status #{status.inspect}" unless status.success?
     RUBY
   end
+
+  def test_max_marshal_size
+    assert_single_threaded_script <<~'RUBY'
+      context = MiniRacer::Context.new(max_marshal_size: 100_000)
+      raise "expected valid string" unless context.eval("'x'.repeat(50_000)").bytesize == 50_000
+
+      begin
+        context.eval("'x'.repeat(200_000)")
+        raise "expected marshal size error"
+      rescue MiniRacer::RuntimeError => e
+        raise "unexpected error: #{e.message}" unless e.message.include?("marshal size limit exceeded")
+      end
+
+      called = false
+      context.attach("cb", proc { called = true })
+      begin
+        context.eval("let x = { a: 'x'.repeat(200) }; for (let i = 0; i < 20; i++) x = [x, x]; cb(x);")
+        raise "expected callback marshal size error"
+      rescue MiniRacer::RuntimeError => e
+        raise "unexpected error: #{e.message}" unless e.message.include?("marshal size limit exceeded")
+      end
+      raise "callback should not have run" if called
+
+      raise "context unusable after error" unless context.eval("1 + 1") == 2
+    RUBY
+  end
 end

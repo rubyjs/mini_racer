@@ -65,6 +65,11 @@ static inline void rb_thread_lock_native_thread(void)
 #define BIGINT_STACK_WORDS 64
 #define BIGINT_MAX_BYTES (16 * 1024 * 1024)
 #define SERIALIZE_MAX_DEPTH 512
+#define DES_SCALAR_COST 8
+#define DES_OBJECT_COST 40
+#define DES_FRAME_COST 64
+#define DES_CALLBACK_ENVELOPE (DES_OBJECT_COST + DES_SCALAR_COST)
+#define DES_REPLY_ENVELOPE (DES_OBJECT_COST + DES_OBJECT_COST)
 
 // mostly RO: assigned once by platform_set_flag1 while holding |flags_mtx|,
 // from then on read-only and accessible without holding locks
@@ -135,7 +140,7 @@ typedef struct Context
     // gets too complicated
     atomic_int quit;
     int verbose_exceptions;
-    int64_t idle_gc, max_memory, timeout;
+    int64_t idle_gc, max_memory, max_marshal_size, timeout;
     struct State *pst; // used by v8 thread
     VALUE procs;       // array of js -> ruby callbacks
     VALUE exception;   // pending exception or Qnil
@@ -221,18 +226,23 @@ static void *rendezvous_callback(void *arg);
 // note: must be stack-allocated or VALUEs won't be visible to ruby's GC
 typedef struct State
 {
-    VALUE   a, b;
-    uint8_t verbatim_keys:1;
+    VALUE    a, b;
+    long     ref_id;
+    uint64_t start_bytes;
+    uint8_t  verbatim_keys:1;
 } State;
 
 // note: must be stack-allocated or VALUEs won't be visible to ruby's GC
 typedef struct DesCtx
 {
     State   *tos;
-    VALUE   refs; // object refs array
-    uint8_t transcode_latin1:1;
-    char    err[64];
-    State   stack[512];
+    VALUE    refs; // object refs array
+    VALUE    ref_sizes;
+    uint64_t max_marshal_size;
+    uint64_t expanded_bytes;
+    uint8_t  transcode_latin1:1;
+    char     err[64];
+    State    stack[512];
 } DesCtx;
 
 struct rendezvous_nogvl
@@ -248,15 +258,40 @@ struct rendezvous_des
 {
     DesCtx *d;
     Buf *res;
+    size_t offset;
 };
 
-static void DesCtx_init(DesCtx *c)
+static void DesCtx_init(DesCtx *c, uint64_t max_marshal_size)
 {
-    c->tos  = c->stack;
-    c->refs = rb_ary_new();
-    *c->tos = (State){Qundef, Qundef, /*verbatim_keys*/0};
-    *c->err = '\0';
+    c->tos              = c->stack;
+    c->refs             = rb_ary_new();
+    c->ref_sizes        = max_marshal_size > 0 ? rb_ary_new() : Qnil;
+    c->max_marshal_size = max_marshal_size;
+    c->expanded_bytes   = 0;
+    *c->tos             = (State){Qundef, Qundef, -1, 0, /*verbatim_keys*/0};
+    *c->err             = '\0';
     c->transcode_latin1 = 1; // convert to utf8
+}
+
+static void des_charge(DesCtx *c, uint64_t bytes)
+{
+    if (c->max_marshal_size == 0)
+        return;
+    if (bytes > c->max_marshal_size ||
+        c->expanded_bytes > c->max_marshal_size - bytes) {
+        rb_raise(runtime_error, "marshal size limit exceeded");
+    }
+    c->expanded_bytes += bytes;
+}
+
+static uint32_t des_register_ref(DesCtx *c, VALUE v, VALUE size_val)
+{
+    long id = RARRAY_LEN(c->refs);
+
+    rb_ary_push(c->refs, v);
+    if (c->max_marshal_size > 0)
+        rb_ary_push(c->ref_sizes, size_val);
+    return (uint32_t)id;
 }
 
 static void put(DesCtx *c, VALUE v)
@@ -290,81 +325,132 @@ static void put(DesCtx *c, VALUE v)
     }
 }
 
-static void push(DesCtx *c, VALUE v)
+static void des_emit(DesCtx *c, VALUE v, uint64_t size, int is_ref)
 {
+    if (is_ref)
+        des_register_ref(c, v, ULL2NUM(size));
+    put(c, v);
+}
+
+static void push_container(DesCtx *c, VALUE v, int is_ref)
+{
+    uint64_t start = c->expanded_bytes;
+    long id = -1;
+
     if (*c->err)
         return;
+    des_charge(c, DES_OBJECT_COST);
     if (c->tos == endof(c->stack) - 1) {
         snprintf(c->err, sizeof(c->err), "stack overflow");
         return;
     }
-    *++c->tos = (State){v, Qundef, /*verbatim_keys*/0};
-    rb_ary_push(c->refs, v);
+    if (is_ref)
+        id = (long)des_register_ref(c, v, Qnil);
+    *++c->tos = (State){v, Qundef, id, start, /*verbatim_keys*/0};
 }
 
 // see also des_named_props_end
 static void pop(DesCtx *c)
 {
+    State frame;
+
     if (*c->err)
         return;
     if (c->tos == c->stack) {
         snprintf(c->err, sizeof(c->err), "stack underflow");
         return;
     }
-    put(c, (*c->tos--).a);
+    frame = *c->tos--;
+    if (frame.ref_id >= 0 && c->max_marshal_size > 0)
+        rb_ary_store(c->ref_sizes, frame.ref_id,
+                     ULL2NUM(c->expanded_bytes - frame.start_bytes));
+    put(c, frame.a);
 }
 
 static void des_null(void *arg)
 {
-    put(arg, Qnil);
+    DesCtx *c = arg;
+
+    des_charge(c, DES_SCALAR_COST);
+    put(c, Qnil);
 }
 
 static void des_undefined(void *arg)
 {
-    put(arg, Qnil);
+    DesCtx *c = arg;
+
+    des_charge(c, DES_SCALAR_COST);
+    put(c, Qnil);
 }
 
-static void des_bool(void *arg, int v)
+static void des_bool(void *arg, int v, int is_ref)
 {
-    put(arg, v ? Qtrue : Qfalse);
+    DesCtx *c = arg;
+
+    des_charge(c, DES_SCALAR_COST);
+    des_emit(c, v ? Qtrue : Qfalse, DES_SCALAR_COST, is_ref);
 }
 
 static void des_int(void *arg, int64_t v)
 {
-    put(arg, LL2NUM((LONG_LONG)v));
+    DesCtx *c = arg;
+
+    des_charge(c, DES_SCALAR_COST);
+    put(c, LL2NUM((LONG_LONG)v));
 }
 
-static void des_num(void *arg, double v)
+static void des_num(void *arg, double v, int is_ref)
 {
+    DesCtx *c = arg;
+    VALUE r;
+    uint64_t size = DES_SCALAR_COST;
+
     if (isfinite(v) && v == trunc(v)) {
         // INT64_MAX is not exactly representable as a double: it rounds up to
         // 2^63, which would let 2^63 through and make the cast undefined.
         if (v >= -0x1p63 && v < 0x1p63) {
-            put(arg, LL2NUM((LONG_LONG)v));
+            int64_t iv = (int64_t)v;
+            if (!FIXABLE(iv))
+                size = DES_OBJECT_COST + DES_SCALAR_COST;
+            des_charge(c, size);
+            r = LL2NUM((LONG_LONG)iv);
         } else {
-            put(arg, rb_dbl2big(v));
+            int exp = 0;
+            frexp(v, &exp);
+            size = DES_OBJECT_COST + (uint64_t)((exp + 7) / 8);
+            des_charge(c, size);
+            r = rb_dbl2big(v);
         }
     } else {
-        put(arg, DBL2NUM(v));
+        des_charge(c, size);
+        r = DBL2NUM(v);
+        if (!RB_FLONUM_P(r)) {
+            des_charge(c, DES_OBJECT_COST);
+            size = DES_OBJECT_COST + DES_SCALAR_COST;
+        }
     }
+    des_emit(c, r, size, is_ref);
 }
 
 static void des_date(void *arg, double v)
 {
+    DesCtx *c = arg;
     double sec, usec;
 
+    des_charge(c, DES_OBJECT_COST);
     if (!isfinite(v))
         rb_raise(rb_eRangeError, "invalid Date");
     sec = v/1e3;
     usec = 1e3 * fmod(v, 1e3);
-    put(arg, rb_time_new(sec, usec));
+    des_emit(c, rb_time_new(sec, usec), DES_OBJECT_COST, 1);
 }
 
 // note: v8 stores bigints as a sign plus little-endian 64-bit magnitude words
-static void des_bigint(void *arg, const void *p, size_t n, int sign)
+static void des_bigint(void *arg, const void *p, size_t n, int sign, int is_ref)
 {
     VALUE v;
     DesCtx *c;
+    uint64_t size;
     int flags;
 
     c = arg;
@@ -378,6 +464,8 @@ static void des_bigint(void *arg, const void *p, size_t n, int sign)
         snprintf(c->err, sizeof(c->err), "bigint too big");
         return;
     }
+    size = n == 0 ? DES_SCALAR_COST : DES_OBJECT_COST + (uint64_t)n;
+    des_charge(c, size);
     if (n == 0) {
         v = INT2FIX(0);
     } else {
@@ -386,12 +474,16 @@ static void des_bigint(void *arg, const void *p, size_t n, int sign)
             flags |= INTEGER_PACK_NEGATIVE;
         v = rb_integer_unpack(p, n/sizeof(uint64_t), sizeof(uint64_t), 0, flags);
     }
-    put(c, v);
+    des_emit(c, v, size, is_ref);
 }
 
-static void des_string(void *arg, const char *s, size_t n)
+static void des_string(void *arg, const char *s, size_t n, int is_ref)
 {
-    put(arg, rb_utf8_str_new(s, n));
+    DesCtx *c = arg;
+    uint64_t size = DES_OBJECT_COST + (uint64_t)n;
+
+    des_charge(c, size);
+    des_emit(c, rb_utf8_str_new(s, n), size, is_ref);
 }
 
 static VALUE str_encode_bang(VALUE v)
@@ -400,16 +492,25 @@ static VALUE str_encode_bang(VALUE v)
     return rb_funcall(v, rb_intern("encode!"), 1, rb_str_new_cstr("UTF-8"));
 }
 
-static void des_string8(void *arg, const uint8_t *s, size_t n)
+static void des_string8(void *arg, const uint8_t *s, size_t n, int is_ref)
 {
     rb_encoding *e;
     DesCtx *c;
     VALUE v;
+    uint64_t size;
 
     c = arg;
     if (*c->err)
         return;
+    size = DES_OBJECT_COST + (uint64_t)n;
     if (c->transcode_latin1) {
+        if (c->max_marshal_size > 0) {
+            size_t i, extra = 0;
+            for (i = 0; i < n; i++)
+                extra += (s[i] >= 0x80);
+            size += (uint64_t)extra;
+        }
+        des_charge(c, size);
         e = rb_enc_find("ISO-8859-1"); // TODO cache?
         if (!e) {
             snprintf(c->err, sizeof(c->err), "no ISO-8859-1 encoding");
@@ -418,26 +519,67 @@ static void des_string8(void *arg, const uint8_t *s, size_t n)
         v = rb_enc_str_new((char *)s, n, e);
         v = str_encode_bang(v); // cannot fail
     } else {
+        des_charge(c, size);
         v = rb_enc_str_new((char *)s, n, rb_ascii8bit_encoding());
     }
-    put(c, v);
+    des_emit(c, v, size, is_ref);
+}
+
+static size_t utf16le_utf8_len(const uint8_t *s, size_t n)
+{
+    size_t i, out = 0;
+
+    for (i = 0; i + 1 < n; i += 2) {
+        uint16_t u = (uint16_t)s[i] | ((uint16_t)s[i + 1] << 8);
+        if (u < 0x80) {
+            out += 1;
+        } else if (u < 0x800) {
+            out += 2;
+        } else if (u >= 0xD800 && u <= 0xDBFF && i + 3 < n) {
+            uint16_t u2 = (uint16_t)s[i + 2] | ((uint16_t)s[i + 3] << 8);
+            if (u2 >= 0xDC00 && u2 <= 0xDFFF) {
+                out += 4;
+                i += 2;
+            } else {
+                return n;
+            }
+        } else if (u >= 0xD800 && u <= 0xDFFF) {
+            return n;
+        } else {
+            out += 3;
+        }
+    }
+    return out;
 }
 
 // des_string16: |s| is not word aligned
 // des_string16: |n| is in bytes, not code points
-static void des_string16(void *arg, const void *s, size_t n)
+static void des_string16(void *arg, const void *s, size_t n, int is_ref)
 {
     rb_encoding *e;
     VALUE v, r;
     DesCtx *c;
+    size_t charge_bytes;
+    uint64_t size;
     int exc;
 
     c = arg;
     if (*c->err)
         return;
     // TODO(bnoordhuis) replace this hack with something more principled
-    if (n == sizeof(js_function_marker) && !memcmp(js_function_marker, s, n))
-        return put(c, rb_funcall(js_function_class, rb_intern("new"), 0));
+    if (n == sizeof(js_function_marker) && !memcmp(js_function_marker, s, n)) {
+        des_charge(c, DES_OBJECT_COST);
+        v = rb_funcall(js_function_class, rb_intern("new"), 0);
+        return des_emit(c, v, DES_OBJECT_COST, is_ref);
+    }
+    charge_bytes = n;
+    if (c->max_marshal_size > 0) {
+        size_t utf8_len = utf16le_utf8_len((const uint8_t *)s, n);
+        if (utf8_len > charge_bytes)
+            charge_bytes = utf8_len;
+    }
+    size = DES_OBJECT_COST + (uint64_t)charge_bytes;
+    des_charge(c, size);
     e = rb_enc_find("UTF-16LE"); // TODO cache?
     if (!e) {
         snprintf(c->err, sizeof(c->err), "no UTF16-LE encoding");
@@ -450,21 +592,34 @@ static void des_string16(void *arg, const void *s, size_t n)
     if (exc) {
         rb_set_errinfo(Qnil);
         r = v;
+    } else if ((size_t)RSTRING_LEN(r) > charge_bytes) {
+        uint64_t extra = (uint64_t)((size_t)RSTRING_LEN(r) - charge_bytes);
+        des_charge(c, extra);
+        size += extra;
     }
-    put(c, r);
+    des_emit(c, r, size, is_ref);
 }
 
 // ruby doesn't really have a concept of a byte array so store it as
 // an 8-bit string instead; it's either that or a regular array of
 // numbers, but the latter is markedly less efficient, storage-wise
-static void des_arraybuffer(void *arg, const void *s, size_t n)
+static uint32_t des_arraybuffer(void *arg, const void *s, size_t n)
 {
-    put(arg, rb_enc_str_new((char *)s, n, rb_ascii8bit_encoding()));
+    DesCtx *c = arg;
+    uint64_t size = DES_OBJECT_COST + (uint64_t)n;
+    VALUE v;
+    uint32_t id;
+
+    des_charge(c, size);
+    v = rb_enc_str_new((char *)s, n, rb_ascii8bit_encoding());
+    id = des_register_ref(c, v, ULL2NUM(size));
+    put(c, v);
+    return id;
 }
 
 static void des_array_begin(void *arg)
 {
-    push(arg, rb_ary_new());
+    push_container(arg, rb_ary_new(), 1);
 }
 
 static void des_array_end(void *arg)
@@ -474,7 +629,7 @@ static void des_array_end(void *arg)
 
 static void des_named_props_begin(void *arg)
 {
-    push(arg, rb_hash_new());
+    push_container(arg, rb_hash_new(), 0);
 }
 
 // see also pop
@@ -494,7 +649,7 @@ static void des_named_props_end(void *arg)
 
 static void des_object_begin(void *arg)
 {
-    push(arg, rb_hash_new());
+    push_container(arg, rb_hash_new(), 1);
 }
 
 static void des_object_end(void *arg)
@@ -504,11 +659,11 @@ static void des_object_end(void *arg)
 
 static void des_map_begin(void *arg)
 {
-    DesCtx *c;
+    DesCtx *c = arg;
 
-    c = arg;
-    push(c, rb_hash_new());
-    c->tos->verbatim_keys = 1; // don't stringify or intern keys
+    push_container(c, rb_hash_new(), 1);
+    if (!*c->err)
+        c->tos->verbatim_keys = 1; // don't stringify or intern keys
 }
 
 static void des_map_end(void *arg)
@@ -518,17 +673,36 @@ static void des_map_end(void *arg)
 
 static void des_object_ref(void *arg, uint32_t id)
 {
-    DesCtx *c;
+    DesCtx *c = arg;
     VALUE v;
 
-    c = arg;
-    v = rb_ary_entry(c->refs, id);
+    if ((long)id >= RARRAY_LEN(c->refs))
+        rb_raise(runtime_error, "bad object ref");
+    v = rb_ary_entry(c->refs, (long)id);
+    if (c->max_marshal_size > 0) {
+        VALUE sz = rb_ary_entry(c->ref_sizes, (long)id);
+        if (NIL_P(sz))
+            rb_raise(runtime_error, "cyclic object graph");
+        des_charge(c, NUM2ULL(sz));
+    }
     put(c, v);
+}
+
+static void des_alias_ref(void *arg, uint32_t id)
+{
+    DesCtx *c = arg;
+    VALUE v = rb_ary_entry(c->refs, (long)id);
+    VALUE sz = c->max_marshal_size > 0 ? rb_ary_entry(c->ref_sizes, (long)id) : Qnil;
+
+    des_register_ref(c, v, sz);
 }
 
 static void des_error_begin(void *arg)
 {
-    push(arg, rb_ary_new());
+    DesCtx *c = arg;
+
+    push_container(c, rb_obj_alloc(script_error), 1);
+    push_container(c, rb_hash_new(), 0);
 }
 
 static void des_error_end(void *arg)
@@ -539,12 +713,12 @@ static void des_error_end(void *arg)
     c = arg;
     if (*c->err)
         return;
-    if (c->tos == c->stack) {
+    if (c->tos - c->stack < 2) {
         snprintf(c->err, sizeof(c->err), "stack underflow");
         return;
     }
+    h = (*c->tos--).a;
     a = &c->tos->a;
-    h = rb_ary_pop(*a);
     message = rb_hash_aref(h, rb_str_new_cstr("message"));
     stack = rb_hash_aref(h, rb_str_new_cstr("stack"));
     cause = rb_hash_aref(h, rb_str_new_cstr("cause"));
@@ -554,7 +728,16 @@ static void des_error_end(void *arg)
         newline = rb_str_new_cstr("\n");
         message = rb_funcall(message, rb_intern("concat"), 2, newline, stack);
     }
-    *a = rb_class_new_instance(1, &message, script_error);
+    if (c->max_marshal_size > 0 && RB_TYPE_P(message, T_STRING)) {
+        const char *p = RSTRING_PTR(message);
+        long i, len = RSTRING_LEN(message);
+        uint64_t frames = 0;
+        for (i = 0; i < len; i++)
+            frames += (p[i] == '\n');
+        if (frames > 0)
+            des_charge(c, frames * DES_FRAME_COST);
+    }
+    rb_obj_call_init(*a, 1, &message);
     if (!NIL_P(cause))
         rb_iv_set(*a, "@cause", cause);
     pop(c);
@@ -1006,7 +1189,8 @@ static void *v8_thread_start(void *arg)
     c = arg;
     barrier_wait(&c->early_init);
     v8_once_init();
-    v8_thread_init(c, c->snapshot.buf, c->snapshot.len, c->max_memory, c->verbose_exceptions);
+    v8_thread_init(c, c->snapshot.buf, c->snapshot.len, c->max_memory,
+                   c->max_marshal_size, c->verbose_exceptions);
     while (c->quit < 2)
         pthread_cond_wait(&c->cv, &c->mtx);
     context_destroy(c);
@@ -1023,6 +1207,8 @@ static VALUE deserialize1(DesCtx *d, const uint8_t *p, size_t n)
         rb_raise(runtime_error, "%s", d->err);
     if (d->tos != d->stack) // should not happen
         rb_raise(runtime_error, "parse stack not empty");
+    RB_GC_GUARD(d->refs);
+    RB_GC_GUARD(d->ref_sizes);
     return d->tos->a;
 }
 
@@ -1033,7 +1219,7 @@ static VALUE deserialize(VALUE arg)
 
     a = (void *)arg;
     b = a->res;
-    return deserialize1(a->d, b->buf, b->len);
+    return deserialize1(a->d, b->buf + a->offset, b->len - a->offset);
 }
 
 // called with |rr_mtx| and GVL held; can raise exception
@@ -1051,7 +1237,7 @@ static VALUE rendezvous_callback_do(VALUE arg)
     c = a->context;
     assert(b->len > 0);
     assert(*b->buf == 'c');
-    DesCtx_init(&d);
+    DesCtx_init(&d, c->max_marshal_size > 0 ? (uint64_t)c->max_marshal_size + DES_CALLBACK_ENVELOPE : 0);
     args = deserialize1(&d, b->buf+1, b->len-1); // skip 'c' marker
     func = rb_ary_pop(args); // callback id
     if (!RB_INTEGER_TYPE_P(func))
@@ -1476,7 +1662,12 @@ static VALUE rendezvous1(Context *c, Buf *req, DesCtx *d)
             rb_raise(context_disposed_error, "disposed context");
         rb_exc_raise(r);
     }
-    r = rb_protect(deserialize, (VALUE)&(struct rendezvous_des){d, &res}, &exc);
+    size_t offset = 0;
+    if (res.len > 1 && *res.buf == 'x') {
+        d->max_marshal_size = 0;
+        offset = 1;
+    }
+    r = rb_protect(deserialize, (VALUE)&(struct rendezvous_des){d, &res, offset}, &exc);
     buf_reset(&res);
     if (exc) {
         r = rb_errinfo();
@@ -1490,7 +1681,15 @@ static VALUE rendezvous(Context *c, Buf *req)
 {
     DesCtx d;
 
-    DesCtx_init(&d);
+    DesCtx_init(&d, 0);
+    return rendezvous1(c, req, &d);
+}
+
+static VALUE rendezvous_limited(Context *c, Buf *req)
+{
+    DesCtx d;
+
+    DesCtx_init(&d, c->max_marshal_size > 0 ? (uint64_t)c->max_marshal_size + DES_REPLY_ENVELOPE : 0);
     return rendezvous1(c, req, &d);
 }
 
@@ -1836,7 +2035,7 @@ static VALUE context_call_common(int argc, VALUE *argv, VALUE self, char op)
         rb_raise(runtime_error, "Context.call: %s", s.err);
     }
     // response is [result, err] array
-    a = rendezvous(c, &s.b); // takes ownership of |s.b|
+    a = rendezvous_limited(c, &s.b); // takes ownership of |s.b|
     e = rb_ary_pop(a);
     handle_exception(e);
     return rb_ary_pop(a);
@@ -1874,7 +2073,7 @@ static VALUE context_eval_common(int argc, VALUE *argv, VALUE self, char op)
     add_string(&s, source);
     ser_array_end(&s, 2);
     // response is [result, errname] array
-    a = rendezvous(c, &s.b); // takes ownership of |s.b|
+    a = rendezvous_limited(c, &s.b); // takes ownership of |s.b|
     e = rb_ary_pop(a);
     handle_exception(e);
     return rb_ary_pop(a);
@@ -2134,6 +2333,13 @@ static VALUE context_initialize(int argc, VALUE *argv, VALUE self)
             c->max_memory = FIX2LONG(v);
             if (c->max_memory < 0 || c->max_memory >= UINT32_MAX)
                 rb_raise(rb_eArgError, "bad max_memory");
+        } else if (!strcmp(s, "max_marshal_size")) {
+            if (NIL_P(v))
+                continue;
+            Check_Type(v, T_FIXNUM);
+            c->max_marshal_size = FIX2LONG(v);
+            if (c->max_marshal_size < 0 || c->max_marshal_size >= UINT32_MAX)
+                rb_raise(rb_eArgError, "bad max_marshal_size");
         } else if (!strcmp(s, "marshal_stack_depth")) { // backcompat, ignored
             Check_Type(v, T_FIXNUM);
         } else if (!strcmp(s, "timeout")) {
@@ -2156,7 +2362,9 @@ static VALUE context_initialize(int argc, VALUE *argv, VALUE self)
 init:
     if (single_threaded) {
         v8_once_init();
-        c->pst = v8_thread_init(c, c->snapshot.buf, c->snapshot.len, c->max_memory, c->verbose_exceptions);
+        c->pst = v8_thread_init(c, c->snapshot.buf, c->snapshot.len,
+                                c->max_memory, c->max_marshal_size,
+                                c->verbose_exceptions);
     } else {
         cause = "pthread_attr_init";
         if ((r = pthread_attr_init(&attr)))
@@ -2228,7 +2436,7 @@ static VALUE snapshot_initialize(int argc, VALUE *argv, VALUE self)
     ser_init1(&s, 'T');
     add_string(&s, code);
     // response is [arraybuffer, error]
-    DesCtx_init(&d);
+    DesCtx_init(&d, 0);
     d.transcode_latin1 = 0; // don't mangle snapshot binary data
     a = rendezvous1(c, &s.b, &d);
     e = rb_ary_pop(a);
@@ -2258,7 +2466,7 @@ static VALUE snapshot_warmup(VALUE self, VALUE arg)
     add_string(&s, arg);
     ser_array_end(&s, 2);
     // response is [arraybuffer, error]
-    DesCtx_init(&d);
+    DesCtx_init(&d, 0);
     d.transcode_latin1 = 0; // don't mangle snapshot binary data
     a = rendezvous1(c, &s.b, &d);
     e = rb_ary_pop(a);

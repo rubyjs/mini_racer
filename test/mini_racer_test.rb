@@ -2752,4 +2752,374 @@ class MiniRacerTest < Minitest::Test
     assert e
     assert_equal(e.message.encoding.to_s, "UTF-8")
   end
+
+  def test_object_ref_alignment_across_v8_receiver_types
+    if RUBY_ENGINE == "truffleruby"
+      skip "C extension is not used on TruffleRuby"
+    end
+
+    context = MiniRacer::Context.new
+
+    result =
+      context.eval(
+        "(() => { const a = { x: 1 }; return [new Date(0), a, a]; })()"
+      )
+    assert_equal Time.at(0), result[0]
+    assert_equal({ "x" => 1 }, result[1])
+    assert_equal({ "x" => 1 }, result[2])
+
+    result =
+      context.eval(
+        "(() => { const e = new Error('boom'); const o = { k: 1 }; return [e, o, o]; })()"
+      )
+    assert_kind_of MiniRacer::ScriptError, result[0]
+    assert_equal({ "k" => 1 }, result[1])
+    assert_equal({ "k" => 1 }, result[2])
+
+    result =
+      context.eval(
+        "(() => { const e = new Error('boom', { cause: { x: 2 } }); return [e, e, e.cause]; })()"
+      )
+    assert_kind_of MiniRacer::ScriptError, result[0]
+    assert_same result[0], result[1]
+    assert_equal({ "x" => 2 }, result[0].cause)
+    assert_equal({ "x" => 2 }, result[2])
+
+    result =
+      context.eval(
+        "(() => { const u = new Uint8Array([1, 2, 3]); return [u, u]; })()"
+      )
+    assert_equal ["\x01\x02\x03".b, "\x01\x02\x03".b], result
+
+    result = context.eval(<<~JS)
+      (() => {
+        const ab = new ArrayBuffer(8);
+        new Uint8Array(ab).set([1, 2, 3, 4, 5, 6, 7, 8]);
+        const u1 = new Uint8Array(ab);
+        const u2 = new Uint8Array(ab, 4, 4);
+        const o = { k: 1 };
+        return [ab, u1, u1, u2, u2, o, o];
+      })();
+    JS
+    bytes = "\x01\x02\x03\x04\x05\x06\x07\x08".b
+    assert_equal(
+      [bytes, bytes, bytes, bytes, bytes, { "k" => 1 }, { "k" => 1 }],
+      result
+    )
+
+    result = context.eval(<<~JS)
+      (() => {
+        const a = [1];
+        a.foo = { x: 2 };
+        const sparse = [];
+        sparse[1000] = 3;
+        sparse.bar = 4;
+        const o = { k: 1 };
+        return [a, a.foo, sparse, o, o];
+      })();
+    JS
+    assert_equal([[1], { "x" => 2 }, [3], { "k" => 1 }, { "k" => 1 }], result)
+
+    result = context.eval(<<~JS)
+      (() => {
+        const o = { k: 1 };
+        const b = Object(1n);
+        return [new Boolean(false), new Boolean(true), new Number(42), new String("hi"), /abc/i, b, b, o, o];
+      })();
+    JS
+    assert_equal(
+      [false, true, 42, "hi", "abc", 1, 1, { "k" => 1 }, { "k" => 1 }],
+      result
+    )
+
+    result = context.eval(<<~JS)
+      (() => {
+        const o = { k: 1 };
+        return [
+          new String("世"),
+          /世/,
+          new Error("世"),
+          "a",
+          new String("世"),
+          /世/,
+          new Error("世"),
+          o,
+          o,
+        ];
+      })();
+    JS
+    assert_equal "世", result[0]
+    assert_equal "世", result[1]
+    assert_kind_of MiniRacer::ScriptError, result[2]
+    assert_includes result[2].message, "世"
+    assert_equal "a", result[3]
+    assert_equal "世", result[4]
+    assert_equal "世", result[5]
+    assert_kind_of MiniRacer::ScriptError, result[6]
+    assert_includes result[6].message, "世"
+    assert_equal({ "k" => 1 }, result[7])
+    assert_equal({ "k" => 1 }, result[8])
+
+    cyclic_err =
+      context.eval(
+        "(() => { const e = new Error('boom'); e.cause = e; return e; })()"
+      )
+    assert_kind_of MiniRacer::ScriptError, cyclic_err
+    assert_same cyclic_err, cyclic_err.cause
+  end
+
+  def test_max_marshal_size_option_validation
+    context = MiniRacer::Context.new(max_marshal_size: nil)
+    assert_equal 2, context.eval("1 + 1")
+
+    context = MiniRacer::Context.new(max_marshal_size: 0)
+    assert_equal 2, context.eval("1 + 1")
+
+    assert_raises(ArgumentError) do
+      MiniRacer::Context.new(max_marshal_size: -1)
+    end
+    assert_raises(ArgumentError) do
+      MiniRacer::Context.new(max_marshal_size: 2**32)
+    end
+    expected_error = RUBY_ENGINE == "truffleruby" ? ArgumentError : TypeError
+    assert_raises(expected_error) do
+      MiniRacer::Context.new(max_marshal_size: "100")
+    end
+  end
+
+  def test_max_marshal_size_bounds_eval_and_call_results
+    if RUBY_ENGINE == "truffleruby"
+      skip "TruffleRuby does not yet implement max_marshal_size"
+    end
+
+    context = MiniRacer::Context.new(max_marshal_size: 1_000_000)
+
+    ok = context.eval("'x'.repeat(600_000)")
+    assert_equal 600_000, ok.bytesize
+
+    error =
+      assert_raises(MiniRacer::RuntimeError) do
+        context.eval("'x'.repeat(1_500_000)")
+      end
+    assert_match(/marshal size limit exceeded/, error.message)
+    assert_equal 2, context.eval("1 + 1")
+
+    assert_raises(MiniRacer::RuntimeError) do
+      context.eval("Array.from({ length: 100 }, () => 'x'.repeat(20_000))")
+    end
+
+    assert_raises(MiniRacer::RuntimeError) do
+      context.eval("new Array(200_000).fill(null)")
+    end
+
+    assert_raises(MiniRacer::RuntimeError) do
+      context.eval("new Uint8Array(1_500_000)")
+    end
+
+    assert_raises(MiniRacer::RuntimeError) { context.eval("1n << 9_000_000n") }
+
+    small = MiniRacer::Context.new(max_marshal_size: 100_000)
+    assert_raises(MiniRacer::RuntimeError) do
+      small.eval("Array.from({ length: 11_000 }, () => 1e308)")
+    end
+    assert_raises(MiniRacer::RuntimeError) do
+      small.eval("Array.from({ length: 3_000 }, () => 2 ** 62)")
+    end
+    assert_raises(MiniRacer::RuntimeError) do
+      small.eval("Array.from({ length: 3_000 }, () => 1e-300)")
+    end
+    assert_raises(MiniRacer::RuntimeError) do
+      small.eval(
+        "(() => { const e = new Error('x'); e.stack = 'a\\n'.repeat(10_000); return e; })()"
+      )
+    end
+
+    assert_raises(MiniRacer::RuntimeError) do
+      context.eval("'\\xff'.repeat(600_000)")
+    end
+
+    assert_raises(MiniRacer::RuntimeError) do
+      context.eval("'\\u0800'.repeat(400_000)")
+    end
+
+    context.eval("function big() { return 'x'.repeat(1_500_000); }")
+    assert_raises(MiniRacer::RuntimeError) { context.call("big") }
+
+    context.eval("async function bigAsync() { return 'x'.repeat(1_500_000); }")
+    assert_raises(MiniRacer::RuntimeError) { context.call_await("bigAsync") }
+    assert_raises(MiniRacer::RuntimeError) do
+      context.eval_await("Promise.resolve('x'.repeat(1_500_000))")
+    end
+
+    assert_equal 2, context.eval("1 + 1")
+  end
+
+  def test_max_marshal_size_rejects_shared_ref_dag_and_cycles
+    if RUBY_ENGINE == "truffleruby"
+      skip "TruffleRuby does not yet implement max_marshal_size"
+    end
+
+    context = MiniRacer::Context.new(max_marshal_size: 100_000)
+
+    error = assert_raises(MiniRacer::RuntimeError) { context.eval(<<~JS) }
+          let x = { a: "x".repeat(200) };
+          for (let i = 0; i < 20; i++) x = [x, x];
+          x;
+        JS
+    assert_match(/marshal size limit exceeded/, error.message)
+
+    error =
+      assert_raises(MiniRacer::RuntimeError) do
+        context.eval("const a = []; a.push(a); a")
+      end
+    assert_match(/cyclic object graph/, error.message)
+
+    error =
+      assert_raises(MiniRacer::RuntimeError) do
+        context.eval("const e = new Error('x'); e.cause = e; e")
+      end
+    assert_match(/cyclic object graph/, error.message)
+
+    assert_equal 2, context.eval("1 + 1")
+
+    shared = context.eval(<<~JS)
+      (() => {
+        const o = { a: "ok" };
+        const s = new String("hi");
+        const u = new Uint8Array([1, 2, 3]);
+        return [o, o, s, s, u, u];
+      })();
+    JS
+    assert_same shared[0], shared[1]
+    assert_equal({ "a" => "ok" }, shared[0])
+    assert_equal "hi", shared[2]
+    assert_equal "hi", shared[3]
+    assert_equal "\x01\x02\x03".b, shared[4]
+    assert_equal "\x01\x02\x03".b, shared[5]
+
+    unlimited = MiniRacer::Context.new
+    cyclic = unlimited.eval("const a = []; a.push(a); a")
+    assert_same cyclic, cyclic[0]
+  end
+
+  def test_max_marshal_size_bounds_attach_callback_arguments
+    if RUBY_ENGINE == "truffleruby"
+      skip "TruffleRuby does not yet implement max_marshal_size"
+    end
+
+    context = MiniRacer::Context.new(max_marshal_size: 100_000)
+    called = false
+    context.attach(
+      "cb",
+      proc do |x|
+        called = true
+        x
+      end
+    )
+
+    assert_raises(MiniRacer::RuntimeError) do
+      context.eval("cb('x'.repeat(200_000))")
+    end
+    refute called
+
+    assert_raises(MiniRacer::RuntimeError) { context.eval(<<~JS) }
+        let x = { a: "x".repeat(200) };
+        for (let i = 0; i < 20; i++) x = [x, x];
+        cb(x);
+      JS
+    refute called
+
+    assert_raises(MiniRacer::RuntimeError) do
+      context.eval("const a = []; a.push(a); cb(a)")
+    end
+    refute called
+
+    assert_equal "ok", context.eval("cb('ok')")
+    assert called
+
+    parity = MiniRacer::Context.new(max_marshal_size: 64)
+    parity.attach("echo", proc { |x| x })
+    assert_equal "a" * 24, parity.eval("'a'.repeat(24)")
+    assert_equal "a" * 24, parity.eval("echo('a'.repeat(24))")
+    assert_raises(MiniRacer::RuntimeError) { parity.eval("'a'.repeat(25)") }
+    assert_raises(MiniRacer::RuntimeError) do
+      parity.eval("echo('a'.repeat(25))")
+    end
+  end
+
+  def test_max_marshal_size_preserves_errors_and_internal_operations
+    if RUBY_ENGINE == "truffleruby"
+      skip "TruffleRuby does not yet implement max_marshal_size"
+    end
+
+    context = MiniRacer::Context.new(max_marshal_size: 32)
+    stats = context.heap_stats
+    assert_kind_of Hash, stats
+    assert stats.key?(:used_heap_size)
+
+    context.attach("ok", proc { 42 })
+    assert_equal 42, context.eval("ok()")
+
+    assert_raises(MiniRacer::ParseError) { context.eval("function (") }
+
+    timed = MiniRacer::Context.new(timeout: 50, max_marshal_size: 32)
+    assert_raises(MiniRacer::ScriptTerminatedError) do
+      timed.eval("while (true) {}")
+    end
+
+    oom = MiniRacer::Context.new(max_memory: 20_000_000, max_marshal_size: 32)
+    assert_raises(MiniRacer::V8OutOfMemoryError) do
+      oom.eval(
+        "let s = 1000; var a = new Array(s); a.fill(0); while(true) { s *= 1.1; a = a.concat(new Array(Math.floor(s)).fill(0)); }"
+      )
+    end
+
+    error =
+      assert_raises(MiniRacer::RuntimeError) do
+        context.eval("throw new Error('x'.repeat(200_000))")
+      end
+    assert_operator error.message.bytesize, :<=, 70_000
+    assert error.message.valid_encoding?
+
+    error =
+      assert_raises(MiniRacer::RuntimeError) do
+        context.eval("throw new Error('é'.repeat(100_000))")
+      end
+    assert_operator error.message.bytesize, :<=, 70_000
+    assert error.message.valid_encoding?
+
+    medium = MiniRacer::Context.new(max_marshal_size: 10_000)
+    small_sym = medium.eval('new Map([["a", Symbol("ok")]])')
+    assert_kind_of Hash, small_sym
+    assert_includes small_sym["error"], "could not be cloned"
+
+    assert_raises(MiniRacer::RuntimeError) do
+      medium.eval('new Map([["big", "x".repeat(50_000)], ["s", Symbol("ok")]])')
+    end
+
+    assert_raises(MiniRacer::RuntimeError) do
+      medium.eval("({ f: () => {}, big: 'x'.repeat(50_000) })")
+    end
+
+    wasm_bytes = "new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])"
+    assert_equal({}, medium.eval("new WebAssembly.Module(#{wasm_bytes})"))
+    assert_equal(
+      { "m" => {}, "after" => 1 },
+      medium.eval("({ m: new WebAssembly.Module(#{wasm_bytes}), after: 1 })")
+    )
+    assert_equal(
+      [{}, { "a" => 1 }, { "a" => 1 }],
+      medium.eval(
+        "(() => { const m = new WebAssembly.Module(#{wasm_bytes}); const o = { a: 1 }; return [m, o, o]; })()"
+      )
+    )
+    medium.attach("recv", proc { |x| x })
+    wasm_cb_err =
+      assert_raises(MiniRacer::RuntimeError) do
+        medium.eval("recv(new WebAssembly.Module(#{wasm_bytes}))")
+      end
+    assert_includes wasm_cb_err.message, "could not be cloned"
+
+    assert_equal 2, medium.eval("1 + 1")
+  end
 end

@@ -100,6 +100,7 @@ module MiniRacer
 
     def initialize(
       max_memory: nil,
+      max_marshal_size: nil,
       timeout: nil,
       isolate: nil,
       ensure_gc_after_idle: nil,
@@ -110,6 +111,7 @@ module MiniRacer
         isolate: isolate,
         snapshot: snapshot,
         max_memory: max_memory,
+        max_marshal_size: max_marshal_size,
         marshal_stack_depth: marshal_stack_depth,
         ensure_gc_after_idle: ensure_gc_after_idle,
         timeout: timeout
@@ -121,6 +123,7 @@ module MiniRacer
       @current_exception = nil
       @timeout = timeout
       @max_memory = max_memory
+      @max_marshal_size = max_marshal_size
       @marshal_stack_depth = marshal_stack_depth
 
       # false signals it should be fetched if requested
@@ -329,6 +332,7 @@ module MiniRacer
       isolate:,
       snapshot:,
       max_memory:,
+      max_marshal_size:,
       marshal_stack_depth:,
       ensure_gc_after_idle:,
       timeout:
@@ -340,6 +344,12 @@ module MiniRacer
         "max_memory",
         max_memory,
         min_value: 10_000,
+        max_value: (2**32) - 1
+      )
+      assert_numeric_or_nil(
+        "max_marshal_size",
+        max_marshal_size,
+        min_value: 0,
         max_value: (2**32) - 1
       )
       assert_numeric_or_nil(
