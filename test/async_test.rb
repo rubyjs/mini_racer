@@ -356,6 +356,50 @@ class MiniRacerAsyncTest < Minitest::Test
     assert_equal 2, context.eval("1 + 1")
   end
 
+  def test_eval_await_and_call_await_check_external_memory_before_waiting
+    context = MiniRacer::Context.new(max_memory: 10_000_000, timeout: 1_000)
+
+    assert_raises(MiniRacer::V8OutOfMemoryError) do
+      Timeout.timeout(2) { context.eval_await(<<~JS) }
+          const pending = new Promise(() => {});
+          globalThis.kept = new SharedArrayBuffer(9_999_000);
+          pending;
+        JS
+    end
+    assert_equal 42, context.eval("globalThis.kept = null; 42")
+
+    context.eval(<<~JS)
+      function holdAndWait() {
+        const pending = new Promise(() => {});
+        globalThis.kept = new SharedArrayBuffer(9_999_000);
+        return pending;
+      }
+    JS
+    assert_raises(MiniRacer::V8OutOfMemoryError) do
+      Timeout.timeout(2) { context.call_await("holdAndWait") }
+    end
+    assert_equal 42, context.eval("globalThis.kept = null; 42")
+
+    # External buffer retained in an earlier eval, then heap growth pushes
+    # combined usage past max_memory before blocking on a pending promise.
+    assert_equal 7_500_000,
+                 context.eval(
+                   "globalThis.sab = new SharedArrayBuffer(7_500_000); globalThis.sab.byteLength"
+                 )
+    assert_raises(MiniRacer::V8OutOfMemoryError) do
+      Timeout.timeout(2) { context.eval_await(<<~JS) }
+          globalThis.heap = new Array(400_000).fill(1);
+          new Promise(() => {});
+        JS
+    end
+    assert_equal 42,
+                 context.eval(
+                   "globalThis.sab = null; globalThis.heap = null; 42"
+                 )
+  ensure
+    context&.dispose
+  end
+
   def test_late_watchdog_does_not_terminate_next_eval
     value_size = 20_000_000
     snapshot = MiniRacer::Snapshot.new("var value = 'x'.repeat(#{value_size})")

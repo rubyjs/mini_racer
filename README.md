@@ -130,6 +130,8 @@ context.eval("var a = new Array(10000); while(true) {a = a.concat(new Array(1000
 # => V8OutOfMemoryError is raised
 ```
 
+On CRuby, `max_memory` also counts external backing-store memory for fixed and resizable `ArrayBuffer`, `TypedArray`, fixed `SharedArrayBuffer`, and non-shared `WebAssembly.Memory`. Single `ArrayBuffer`, `TypedArray`, or `SharedArrayBuffer` allocations larger than `max_memory` fail with a JavaScript `RangeError` (`MiniRacer::RuntimeError`), while oversized `WebAssembly.Memory` allocations and cumulative or combined heap-plus-external overflows raise `MiniRacer::V8OutOfMemoryError` (including if JavaScript catches the allocation `RangeError` and continues). Because V8 exposes overlapping counters across backing-store kinds, mixed fixed `SharedArrayBuffer` plus resizable or WebAssembly allocations are bounded within ~2x of `max_memory`, and page-backed growable `SharedArrayBuffer` / shared `WebAssembly.Memory` allocations are not tracked cumulatively.
+
 ### Rich Debugging with File Name in Stack Trace Support
 
 You can provide `filename:` to `#eval` which will be used in stack traces produced by V8:

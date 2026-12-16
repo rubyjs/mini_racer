@@ -388,4 +388,70 @@ class MiniRacerSingleThreadedTest < Minitest::Test
       raise "child failed with status #{status.inspect}" unless status.success?
     RUBY
   end
+
+  def test_max_memory_counts_external_buffers
+    assert_single_threaded_script <<~'RUBY'
+      context = MiniRacer::Context.new(max_memory: 10_000_000)
+
+      begin
+        context.eval("new Uint8Array(20_000_000)")
+        raise "expected RangeError for oversized buffer"
+      rescue MiniRacer::RuntimeError => e
+        raise "unexpected error: #{e.message}" unless e.message.include?("RangeError")
+      end
+
+      n = context.eval(<<~JS)
+        let n = 0;
+        for (let i = 0; i < 50; i++) {
+          const a = new Uint8Array(4_000_000);
+          a[0] = 1;
+          n += a[0];
+        }
+        n;
+      JS
+      raise "churn failed: #{n}" unless n == 50
+
+      begin
+        context.eval(<<~JS)
+          const buffers = [];
+          for (let i = 0; i < 4; i++) {
+            buffers.push(new Uint8Array(4_000_000).fill(1));
+          }
+          buffers.length;
+        JS
+        raise "expected V8OutOfMemoryError"
+      rescue MiniRacer::V8OutOfMemoryError
+      end
+
+      sab_ctx = MiniRacer::Context.new(max_memory: 10_000_000)
+      begin
+        sab_ctx.eval(<<~JS)
+          (function() {
+            const buffers = [];
+            for (let i = 0; i < 20; i++) {
+              buffers.push(new Uint8Array(new SharedArrayBuffer(4_000_000)).fill(1));
+            }
+            return buffers.length;
+          })()
+        JS
+        raise "expected V8OutOfMemoryError for SharedArrayBuffer"
+      rescue MiniRacer::V8OutOfMemoryError
+      end
+
+      if Process.respond_to?(:fork)
+        pid = fork do
+          Thread.new do
+            sleep 3
+            warn "child timed out"
+            exit! 99
+          end
+
+          exit!(sab_ctx.eval("1 + 1") == 2 ? 0 : 1)
+        end
+        _, status = Process.wait2(pid)
+        raise "fork after OOM failed: #{status.inspect}" unless status.success?
+      end
+      sab_ctx.dispose
+    RUBY
+  end
 end
