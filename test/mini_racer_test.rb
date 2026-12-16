@@ -896,29 +896,15 @@ class MiniRacerTest < Minitest::Test
 
     context = MiniRacer::Context.new(max_memory: 10_000_000)
 
-    error =
-      assert_raises(MiniRacer::RuntimeError) do
-        context.eval("new ArrayBuffer(20_000_000)")
-      end
-    assert_match(/RangeError/, error.message)
-
-    error =
-      assert_raises(MiniRacer::RuntimeError) do
-        context.eval("new Uint8Array(20_000_000)")
-      end
-    assert_match(/RangeError/, error.message)
-
-    error =
-      assert_raises(MiniRacer::RuntimeError) do
-        context.eval("new ArrayBuffer(0, { maxByteLength: 20_000_000 })")
-      end
-    assert_match(/RangeError/, error.message)
-
-    error =
-      assert_raises(MiniRacer::RuntimeError) do
-        context.eval("new SharedArrayBuffer(20_000_000)")
-      end
-    assert_match(/RangeError/, error.message)
+    [
+      "new ArrayBuffer(20_000_000)",
+      "new Uint8Array(20_000_000)",
+      "new ArrayBuffer(0, { maxByteLength: 20_000_000 })",
+      "new SharedArrayBuffer(20_000_000)"
+    ].each do |expr|
+      error = assert_raises(MiniRacer::RuntimeError) { context.eval(expr) }
+      assert_match(/RangeError/, error.message)
+    end
 
     assert_equal "\x01\x02\x03".b, context.eval("new Uint8Array([1, 2, 3])")
   ensure
@@ -931,7 +917,6 @@ class MiniRacerTest < Minitest::Test
     end
 
     context = MiniRacer::Context.new(max_memory: 10_000_000)
-
     assert_raises(MiniRacer::V8OutOfMemoryError) { context.eval(<<~JS) }
         const buffers = [];
         for (let i = 0; i < 4; i++) {
@@ -941,21 +926,31 @@ class MiniRacerTest < Minitest::Test
       JS
 
     combined = MiniRacer::Context.new(max_memory: 10_000_000)
-    assert_raises(MiniRacer::V8OutOfMemoryError) { combined.eval(<<~JS) }
-        globalThis.kept = [
-          new Array(1_500_000).fill(1),
-          new Uint8Array(6_000_000).fill(1)
-        ];
-        globalThis.kept.length;
-      JS
+    assert_equal 400_000,
+                 combined.eval(
+                   "globalThis.heapOnly = new Array(400_000).fill(1); globalThis.heapOnly.length"
+                 )
+    combined.low_memory_notification
+    assert_raises(MiniRacer::V8OutOfMemoryError) do
+      combined.eval("globalThis.extBuf = new Uint8Array(7_500_000).fill(1); 1")
+    end
+
+    reversed = MiniRacer::Context.new(max_memory: 10_000_000)
+    assert_equal 7_500_000,
+                 reversed.eval(
+                   "globalThis.sab = new SharedArrayBuffer(7_500_000); globalThis.sab.byteLength"
+                 )
+    assert_raises(MiniRacer::V8OutOfMemoryError) do
+      reversed.eval("globalThis.heap = new Array(400_000).fill(1); 1")
+    end
 
     getter_ctx = MiniRacer::Context.new(max_memory: 10_000_000)
     assert_raises(MiniRacer::V8OutOfMemoryError) { getter_ctx.eval(<<~JS) }
         ({
           get size() {
             globalThis.kept = [
-              new Array(1_500_000).fill(1),
-              new Uint8Array(6_000_000).fill(1)
+              new Array(400_000).fill(1),
+              new Uint8Array(7_500_000).fill(1)
             ];
             return kept.length;
           }
@@ -989,6 +984,7 @@ class MiniRacerTest < Minitest::Test
   ensure
     context&.dispose
     combined&.dispose
+    reversed&.dispose
     getter_ctx&.dispose
     heap_getter_ctx&.dispose
     call_getter_ctx&.dispose
@@ -1000,14 +996,139 @@ class MiniRacerTest < Minitest::Test
     end
 
     context = MiniRacer::Context.new(max_memory: 10_000_000)
+    iterations = 0
+    context.attach("tick", proc { |i| iterations = i })
 
     assert_raises(MiniRacer::V8OutOfMemoryError) { context.eval(<<~JS) }
         const buffers = [];
-        for (let i = 0; i < 4; i++) {
+        for (let i = 1; i <= 50; i++) {
           buffers.push(new Uint8Array(new SharedArrayBuffer(4_000_000)).fill(1));
+          tick(i);
         }
         buffers.length;
       JS
+    assert_operator iterations, :<, 10
+
+    iife_ctx = MiniRacer::Context.new(max_memory: 10_000_000)
+    assert_raises(MiniRacer::V8OutOfMemoryError) { iife_ctx.eval(<<~JS) }
+        (function() {
+          const buffers = [];
+          for (let i = 0; i < 20; i++) {
+            buffers.push(new Uint8Array(new SharedArrayBuffer(4_000_000)).fill(1));
+          }
+          return buffers.length;
+        })()
+      JS
+
+    churn_ctx = MiniRacer::Context.new(max_memory: 10_000_000)
+    result = churn_ctx.eval(<<~JS)
+      (function() {
+        let n = 0;
+        for (let i = 0; i < 40; i++) {
+          const a = new Uint8Array(new SharedArrayBuffer(4_000_000));
+          a[0] = 1;
+          n += a[0];
+        }
+        return n;
+      })()
+    JS
+    assert_equal 40, result
+
+    catch_ctx = MiniRacer::Context.new(max_memory: 10_000_000, timeout: 2_000)
+    assert_raises(MiniRacer::V8OutOfMemoryError) { catch_ctx.eval(<<~JS) }
+        const buffers = [];
+        for (let i = 0; i < 6; i++) {
+          try {
+            buffers.push(new Uint8Array(new SharedArrayBuffer(4_000_000)).fill(1));
+          } catch (e) {}
+        }
+        buffers.length;
+      JS
+  ensure
+    context&.dispose
+    iife_ctx&.dispose
+    churn_ctx&.dispose
+    catch_ctx&.dispose
+  end
+
+  def test_max_memory_external_oom_recovers_after_gc
+    if RUBY_ENGINE == "truffleruby"
+      skip "TruffleRuby does not yet implement max_memory"
+    end
+
+    context = MiniRacer::Context.new(max_memory: 10_000_000)
+    assert_raises(MiniRacer::V8OutOfMemoryError) do
+      context.eval("globalThis.kept = new SharedArrayBuffer(9_999_000); 0")
+    end
+    context.low_memory_notification
+    assert_equal 42, context.eval("globalThis.kept = null; 42")
+  ensure
+    context&.dispose
+  end
+
+  def test_max_memory_counts_external_buffers_when_script_throws
+    if RUBY_ENGINE == "truffleruby"
+      skip "TruffleRuby does not yet implement max_memory"
+    end
+
+    context = MiniRacer::Context.new(max_memory: 10_000_000)
+    reached_throw = false
+    context.attach("beforeThrow", proc { reached_throw = true })
+
+    # Single buffer fits the 10 MB allocator limit but combined heap+external
+    # exceeds max_memory, so the script actually executes the throw before
+    # reply()'s RUNTIME_ERROR memory check converts it to V8OutOfMemoryError.
+    err = assert_raises(MiniRacer::V8OutOfMemoryError) { context.eval(<<~JS) }
+          globalThis.kept = new Uint8Array(9_999_000).fill(1);
+          beforeThrow();
+          throw new Error("hide oom");
+        JS
+    assert reached_throw
+    assert_equal "out of memory", err.message
+
+    assert_nil context.eval("globalThis.kept = null")
+
+    runtime_err = assert_raises(MiniRacer::RuntimeError) { context.eval(<<~JS) }
+          (function() {
+            new Uint8Array(9_999_000).fill(1);
+          })();
+          throw new Error("real error");
+        JS
+    assert_match(/real error/, runtime_err.message)
+  ensure
+    context&.dispose
+  end
+
+  def test_max_memory_external_oom_in_nested_callback_eval
+    if RUBY_ENGINE == "truffleruby"
+      skip "TruffleRuby does not yet implement max_memory"
+    end
+
+    context = MiniRacer::Context.new(max_memory: 10_000_000)
+    nested_oom = false
+    context.attach(
+      "allocFromRuby",
+      proc do
+        begin
+          context.eval(<<~JS)
+            globalThis.kept = [
+              new Uint8Array(6_000_000).fill(1),
+              new Uint8Array(6_000_000).fill(1)
+            ];
+            globalThis.kept.length;
+          JS
+        rescue MiniRacer::V8OutOfMemoryError
+          nested_oom = true
+        end
+      end
+    )
+
+    assert_raises(MiniRacer::V8OutOfMemoryError) do
+      context.eval("allocFromRuby(); 42")
+    end
+    assert nested_oom
+
+    assert_equal 42, context.eval("globalThis.kept = null; 42")
   ensure
     context&.dispose
   end
@@ -1046,8 +1167,18 @@ class MiniRacerTest < Minitest::Test
     context = MiniRacer::Context.new(snapshot: snapshot, max_memory: 10_000_000)
 
     assert_raises(MiniRacer::V8OutOfMemoryError) { context.eval("big.length") }
+
+    heap_snapshot =
+      MiniRacer::Snapshot.new("var bigHeap = new Array(2_000_000).fill(1)")
+    heap_ctx =
+      MiniRacer::Context.new(snapshot: heap_snapshot, max_memory: 10_000_000)
+    heap_ctx.low_memory_notification
+    assert_raises(MiniRacer::V8OutOfMemoryError) do
+      heap_ctx.eval("bigHeap.length")
+    end
   ensure
     context&.dispose
+    heap_ctx&.dispose
   end
 
   def test_max_memory_counts_resizable_array_buffers
@@ -1056,8 +1187,6 @@ class MiniRacerTest < Minitest::Test
     end
 
     context = MiniRacer::Context.new(max_memory: 10_000_000)
-    context.attach("forceGc", proc { context.low_memory_notification })
-
     assert_raises(MiniRacer::V8OutOfMemoryError) { context.eval(<<~JS) }
         const buffers = [];
         for (let i = 0; i < 4; i++) {
@@ -1066,7 +1195,7 @@ class MiniRacerTest < Minitest::Test
           new Uint8Array(ab).fill(1);
           buffers.push(ab);
         }
-        forceGc();
+        buffers.length;
       JS
   ensure
     context&.dispose
@@ -1079,7 +1208,6 @@ class MiniRacerTest < Minitest::Test
 
     context = MiniRacer::Context.new(max_memory: 10_000_000)
     context.attach("forceGc", proc { context.low_memory_notification })
-
     assert_raises(MiniRacer::V8OutOfMemoryError) { context.eval(<<~JS) }
         const mem = new WebAssembly.Memory({ initial: 200 });
         forceGc();
@@ -1097,6 +1225,24 @@ class MiniRacerTest < Minitest::Test
     context = MiniRacer::Context.new(max_memory: 1_000_000)
     assert_equal "\x01\x02\x03\x04".b,
                  context.eval("new Uint8Array([1, 2, 3, 4])")
+
+    assert_ruby_script <<~'RUBY'
+      [
+        "const full = new Uint8Array(10_000_000); new Uint8Array([1, 2, 3, 4]).buffer.byteLength + full[0];",
+        "const almost = new Uint8Array(9_999_998); new Uint8Array(64).buffer.byteLength + almost[0];",
+        "({ get data() { globalThis.almost = new Uint8Array(9_999_998); return new Uint8Array([1, 2, 3, 4]); } })",
+        "const a = []; for (let i = 0; i < 60_000; i++) a.push(new SharedArrayBuffer(256)); a.length;"
+      ].each do |js|
+        c = MiniRacer::Context.new(max_memory: 10_000_000)
+        begin
+          c.eval(js)
+          raise "expected V8OutOfMemoryError for: #{js}"
+        rescue MiniRacer::V8OutOfMemoryError
+        ensure
+          c.dispose
+        end
+      end
+    RUBY
   ensure
     context&.dispose
   end

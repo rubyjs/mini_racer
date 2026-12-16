@@ -422,6 +422,36 @@ class MiniRacerSingleThreadedTest < Minitest::Test
         raise "expected V8OutOfMemoryError"
       rescue MiniRacer::V8OutOfMemoryError
       end
+
+      sab_ctx = MiniRacer::Context.new(max_memory: 10_000_000)
+      begin
+        sab_ctx.eval(<<~JS)
+          (function() {
+            const buffers = [];
+            for (let i = 0; i < 20; i++) {
+              buffers.push(new Uint8Array(new SharedArrayBuffer(4_000_000)).fill(1));
+            }
+            return buffers.length;
+          })()
+        JS
+        raise "expected V8OutOfMemoryError for SharedArrayBuffer"
+      rescue MiniRacer::V8OutOfMemoryError
+      end
+
+      if Process.respond_to?(:fork)
+        pid = fork do
+          Thread.new do
+            sleep 3
+            warn "child timed out"
+            exit! 99
+          end
+
+          exit!(sab_ctx.eval("1 + 1") == 2 ? 0 : 1)
+        end
+        _, status = Process.wait2(pid)
+        raise "fork after OOM failed: #{status.inspect}" unless status.success?
+      end
+      sab_ctx.dispose
     RUBY
   end
 end

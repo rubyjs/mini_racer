@@ -2,9 +2,9 @@
 #include "v8-profiler.h"
 #include "libplatform/libplatform.h"
 #include "mini_racer_v8.h"
-#include <algorithm>
 #include <atomic>
 #include <memory>
+#include <utility>
 #include <vector>
 #include <cassert>
 #include <cstdarg>
@@ -111,43 +111,57 @@ struct State
     int attach_depth;
     bool verbose_exceptions;
     bool in_external_memory_check;
-    std::atomic<bool> external_memory_check_pending;
+    uint64_t external_memory_check_gen;
+    uint64_t pending_external_memory_check_gen;
+    std::atomic<bool> allocator_enforcing;
     std::atomic<size_t> allocated_external_bytes;
+    std::atomic<uint64_t> external_alloc_count;
+    std::atomic<uint64_t> gc_epoch;
+    std::atomic<uint64_t> rejected_alloc_gc_epoch;
+    std::atomic<bool> external_allocation_oom;
+    uint64_t checked_external_alloc_count;
+    uint64_t checked_v8_external_memory;
     std::vector<Callback*> callbacks;
+    // Destroyed after isolate->Dispose() and before the external-memory atomics above.
     std::unique_ptr<v8::ArrayBuffer::Allocator> allocator;
     inline ~State();
 };
 
 namespace {
 
+void v8_check_external_memory(v8::Isolate*, void *data);
+
+// Isolate-thread only; never call from ArrayBuffer::Allocator methods.
+void request_external_memory_check(State& st)
+{
+    uint64_t prev = st.pending_external_memory_check_gen;
+    st.pending_external_memory_check_gen = st.external_memory_check_gen;
+    if (prev == 0)
+        st.isolate->RequestInterrupt(v8_check_external_memory, &st);
+}
+
 class BoundedArrayBufferAllocator final : public v8::ArrayBuffer::Allocator
 {
 public:
     BoundedArrayBufferAllocator(size_t max_allocation_size,
-                                std::atomic<size_t>& allocated_bytes)
+                                size_t memory_limit,
+                                State *st)
         : inner_(v8::ArrayBuffer::Allocator::NewDefaultAllocator()),
-          max_allocation_size_(std::min(inner_->MaxAllocationSize(), max_allocation_size)),
-          allocated_bytes_(allocated_bytes)
+          max_allocation_size_(
+              max_allocation_size < inner_->MaxAllocationSize()
+                  ? max_allocation_size : inner_->MaxAllocationSize()),
+          memory_limit_(memory_limit),
+          st_(st)
     {
     }
 
-    void *Allocate(size_t length) override
-    {
-        void *p = inner_->Allocate(length);
-        if (p) allocated_bytes_.fetch_add(length, std::memory_order_relaxed);
-        return p;
-    }
-
-    void *AllocateUninitialized(size_t length) override
-    {
-        void *p = inner_->AllocateUninitialized(length);
-        if (p) allocated_bytes_.fetch_add(length, std::memory_order_relaxed);
-        return p;
-    }
+    void *Allocate(size_t length) override { return allocate_impl(length, true); }
+    void *AllocateUninitialized(size_t length) override { return allocate_impl(length, false); }
 
     void Free(void *data, size_t length) override
     {
-        if (data) allocated_bytes_.fetch_sub(length, std::memory_order_relaxed);
+        if (data && length > 0)
+            st_->allocated_external_bytes.fetch_sub(length, std::memory_order_relaxed);
         inner_->Free(data, length);
     }
 
@@ -155,9 +169,66 @@ public:
     v8::PageAllocator *GetPageAllocator() override { return inner_->GetPageAllocator(); }
 
 private:
+    // Never reject small allocations (V8's JSTypedArray::GetBuffer aborts on
+    // nullptr when materializing on-heap TypedArrays <= 64 bytes).
+    static constexpr size_t kSmallAllocationPassthroughBytes = 256;
+
+    void *allocate_impl(size_t length, bool initialized)
+    {
+        if (!try_reserve(length)) return nullptr;
+        void *p = initialized ? inner_->Allocate(length)
+                              : inner_->AllocateUninitialized(length);
+        if (!p) {
+            if (length > 0)
+                st_->allocated_external_bytes.fetch_sub(length, std::memory_order_relaxed);
+            return nullptr;
+        }
+        if (length > kSmallAllocationPassthroughBytes &&
+            st_->rejected_alloc_gc_epoch.load(std::memory_order_relaxed) != 0) {
+            st_->rejected_alloc_gc_epoch.store(0, std::memory_order_relaxed);
+            st_->external_allocation_oom.store(false, std::memory_order_relaxed);
+        }
+        return p;
+    }
+
+    // Pure atomic gating (never calls into V8); returning nullptr lets V8's
+    // AllocateExternalBackingStore run GC, sweep dead buffers, and retry.
+    bool try_reserve(size_t length)
+    {
+        if (length == 0) return true;
+        if (!st_->allocator_enforcing.load(std::memory_order_acquire) ||
+            length <= kSmallAllocationPassthroughBytes) {
+            st_->external_alloc_count.fetch_add(1, std::memory_order_relaxed);
+            st_->allocated_external_bytes.fetch_add(length, std::memory_order_relaxed);
+            return true;
+        }
+        // Single buffer > max_memory (e.g. when a snapshot raised MaxAllocationSize):
+        // reject without setting external_allocation_oom so V8 throws RangeError.
+        if (length > memory_limit_) return false;
+
+        size_t cur = st_->allocated_external_bytes.load(std::memory_order_relaxed);
+        for (;;) {
+            if (cur > memory_limit_ - length) {
+                uint64_t epoch = st_->gc_epoch.load(std::memory_order_acquire);
+                uint64_t prev_epoch =
+                    st_->rejected_alloc_gc_epoch.exchange(epoch, std::memory_order_acq_rel);
+                if (prev_epoch != 0 && prev_epoch != epoch)
+                    st_->external_allocation_oom.store(true, std::memory_order_release);
+                return false;
+            }
+            if (st_->allocated_external_bytes.compare_exchange_weak(
+                    cur, cur + length,
+                    std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                st_->external_alloc_count.fetch_add(1, std::memory_order_relaxed);
+                return true;
+            }
+        }
+    }
+
     std::unique_ptr<v8::ArrayBuffer::Allocator> inner_;
     size_t max_allocation_size_;
-    std::atomic<size_t>& allocated_bytes_;
+    size_t memory_limit_;
+    State *st_;
 };
 
 // deliberately leaked on program exit,
@@ -273,12 +344,7 @@ void set_fallback_error(State& st, v8::TryCatch *try_catch, int cause,
                         std::vector<char>& out)
 {
     v8::String::Utf8Value s(st.isolate, try_catch->Exception());
-    const char *message = *s ? nullptr : "unexpected failure";
-    if (cause == MEMORY_ERROR) message = "out of memory";
-    if (cause == TERMINATED_ERROR) message = "terminated";
-    if (message) {
-        set_error_message(out, cause, message);
-    } else if (!set_error_message(out, cause, s)) {
+    if (!*s || !set_error_message(out, cause, s)) {
         set_error_message(out, cause, "unexpected failure");
     }
 }
@@ -314,7 +380,7 @@ bool bubble_up_ruby_exception(State& st, v8::TryCatch *try_catch)
     return true;
 }
 
-bool confirm_external_memory_exceeded(State& st);
+bool confirm_external_memory_exceeded(State& st, bool require_external_growth);
 void trigger_memory_error(State& st);
 
 bool serialize_reply(State& st, v8::Local<v8::Value> v, Serialized *out)
@@ -350,11 +416,9 @@ bool reply(State& st, v8::Local<v8::Value> v, bool check_memory = false)
 {
     Serialized serialized;
     if (!serialize_reply(st, v, &serialized)) return false;
-    if (check_memory && confirm_external_memory_exceeded(st)) {
-        if (st.javascript_call_depth > 1)
-            trigger_memory_error(st);
-        else
-            st.err_reason = MEMORY_ERROR;
+    if (check_memory &&
+        confirm_external_memory_exceeded(st, /*require_external_growth=*/true)) {
+        trigger_memory_error(st);
         return false;
     }
     v8_reply(st.ruby_context, serialized.data, serialized.size);
@@ -374,9 +438,9 @@ bool reply(State& st, v8::Local<v8::Value> result, v8::Local<v8::Value> err,
     response->Set(st.context, 0, result).Check();
     response->Set(st.context, 1, err).Check();
     if (reply(st, response, check_memory)) return true;
-    if (st.err_reason == MEMORY_ERROR) return false;
-    if (!try_catch.CanContinue()) { // termination exception?
-        try_catch.ReThrow();
+    if (st.terminate_requested.load() || !try_catch.CanContinue()) {
+        if (try_catch.HasCaught())
+            try_catch.ReThrow();
         return false;
     }
     v8::String::Utf8Value s(st.isolate, try_catch.Exception());
@@ -401,7 +465,7 @@ bool reply(State& st, v8::Local<v8::Value> result, v8::Local<v8::Value> err,
     error->Set(st.context, key, val).Check();
     response->Set(st.context, 0, error).Check();
     if (!reply(st, response, check_memory)) {
-        if (st.err_reason != MEMORY_ERROR)
+        if (!st.terminate_requested.load() && try_catch.HasCaught())
             try_catch.ReThrow();
         return false;
     }
@@ -454,6 +518,10 @@ v8::Local<v8::Value> to_error(State& st, v8::TryCatch *try_catch, int cause)
 
     if (cause == NO_ERROR) {
         return v8::String::Empty(st.isolate);
+    } else if (cause == MEMORY_ERROR || cause == TERMINATED_ERROR) {
+        set_error_message(buf, cause,
+                          cause == MEMORY_ERROR ? "out of memory" : "terminated");
+        return string_from_bytes(st.isolate, buf);
     } else if (cause == PARSE_ERROR) {
         auto message = try_catch->Message();
         v8::String::Utf8Value s(st.isolate, message->Get());
@@ -549,11 +617,15 @@ extern "C" void v8_global_init(void)
 struct MemoryUsage
 {
     uint64_t heap;
+    uint64_t v8_external;
     uint64_t external;
 
     bool exceeds(int64_t limit) const
     {
-        return limit > 0 && heap + external > static_cast<uint64_t>(limit);
+        if (limit <= 0)
+            return false;
+        uint64_t cap = static_cast<uint64_t>(limit);
+        return heap > cap || external > cap - heap;
     }
 };
 
@@ -561,54 +633,96 @@ MemoryUsage measure_memory(State& st)
 {
     v8::HeapStatistics s;
     st.isolate->GetHeapStatistics(&s);
-    uint64_t external = std::max<uint64_t>(
-        s.external_memory(),
+    uint64_t v8_external = static_cast<uint64_t>(s.external_memory());
+    uint64_t alloc_external = static_cast<uint64_t>(
         st.allocated_external_bytes.load(std::memory_order_relaxed));
-    return {static_cast<uint64_t>(s.used_heap_size()), external};
+    // Taking max avoids double-counting fixed ArrayBuffers while still tracking
+    // fixed SharedArrayBuffers and resizable/Wasm backing stores (within 2x).
+    uint64_t external = v8_external > alloc_external ? v8_external : alloc_external;
+    return {static_cast<uint64_t>(s.used_heap_size()), v8_external, external};
 }
 
 void trigger_memory_error(State& st)
 {
+    if (st.pending_external_memory_check_gen)
+        st.external_memory_check_gen++;
     st.err_reason = MEMORY_ERROR;
     st.terminate_requested.fetch_or(NON_WATCHDOG_TERMINATION);
     st.isolate->TerminateExecution();
 }
 
-bool confirm_external_memory_exceeded(State& st)
+bool confirm_external_memory_exceeded(State& st, bool require_external_growth)
 {
-    if (st.max_memory <= 0 || st.isolate->IsExecutionTerminating())
+    if (st.max_memory <= 0 ||
+        st.terminate_requested.load() ||
+        st.isolate->IsExecutionTerminating()) {
         return false;
+    }
+    if (st.external_allocation_oom.exchange(false, std::memory_order_acq_rel)) {
+        st.rejected_alloc_gc_epoch.store(0, std::memory_order_relaxed);
+        return true;
+    }
     MemoryUsage usage = measure_memory(st);
-    if (usage.external == 0 || !usage.exceeds(st.max_memory))
+    uint64_t alloc_count = st.external_alloc_count.load(std::memory_order_relaxed);
+    if (!usage.exceeds(st.max_memory)) {
+        st.checked_external_alloc_count = alloc_count;
+        st.checked_v8_external_memory = usage.v8_external;
         return false;
+    }
+    if (usage.external == 0)
+        return false;
+    // Skip LowMemoryNotification at reply time when heap alone is over limit
+    // and external memory did not grow (avoids GC cliffs on pure-heap churn).
+    if (require_external_growth &&
+        usage.heap > static_cast<uint64_t>(st.max_memory) &&
+        alloc_count == st.checked_external_alloc_count &&
+        usage.v8_external <= st.checked_v8_external_memory) {
+        return false;
+    }
+    st.external_memory_check_gen++;
     st.in_external_memory_check = true;
     st.isolate->LowMemoryNotification();
     st.in_external_memory_check = false;
     usage = measure_memory(st);
-    return usage.external > 0 && usage.exceeds(st.max_memory);
+    alloc_count = st.external_alloc_count.load(std::memory_order_relaxed);
+    if (!usage.exceeds(st.max_memory)) {
+        st.checked_external_alloc_count = alloc_count;
+        st.checked_v8_external_memory = usage.v8_external;
+        return false;
+    }
+    return true;
 }
 
 void v8_check_external_memory(v8::Isolate*, void *data)
 {
     State& st = *static_cast<State*>(data);
-    st.external_memory_check_pending.store(false, std::memory_order_release);
-    if (confirm_external_memory_exceeded(st))
+    uint64_t pending_gen = st.pending_external_memory_check_gen;
+    st.pending_external_memory_check_gen = 0;
+    if (pending_gen != st.external_memory_check_gen)
+        return;
+    if (confirm_external_memory_exceeded(st, /*require_external_growth=*/false))
         trigger_memory_error(st);
 }
 
 void v8_gc_callback(v8::Isolate*, v8::GCType, v8::GCCallbackFlags, void *data)
 {
     State& st = *static_cast<State*>(data);
+    st.gc_epoch.fetch_add(1, std::memory_order_release);
     if (st.in_external_memory_check)
         return;
     MemoryUsage usage = measure_memory(st);
+    if (usage.v8_external < st.checked_v8_external_memory)
+        st.checked_v8_external_memory = usage.v8_external;
     if (usage.heap > static_cast<uint64_t>(st.max_memory)) {
         trigger_memory_error(st);
         return;
     }
-    if (usage.external > 0 && usage.exceeds(st.max_memory) &&
-        !st.external_memory_check_pending.exchange(true, std::memory_order_acq_rel)) {
-        st.isolate->RequestInterrupt(v8_check_external_memory, data);
+    // Only queue interrupts inside active eval/call/pump so idle GC or attach
+    // does not leave a stale interrupt for a later recovery evaluation.
+    if (st.javascript_call_depth > 0 &&
+        (st.external_allocation_oom.load(std::memory_order_acquire) ||
+         (usage.external > 0 && usage.exceeds(st.max_memory)))) {
+        request_external_memory_check(st);
     }
 }
 
@@ -618,16 +732,17 @@ extern "C" State *v8_thread_init(Context *c, const uint8_t *snapshot_buf,
 {
     State *pst = new State{};
     State& st = *pst;
+    st.external_memory_check_gen = 1;
+    st.gc_epoch.store(1, std::memory_order_relaxed);
     st.verbose_exceptions = (verbose_exceptions != 0);
     st.ruby_context = c;
     if (max_memory > 0) {
-        size_t limit = static_cast<size_t>(
-            std::min<uint64_t>(static_cast<uint64_t>(max_memory),
-                               std::numeric_limits<size_t>::max()));
-        if (snapshot_len > limit)
-            limit = snapshot_len;
+        size_t size_max = std::numeric_limits<size_t>::max();
+        uint64_t mm = static_cast<uint64_t>(max_memory);
+        size_t memory_limit = mm < size_max ? static_cast<size_t>(mm) : size_max;
+        size_t alloc_limit = snapshot_len > memory_limit ? snapshot_len : memory_limit;
         st.allocator.reset(
-            new BoundedArrayBufferAllocator(limit, st.allocated_external_bytes));
+            new BoundedArrayBufferAllocator(alloc_limit, memory_limit, pst));
     } else {
         st.allocator.reset(v8::ArrayBuffer::Allocator::NewDefaultAllocator());
     }
@@ -641,8 +756,6 @@ extern "C" State *v8_thread_init(Context *c, const uint8_t *snapshot_buf,
     }
     st.isolate = v8::Isolate::New(params);
     st.max_memory = max_memory;
-    if (st.max_memory > 0)
-        st.isolate->AddGCEpilogueCallback(v8_gc_callback, pst);
     {
         v8::Locker locker(st.isolate);
         v8::Isolate::Scope isolate_scope(st.isolate);
@@ -670,6 +783,12 @@ extern "C" State *v8_thread_init(Context *c, const uint8_t *snapshot_buf,
             // revoke access again now that the script did its one-time setup
             st.safe_context->UseDefaultSecurityToken();
             st.safe_context_function = v8::Local<v8::Function>::Cast(function_v);
+        }
+        // Enable GC and allocator enforcement only after internal setup
+        // completes so oversized snapshots cannot terminate ToLocalChecked().
+        if (st.max_memory > 0) {
+            st.isolate->AddGCEpilogueCallback(v8_gc_callback, pst);
+            st.allocator_enforcing.store(true, std::memory_order_release);
         }
         if (single_threaded) {
             st.persistent_safe_context_function.Reset(st.isolate, st.safe_context_function);
@@ -737,6 +856,24 @@ struct JavascriptCallScope
 
     explicit JavascriptCallScope(int& depth) : depth(depth) { depth++; }
     ~JavascriptCallScope() { depth--; }
+};
+
+struct OutermostEvalMemoryScope
+{
+    State& st;
+    bool active;
+
+    OutermostEvalMemoryScope(State& st, bool outermost) : st(st), active(outermost) { reset(); }
+    ~OutermostEvalMemoryScope() { reset(); }
+
+    void reset()
+    {
+        if (!active) return;
+        if (st.pending_external_memory_check_gen)
+            st.external_memory_check_gen++;
+        st.external_allocation_oom.store(false, std::memory_order_relaxed);
+        st.rejected_alloc_gc_epoch.store(0, std::memory_order_relaxed);
+    }
 };
 
 // response is err or empty string
@@ -825,6 +962,10 @@ bool await_promise(State& st, v8::Local<v8::Value> *result)
         case v8::Promise::kPending:
             break;
         }
+        if (confirm_external_memory_exceeded(st, /*require_external_growth=*/false)) {
+            trigger_memory_error(st);
+            return false;
+        }
         st.waiting_for_task.store(true);
         if (st.terminate_requested.load() || st.isolate->IsExecutionTerminating()) {
             st.waiting_for_task.store(false);
@@ -885,6 +1026,23 @@ void restore_termination(State& st, bool suspended)
         st.isolate->TerminateExecution();
 }
 
+void handle_external_allocation_oom(State& st, bool nested, int& cause,
+                                    bool& preserve_termination)
+{
+    if (cause == MEMORY_ERROR || cause == TERMINATED_ERROR)
+        return;
+    if (!st.external_allocation_oom.exchange(false, std::memory_order_acq_rel))
+        return;
+    st.rejected_alloc_gc_epoch.store(0, std::memory_order_relaxed);
+    if (nested) {
+        trigger_memory_error(st);
+        preserve_termination =
+            suspend_termination(st, nested, cause) || preserve_termination;
+    } else {
+        cause = MEMORY_ERROR;
+    }
+}
+
 // response is errback [result, err] array
 void v8_call_impl(State *pst, const uint8_t *p, size_t n, bool await)
 {
@@ -900,6 +1058,7 @@ void v8_call_impl(State *pst, const uint8_t *p, size_t n, bool await)
     bool preserve_termination = false;
     bool nested = st.javascript_call_depth > 0;
     JavascriptCallScope call_scope(st.javascript_call_depth);
+    OutermostEvalMemoryScope eval_memory_scope(st, !nested);
     if (await && (nested || st.attach_depth > 0)) {
         throw_nested_await_call(st);
         cause = RUNTIME_ERROR;
@@ -964,6 +1123,7 @@ fail:
         restore_termination(st, preserve_termination);
         return;
     }
+    handle_external_allocation_oom(st, nested, cause, preserve_termination);
     if (!cause && try_catch.HasCaught()) cause = RUNTIME_ERROR;
     if (cause) result = v8::Undefined(st.isolate);
     auto err = to_error(st, &try_catch, cause);
@@ -978,22 +1138,13 @@ fail:
     }
     if (terminated_during_error) {
         result = v8::Undefined(st.isolate);
-        std::vector<char> buf;
-        set_error_message(buf, cause,
-                          cause == MEMORY_ERROR ? "out of memory" : "terminated");
-        err = string_from_bytes(st.isolate, buf);
+        err = to_error(st, &try_catch, cause);
     }
-    if (!reply(st, result, err, cause == NO_ERROR)) {
-        if (st.err_reason == MEMORY_ERROR) {
-            cause = MEMORY_ERROR;
-            if (!nested && !st.terminate_requested.load() &&
-                !st.isolate->IsExecutionTerminating()) {
-                st.err_reason = NO_ERROR;
-            }
-            goto fail;
-        }
-        assert(try_catch.HasCaught());
-        goto fail; // retry; can be termination exception
+    bool check_memory = (cause == NO_ERROR || cause == RUNTIME_ERROR);
+    if (!reply(st, result, err, check_memory)) {
+        assert(try_catch.HasCaught() || st.terminate_requested.load() ||
+               st.isolate->IsExecutionTerminating());
+        goto fail; // retry; can be termination exception or OOM
     }
     if (!nested &&
         (st.terminate_requested.load() || st.isolate->IsExecutionTerminating())) {
@@ -1031,6 +1182,7 @@ void v8_eval_impl(State *pst, const uint8_t *p, size_t n, bool await)
     bool preserve_termination = false;
     bool nested = st.javascript_call_depth > 0;
     JavascriptCallScope call_scope(st.javascript_call_depth);
+    OutermostEvalMemoryScope eval_memory_scope(st, !nested);
     if (await && (nested || st.attach_depth > 0)) {
         throw_nested_await_call(st);
         cause = RUNTIME_ERROR;
@@ -1067,6 +1219,7 @@ fail:
         restore_termination(st, preserve_termination);
         return;
     }
+    handle_external_allocation_oom(st, nested, cause, preserve_termination);
     if (!cause && try_catch.HasCaught()) cause = RUNTIME_ERROR;
     if (cause) result = v8::Undefined(st.isolate);
     auto err = to_error(st, &try_catch, cause);
@@ -1081,22 +1234,13 @@ fail:
     }
     if (terminated_during_error) {
         result = v8::Undefined(st.isolate);
-        std::vector<char> buf;
-        set_error_message(buf, cause,
-                          cause == MEMORY_ERROR ? "out of memory" : "terminated");
-        err = string_from_bytes(st.isolate, buf);
+        err = to_error(st, &try_catch, cause);
     }
-    if (!reply(st, result, err, cause == NO_ERROR)) {
-        if (st.err_reason == MEMORY_ERROR) {
-            cause = MEMORY_ERROR;
-            if (!nested && !st.terminate_requested.load() &&
-                !st.isolate->IsExecutionTerminating()) {
-                st.err_reason = NO_ERROR;
-            }
-            goto fail;
-        }
-        assert(try_catch.HasCaught());
-        goto fail; // retry; can be termination exception
+    bool check_memory = (cause == NO_ERROR || cause == RUNTIME_ERROR);
+    if (!reply(st, result, err, check_memory)) {
+        assert(try_catch.HasCaught() || st.terminate_requested.load() ||
+               st.isolate->IsExecutionTerminating());
+        goto fail; // retry; can be termination exception or OOM
     }
     if (!nested &&
         (st.terminate_requested.load() || st.isolate->IsExecutionTerminating())) {
@@ -1195,6 +1339,7 @@ extern "C" void v8_pump_message_loop(State *pst)
     State& st = *pst;
     bool nested = st.javascript_call_depth > 0;
     JavascriptCallScope call_scope(st.javascript_call_depth);
+    OutermostEvalMemoryScope eval_memory_scope(st, !nested);
     v8::TryCatch try_catch(st.isolate);
     try_catch.SetVerbose(st.verbose_exceptions);
     v8::HandleScope handle_scope(st.isolate);
@@ -1754,6 +1899,8 @@ extern "C" void v8_single_threaded_dispose(struct State *pst)
 
 State::~State()
 {
+    // Disable quota gating before teardown so V8 disposal is unrestricted.
+    allocator_enforcing.store(false, std::memory_order_release);
     {
         v8::Locker locker(isolate);
         v8::Isolate::Scope isolate_scope(isolate);
