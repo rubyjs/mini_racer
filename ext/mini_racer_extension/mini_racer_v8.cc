@@ -134,7 +134,7 @@ struct State
     uint64_t checked_external_alloc_count;
     uint64_t checked_v8_external_memory;
     std::vector<Callback*> callbacks;
-    // Destroyed after isolate->Dispose() and before the external-memory atomics above.
+    // Destroyed after the isolate and before the external-memory atomics above.
     std::unique_ptr<v8::ArrayBuffer::Allocator> allocator;
     inline ~State();
 };
@@ -246,6 +246,17 @@ private:
 // deliberately leaked on program exit,
 // not safe to destroy after main() returns
 v8::Platform *platform;
+
+// The platform keeps each isolate's queued tasks under its address, which the
+// next isolate can be given. Drop them while the address is still taken, or a
+// new context runs the leftovers of a dead one before its own tasks. This has
+// to come after Deinitialize() because teardown itself can post tasks.
+void dispose_isolate(v8::Isolate *isolate)
+{
+    isolate->Deinitialize();
+    v8::platform::NotifyIsolateShutdown(platform, isolate);
+    v8::Isolate::Free(isolate);
+}
 
 struct Serialized
 {
@@ -1525,8 +1536,11 @@ int snapshot(bool is_warmup, bool verbose_exceptions,
     if (is_warmup && blob.data && blob.raw_size > 0) {
         params.snapshot_blob = &blob;
     }
-    v8::SnapshotCreator snapshot_creator(params);
-    v8::Isolate *isolate = snapshot_creator.GetIsolate();
+    // Outlives the creator, which exits the isolate but does not own it.
+    std::unique_ptr<v8::Isolate, decltype(&dispose_isolate)> isolate_owner(
+        v8::Isolate::Allocate(), dispose_isolate);
+    v8::Isolate *isolate = isolate_owner.get();
+    v8::SnapshotCreator snapshot_creator(isolate, params);
     v8::TryCatch try_catch(isolate);
     try_catch.SetVerbose(verbose_exceptions);
     auto mode = is_warmup
@@ -1926,7 +1940,7 @@ State::~State()
         persistent_context.Reset();
         ruby_exception.Reset();
     }
-    isolate->Dispose();
+    dispose_isolate(isolate);
     for (Callback *cb : callbacks)
         delete cb;
 }

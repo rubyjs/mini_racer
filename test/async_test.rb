@@ -332,6 +332,48 @@ class MiniRacerAsyncTest < Minitest::Test
     assert status.success?, stderr
   end
 
+  def test_new_contexts_do_not_inherit_tasks_from_dead_ones
+    # V8 finds an isolate's queued tasks by its address, which a later isolate
+    # can reuse. Fresh processes make sure that only the contexts below could
+    # have left anything behind.
+    script = <<~'RUBY'
+      require "mini_racer"
+
+      MiniRacer::Platform.set_flags!(:single_threaded) if ARGV == ["single"]
+      20.times do
+        context = MiniRacer::Context.new
+        context.eval(<<~JS)
+          const i32 = new Int32Array(new SharedArrayBuffer(4));
+          for (let i = 0; i < 50; i++) Atomics.waitAsync(i32, 0, 0, 1);
+          0;
+        JS
+        context.dispose
+        context = nil
+        GC.start
+      end
+      sleep 0.1 # let the timers expire
+
+      20.times do
+        context = MiniRacer::Context.new
+        ran = 0
+        ran += 1 while context.pump_message_loop
+        abort "new context ran #{ran} old tasks" if ran >= 50
+      end
+    RUBY
+    %w[default single].each do |platform|
+      _stdout, stderr, status =
+        Open3.capture3(
+          RbConfig.ruby,
+          "-I#{File.expand_path("../lib", __dir__)}",
+          "-e",
+          script,
+          platform
+        )
+
+      assert status.success?, "#{platform} platform: #{stderr}"
+    end
+  end
+
   def test_eval_await_preserves_max_memory_error
     context = MiniRacer::Context.new(max_memory: 100_000)
     forced_gc = false
