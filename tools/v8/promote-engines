@@ -1,0 +1,40 @@
+#!/bin/bash
+# Only used by CI in a protected environment, from reviewed main. Do not run
+# contributor code, rebuild, or overwrite an asset in the promotion job.
+set -euo pipefail
+# A delayed approval must not promote a superseded recipe or roll back a PR.
+[[ $(git ls-remote origin refs/heads/main | cut -f1) == "$GITHUB_SHA" ]]
+ruby tools/v8/lock.rb built
+version=$(jq -r .version v8.lock)
+previous=$(git show HEAD:v8.lock | jq -r .commit)
+commit=$(jq -r .commit v8.lock)
+for dir in built/engine-*; do
+  id=$(jq -r .id "$dir/manifest.json")
+  [[ $id =~ ^[a-f0-9]{64}$ ]]
+  tag=engine-$id
+  if gh release view "$tag" >/dev/null 2>&1; then
+    existing=$(mktemp -d)
+    gh release download "$tag" -D "$existing"
+    for file in "$dir"/libmini_racer_v8.* "$dir/NOTICE.txt"; do
+      cmp "$file" "$existing/${file##*/}"
+    done
+  else
+    gh release create "$tag" --prerelease --target "$GITHUB_SHA" \
+      --title "V8 $version (${dir#built/engine-})" --notes "Upstream V8: $commit" \
+      "$dir"/libmini_racer_v8.* "$dir/NOTICE.txt" "$dir/manifest.json"
+  fi
+done
+branch=automation/v8
+git add -- v8.lock engines.lock
+git diff --cached --quiet && exit 0
+git -c user.name=github-actions -c 'user.email=41898282+github-actions[bot]@users.noreply.github.com' \
+  commit -m "Update bundled V8 to $version"
+# Only update the dedicated bot branch; reject concurrent changes.
+old=$(git ls-remote origin "refs/heads/$branch" | cut -f1)
+git push --force-with-lease="refs/heads/$branch:$old" origin "HEAD:refs/heads/$branch"
+args=(--title "Update bundled V8 to $version" --body "[Upstream diff](https://chromium.googlesource.com/v8/v8/+log/$previous..$commit) · [Installed gem tests]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)")
+if gh pr view "$branch" --json state --jq .state 2>/dev/null | grep -qx OPEN; then
+  gh pr edit "$branch" "${args[@]}"
+else
+  gh pr create --base main --head "$branch" "${args[@]}"
+fi

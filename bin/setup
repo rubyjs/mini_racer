@@ -1,8 +1,36 @@
 #!/usr/bin/env bash
 set -euo pipefail
-IFS=$'\n\t'
-set -vx
+unset CDPATH
 
+usage() {
+  cat <<'EOF'
+Usage: bin/setup [--engine DIR | --build-v8]
+
+  No options    Install dependencies and compile the Ruby adapter using
+                a local engine or a verified release from engines.lock.
+  --engine DIR  Cache a matching engine from a directory you trust.
+  --build-v8    Download the upstream sources and toolchains and build V8.
+                This is a large, incremental build. See tools/v8/README.md.
+EOF
+}
+
+if [[ $# == 0 ]]; then
+  set -- compile
+elif [[ $# == 2 && $1 == --engine && -n $2 ]]; then
+  MINI_RACER_ENGINE_DIR=$(cd -- "$2" && pwd -P)
+  export MINI_RACER_ENGINE_DIR
+  set -- v8:import compile
+elif [[ $# == 1 && $1 == --build-v8 ]]; then
+  unset MINI_RACER_ENGINE_DIR
+  set -- v8:build compile
+elif [[ $# == 1 && $1 == --help ]]; then
+  usage
+  exit 0
+else
+  usage >&2
+  exit 2
+fi
+
+cd "$(dirname "$0")/.."
 bundle install
-
-# Do any other automated setup that you need to do here
+exec bundle exec rake "$@"

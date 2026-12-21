@@ -1,0 +1,27 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require_relative "../tools/v8/resolver"
+
+lockfile = File.expand_path("../v8.lock", __dir__)
+resolver = V8Resolver.new
+
+begin
+  case ARGV
+  in ["bump"]
+    res = resolver.update_lock(lockfile, channel: "stable")
+  in ["bump", version]
+    res = resolver.update_lock(lockfile, channel: "stable", version: version)
+  in ["beta"]
+    res = resolver.update_lock(lockfile, channel: "beta")
+  else
+    warn "Usage: bin/v8 bump [version] | bin/v8 beta"
+    exit 2
+  end
+
+  action = res["changed"] ? "Updated" : "Unchanged"
+  puts "#{action} v8.lock (#{res["channel"]}): #{res["version"]} (#{res["commit"]})"
+rescue V8Resolver::Error => e
+  warn "v8 resolver error: #{e.message}"
+  exit 1
+end

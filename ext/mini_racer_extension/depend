@@ -1,0 +1,1 @@
+mini_racer_extension.o: $(srcdir)/mini_racer_engine.h $(srcdir)/mini_racer_wire.h $(srcdir)/serde.c

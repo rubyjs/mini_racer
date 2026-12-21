@@ -477,6 +477,46 @@ class MiniRacerTest < Minitest::Test
     assert_equal 3, context.eval("adder(1,2)")
   end
 
+  def test_saved_callback_survives_replacement_gc_and_reentrant_call
+    skip "CRuby callback handles only" unless RUBY_ENGINE == "ruby"
+
+    assert_ruby_script <<~'RUBY'
+      context = MiniRacer::Context.new
+      context.attach("callback", ->(*args) { context.call("collectArgs", *args) })
+      context.eval(<<~JS)
+        function collectArgs(...args) { return args; }
+        const saved = callback;
+      JS
+      context.attach("callback", -> { "replacement" })
+      GC.start
+      context.low_memory_notification
+      result = context.eval("[saved(...Array.from({length: 128}, (_, i) => i)), callback()]")
+      abort "wrong callback or arguments: #{result.inspect}" unless result == [(0...128).to_a, "replacement"]
+      context.dispose
+    RUBY
+  end
+
+  def test_uninitialized_context_rejects_calls_without_starting_v8
+    skip "CRuby context lifecycle only" unless RUBY_ENGINE == "ruby"
+
+    assert_ruby_script <<~'RUBY'
+      context = MiniRacer::Context.allocate
+      [-> { context.eval("1") }, -> { context.stop },
+       -> { context.attach("test", -> {}) }].each do |operation|
+        operation.call
+        abort "accepted an uninitialized context"
+      rescue MiniRacer::Error => error
+        raise unless error.message.include?("uninitialized context")
+      end
+      context.dispose
+      begin
+        context.send(:initialize)
+        abort "reinitialized a disposed context"
+      rescue MiniRacer::ContextDisposedError
+      end
+    RUBY
+  end
+
   def test_es6_arrow_functions
     context = MiniRacer::Context.new
     assert_equal 42, context.eval("var adder=(x,y)=>x+y; adder(21,21);")
@@ -925,10 +965,12 @@ class MiniRacerTest < Minitest::Test
         buffers.length;
       JS
 
+    # Use doubles for a 3.2 MB heap array even with pointer compression.
+    # Each allocation fits on its own, but together they exceed 10 MB.
     combined = MiniRacer::Context.new(max_memory: 10_000_000)
     assert_equal 400_000,
                  combined.eval(
-                   "globalThis.heapOnly = new Array(400_000).fill(1); globalThis.heapOnly.length"
+                   "globalThis.heapOnly = new Array(400_000).fill(1.5); globalThis.heapOnly.length"
                  )
     combined.low_memory_notification
     assert_raises(MiniRacer::V8OutOfMemoryError) do
@@ -941,7 +983,7 @@ class MiniRacerTest < Minitest::Test
                    "globalThis.sab = new SharedArrayBuffer(7_500_000); globalThis.sab.byteLength"
                  )
     assert_raises(MiniRacer::V8OutOfMemoryError) do
-      reversed.eval("globalThis.heap = new Array(400_000).fill(1); 1")
+      reversed.eval("globalThis.heap = new Array(400_000).fill(1.5); 1")
     end
 
     getter_ctx = MiniRacer::Context.new(max_memory: 10_000_000)
@@ -949,7 +991,7 @@ class MiniRacerTest < Minitest::Test
         ({
           get size() {
             globalThis.kept = [
-              new Array(400_000).fill(1),
+              new Array(400_000).fill(1.5),
               new Uint8Array(7_500_000).fill(1)
             ];
             return kept.length;
@@ -1213,6 +1255,46 @@ class MiniRacerTest < Minitest::Test
         forceGc();
         mem.buffer.byteLength;
       JS
+  ensure
+    context&.dispose
+  end
+
+  def test_max_memory_counts_wasm_growth_and_recovers_after_release
+    if RUBY_ENGINE == "truffleruby"
+      skip "TruffleRuby does not implement max_memory"
+    end
+
+    context = MiniRacer::Context.new(max_memory: 10_000_000)
+    # Wasm pages are 64 KiB. Count committed pages, not the reserved maximum,
+    # even when JavaScript never reads the memory's ArrayBuffer wrapper.
+    assert_equal 42, context.eval(<<~JS)
+      globalThis.mem = new WebAssembly.Memory({ initial: 64, maximum: 256 });
+      42;
+    JS
+    assert_raises(MiniRacer::V8OutOfMemoryError) do
+      context.eval("mem.grow(128)")
+    end
+    assert_equal 42, context.eval("globalThis.mem = null; 42")
+  ensure
+    context&.dispose
+  end
+
+  def test_max_memory_combines_wasm_and_shared_buffers_without_double_counting
+    if RUBY_ENGINE == "truffleruby"
+      skip "TruffleRuby does not implement max_memory"
+    end
+
+    context = MiniRacer::Context.new(max_memory: 10_000_000)
+    # The allocator and V8 both count the fixed buffer. Only the allocator
+    # counts the shared buffer, and only V8 counts the Wasm memory.
+    assert_equal 5_500_000 + (32 * 65_536), context.eval(<<~JS)
+      const fixed = new ArrayBuffer(5_500_000);
+      const mem = new WebAssembly.Memory({ initial: 32, maximum: 64, shared: true });
+      fixed.byteLength + mem.buffer.byteLength;
+    JS
+    assert_raises(MiniRacer::V8OutOfMemoryError) do
+      context.eval("globalThis.shared = new SharedArrayBuffer(3_000_000); 42")
+    end
   ensure
     context&.dispose
   end
@@ -2911,6 +2993,33 @@ class MiniRacerTest < Minitest::Test
     expected["a"] = expected["b"] = { "x" => 42 }
     actual = context.call("f", expected)
     assert_equal actual, expected
+  end
+
+  def test_nonlocal_exit_during_result_decoding
+    skip "CRuby result decoding only" unless RUBY_ENGINE == "ruby"
+
+    assert_ruby_script <<~'RUBY'
+      class MiniRacer::ScriptError
+        def initialize(*)
+          throw :decoded, :interrupted
+        end
+      end
+      context = MiniRacer::Context.new
+      result = catch(:decoded) { context.eval("new Error('boom')") }
+      abort "lost throw" unless result == :interrupted
+
+      # Only encoding failures should trigger the unpaired-surrogate fallback.
+      String.prepend(Module.new do
+        def encode!(*)
+          throw :decoded, :interrupted if encoding == Encoding::UTF_16LE
+          super
+        end
+      end)
+      result = catch(:decoded) { context.eval('"語"') }
+      abort "swallowed throw during transcoding" unless result == :interrupted
+      abort "context unusable" unless context.eval("6 * 7") == 42
+      context.dispose
+    RUBY
   end
 
   def test_termination_exception

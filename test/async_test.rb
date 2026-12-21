@@ -382,13 +382,14 @@ class MiniRacerAsyncTest < Minitest::Test
 
     # External buffer retained in an earlier eval, then heap growth pushes
     # combined usage past max_memory before blocking on a pending promise.
+    # Doubles keep the heap allocation at 3.2 MB even with pointer compression.
     assert_equal 7_500_000,
                  context.eval(
                    "globalThis.sab = new SharedArrayBuffer(7_500_000); globalThis.sab.byteLength"
                  )
     assert_raises(MiniRacer::V8OutOfMemoryError) do
       Timeout.timeout(2) { context.eval_await(<<~JS) }
-          globalThis.heap = new Array(400_000).fill(1);
+          globalThis.heap = new Array(400_000).fill(1.5);
           new Promise(() => {});
         JS
     end

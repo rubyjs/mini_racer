@@ -1,5 +1,8 @@
 - Unreleased
-  - Count external V8 backing store memory (fixed and resizable `ArrayBuffer`, `TypedArray`, fixed `SharedArrayBuffer`, and non-shared `WebAssembly.Memory`) toward `max_memory` and cap oversized single buffer allocations (#460)
+  - Package upstream V8 15.9.128.73 in a private, Ruby-independent shared library with precompiled CRuby adapters instead of depending on libv8-node. TruffleRuby continues to use GraalJS.
+  - Expose MiniRacer::V8_VERSION and MiniRacer::V8_BUILD_ID on CRuby. Rebuild persisted snapshots when changing engines.
+  - Count external V8 backing store memory (fixed and resizable `ArrayBuffer`, `TypedArray`, fixed `SharedArrayBuffer`, and `WebAssembly.Memory`) toward `max_memory` and cap oversized single buffer allocations (#460)
+  - Preserve repeated object references across binary views, dates, and boxed values, and keep sparse array entries with large indexes on CRuby
   - Fix CRuby eval and call hanging after termination when Promise jobs are queued, and preserve Ruby callback exceptions during termination cleanup
   - Bound the rest of a CRuby `pump_message_loop` turn after a nested eval or call times out, allowing the callback to recover without hanging on queued Promise jobs
   - Preserve multiline JavaScript runtime error messages separately from backtraces (#262)
