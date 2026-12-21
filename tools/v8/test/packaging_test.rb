@@ -178,6 +178,41 @@ class PackagingTest < Minitest::Test
     assert_empty out
   end
 
+  def test_checkout_without_an_engine_points_to_the_v8_build_task
+    prepare = <<~'RUBY'
+      require "rake"
+      Rake.application.init("rake", ["--silent"])
+      Rake.application.load_rakefile
+      V8Build::Engine.class_eval do
+        def output = File.join(ENV.fetch("EMPTY"), "cache")
+        def locked = nil
+      end
+      Rake::Task["v8:prepare"].invoke
+    RUBY
+    run = ->(override) do
+      Open3.capture3(
+        { "EMPTY" => @dir, "MINI_RACER_ENGINE_DIR" => override },
+        RbConfig.ruby,
+        "-e",
+        prepare,
+        chdir: V8Build::ROOT
+      )
+    end
+
+    _, err, status = run.call(nil)
+    refute status.success?
+    assert_match(/\ANo matching mini_racer engine/, err)
+    assert_includes err, "bundle exec rake v8:build compile"
+    refute_includes err, "force_ruby_platform"
+
+    # Building V8 can't fix a bad override.
+    File.write(File.join(@source, "manifest.json"), "{}")
+    _, err, status = run.call(@source)
+    refute status.success?
+    assert_includes err, "unset MINI_RACER_ENGINE_DIR=#{@source}"
+    refute_includes err, "rake v8:build compile"
+  end
+
   def test_imported_engine_is_verified_and_reusable_without_an_override
     saved = ENV["MINI_RACER_ENGINE_DIR"]
     @engine.stub(:output, File.join(@dir, "cache")) do

@@ -9,9 +9,9 @@ resolver = V8Resolver.new
 begin
   case ARGV
   in ["bump"]
-    res = resolver.update_lock(lockfile, channel: "stable")
+    res = resolver.update_lock(lockfile, channel: "extended")
   in ["bump", version]
-    res = resolver.update_lock(lockfile, channel: "stable", version: version)
+    res = resolver.update_lock(lockfile, channel: "extended", version: version)
   in ["beta"]
     res = resolver.update_lock(lockfile, channel: "beta")
   else

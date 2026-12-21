@@ -13,11 +13,17 @@ class V8Resolver
   DASH = "https://chromiumdash.appspot.com"
   V8 = "https://chromium.googlesource.com/v8/v8"
   HOSTS = %w[chromiumdash.appspot.com chromium.googlesource.com].freeze
-  CH = { "stable" => "Stable", "beta" => "Beta" }.freeze
+  # ChromiumDash doesn't list Extended Stable for Linux, where Chrome only ships
+  # Stable. It also mixes the next milestone's early releases in with the
+  # current one, so look at enough of them to find the active branch.
+  CH = {
+    "extended" => ["Extended", "Mac", 10],
+    "beta" => ["Beta", "Linux", 1]
+  }.freeze
   SHA = /\A[0-9a-f]{40}\z/
   VER = /\A([1-9]\d*)\.(\d)\.(0|[1-9]\d*)(?:\.([1-9]\d*))?\z/
   REF =
-    %r{\Arefs/(?:heads/(?:stable|beta)|branch-heads/[1-9]\d*\.\d|tags/[1-9]\d*\.\d\.(?:0|[1-9]\d*)(?:\.[1-9]\d*)?)\z}
+    %r{\Arefs/(?:heads/(?:extended|beta)|branch-heads/[1-9]\d*\.\d|tags/[1-9]\d*\.\d\.(?:0|[1-9]\d*)(?:\.[1-9]\d*)?)\z}
   DEFS = %w[
     V8_MAJOR_VERSION
     V8_MINOR_VERSION
@@ -101,10 +107,13 @@ class V8Resolver
 
   def initialize(http: V8Resolver.method(:http_get)) = (@http = http)
 
-  def resolve(channel: "stable", version: nil)
-    br, ship = fetch_dash(channel)
-    tip = fetch_ref("refs/branch-heads/#{br}")
-    must(fetch_ref("refs/heads/#{channel}") == tip, "Channel/branch mismatch")
+  def resolve(channel: "extended", version: nil)
+    must(CH.key?(channel), "Bad channel")
+    tip = fetch_ref("refs/heads/#{channel}")
+    br = fetch_header(tip)[:br]
+    ok = fetch_ref("refs/branch-heads/#{br}") == tip
+    must(ok, "Channel/branch mismatch")
+    ship = fetch_shipped(channel, br)
     if version
       t = V8Resolver.parse_version(version)
       must("#{t[0]}.#{t[1]}" == br, "Version/branch mismatch")
@@ -130,14 +139,14 @@ class V8Resolver
     { "version" => version, "commit" => sha, "channel" => channel }
   end
 
-  def update_lock(path, channel: "stable", version: nil)
+  def update_lock(path, channel: "extended", version: nil)
     prev = File.exist?(path) ? V8Resolver.read_lock(path) : nil
     res = resolve(channel: channel, version: version)
     if prev && prev["version"] == res["version"]
       must(prev["commit"] == res["commit"], "Commit mismatch")
       return res.merge("changed" => false)
     end
-    if channel == "stable" && prev
+    if channel == "extended" && prev
       pt = V8Resolver.parse_version(prev["version"])
       nt = V8Resolver.parse_version(res["version"])
       must((nt <=> pt) >= 0, "Refusing downgrade")
@@ -160,18 +169,27 @@ class V8Resolver
     raise Error, "Invalid Gitiles JSON: #{e.message}"
   end
 
-  def fetch_dash(channel)
-    ch = CH.fetch(channel) { raise Error, "Bad channel" }
-    u = "#{DASH}/fetch_releases?channel=#{ch}&platform=Linux&num=1"
+  # The V8 revision in the newest release built from this branch.
+  def fetch_shipped(channel, br)
+    ch, platform, num = CH.fetch(channel)
+    u = "#{DASH}/fetch_releases?channel=#{ch}&platform=#{platform}&num=#{num}"
     d = JSON.parse(@http.call(u))
-    e = d.is_a?(Array) && d[0].is_a?(Hash) ? d[0] : {}
-    m, sha = e["milestone"], (e["hashes"].is_a?(Hash) ? e["hashes"]["v8"] : nil)
-    ok =
-      e["channel"] == ch && e["platform"] == "Linux" && m.is_a?(Integer) &&
-        m >= 10 && e["version"].is_a?(String) &&
-        e["version"].start_with?("#{m}.") && V8Resolver.sha?(sha)
-    must(ok, "Inconsistent ChromiumDash")
-    ["#{m / 10}.#{m % 10}", sha]
+    must(d.is_a?(Array), "Inconsistent ChromiumDash")
+    shipped =
+      d.map do |e|
+        e = {} unless e.is_a?(Hash)
+        m = e["milestone"]
+        sha = (e["hashes"].is_a?(Hash) ? e["hashes"]["v8"] : nil)
+        ok =
+          e["channel"] == ch && e["platform"] == platform && m.is_a?(Integer) &&
+            m >= 10 && e["version"].is_a?(String) &&
+            e["version"].start_with?("#{m}.") && V8Resolver.sha?(sha)
+        must(ok, "Inconsistent ChromiumDash")
+        ["#{m / 10}.#{m % 10}", sha]
+      end
+    _, sha = shipped.find { |branch, _| branch == br }
+    must(sha, "No recent #{ch} release from V8 #{br}")
+    sha
   rescue JSON::ParserError => e
     raise Error, "Invalid ChromiumDash JSON: #{e.message}"
   end

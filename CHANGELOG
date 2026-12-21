@@ -1,5 +1,6 @@
 - Unreleased
-  - Package upstream V8 15.9.128.73 in a private, Ruby-independent shared library with precompiled CRuby adapters instead of depending on libv8-node. TruffleRuby continues to use GraalJS.
+  - Package upstream V8 15.6.75.113 (Chrome's Extended Stable branch) in a private, Ruby-independent shared library with precompiled CRuby adapters instead of depending on libv8-node. TruffleRuby continues to use GraalJS.
+  - Document that running untrusted JavaScript is outside MiniRacer's threat model
   - Expose MiniRacer::V8_VERSION and MiniRacer::V8_BUILD_ID on CRuby. Rebuild persisted snapshots when changing engines.
   - Count external V8 backing store memory (fixed and resizable `ArrayBuffer`, `TypedArray`, fixed `SharedArrayBuffer`, and `WebAssembly.Memory`) toward `max_memory` and cap oversized single buffer allocations (#460)
   - Preserve repeated object references across binary views, dates, and boxed values, and keep sparse array entries with large indexes on CRuby

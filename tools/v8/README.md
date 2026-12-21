@@ -127,21 +127,29 @@ engine per platform across all Ruby adapters and installed-gem tests.
 * The ID includes the upstream pin, bridge, headers and recipe. A musl-only
   patch invalidates only musl. Ruby, adapter C, tests and gem version changes
   reuse the engine. PR caches are scoped to the PR, not shared back to `main`.
-* Promotion builds (`refresh-engines` and promotion-enabled Stable) never
+* Promotion builds (`refresh-engines` and promotion-enabled Extended Stable) never
   use verification caches. They build missing entries from reviewed inputs.
-  `publish` requires all platforms locked. A Stable check with promotion
+  `publish` requires all platforms locked. An Extended Stable check with promotion
   disabled runs as verification only if a new pin is found.
 
 ## Maintainers
 
-* `bin/v8 bump` validates Stable against ChromiumDash, the branch, release
-  tag, version header and ancestry and writes only `v8.lock`. An optional
+* We follow Chrome's Extended Stable channel (`refs/heads/extended`): every
+  fourth milestone, so a new V8 version every 8 weeks, with fixes in between.
+  Chromium backports security fixes to that branch, but may skip complex or
+  risky ones, and recommends Stable where security is the primary concern.
+  Check V8 advisories against the pinned branch, not just for a newer version.
+* `bin/v8 bump` validates Extended Stable against ChromiumDash, the branch,
+  release tag, version header and ancestry and writes only `v8.lock`. It never
+  moves to an older version. ChromiumDash has no Extended releases for Linux
+  and lists early releases of the next milestone too, so the resolver uses the
+  newest Mac release from the active branch. An optional
   exact version must be on the active branch and include the shipped revision.
   `bin/v8 beta` **replaces the local pin** for compatibility testing only;
   use a disposable checkout. Keep `engines.lock` generated, not hand-edited.
-* The Tests workflow checks Stable daily (no new pin means no builds) and
+* The Tests workflow checks Extended Stable daily (no new pin means no builds) and
   exercises Beta weekly on x64 glibc and musl. `verify` tests the checkout;
-  `stable` checks for an update immediately. Locked targets are downloaded
+  `extended` checks for an update immediately. Locked targets are downloaded
   and verified. Changed targets build from upstream, once per target. The
   adapter-only rake-compiler-dock tasks and `package.rb` assemble native
   gems. Installed tests run outside the checkout, including offline Linux
@@ -155,7 +163,7 @@ engine per platform across all Ruby adapters and installed-gem tests.
   merging recipe/bridge changes, dispatch `refresh-engines` on reviewed
   `main`. On a green matrix, the protected update job publishes immutable
   `engine-<id>` assets and opens/refreshes `automation/v8` with both locks.
-  This also happens for Stable rolls. The matrix runs on the candidate bytes
+  This also happens for Extended Stable rolls. The matrix runs on the candidate bytes
   **before** the bot PR; bot pushes may not trigger new PR checks.
 * After merging the locks, choose a **new** gem version and changelog entry
   (including the exact V8 version), tag that reviewed commit `vVERSION`,
@@ -166,7 +174,7 @@ engine per platform across all Ruby adapters and installed-gem tests.
   artifacts. Never overwrite an existing version or run `rake release`
   for the source package alone.
 
-Before stable cutover, qualify both Alpine architectures, macOS signing,
+Before the first stable gem release, qualify both Alpine architectures, macOS signing,
 resource limits, glibc and macOS deployment floors, allocator preloads, and
 third-party notices on the real outputs. Rehearse a second upstream bump and
 an adapter-only release. If a platform blocks an urgent security fix, alert

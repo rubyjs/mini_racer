@@ -9,21 +9,46 @@ the native `mini_racer` gem bundles its own build of [upstream V8](https://v8.de
 It doesn't need Node.js, `libv8-node`, a system V8, or a compiler. TruffleRuby
 uses GraalJS instead.
 
-We track Chrome's Stable V8 branch independently of Node.js. See
-[`v8.lock`](v8.lock) for this checkout's exact revision, or check
-`MiniRacer::V8_VERSION` and `MiniRacer::V8_BUILD_ID` in a running CRuby process.
+> [!WARNING]
+> **Don't use MiniRacer to run untrusted JavaScript.** It's meant for code you
+> trust, such as your own application code and its dependencies. Containing
+> malicious scripts isn't part of its threat model: V8 runs inside your Ruby
+> process, and `timeout`, `max_memory` and isolated contexts are guards against
+> mistakes, not security boundaries. To run scripts written by your users, use
+> [QuickRacer](https://github.com/discourse/quick_racer), which runs QuickJS
+> inside a Wasmtime sandbox.
+
+We track the V8 branch behind Chrome's
+[Extended Stable](https://chromium.googlesource.com/chromium/src/+/HEAD/docs/process/release_cycle.md)
+channel, independently of Node.js. It moves to a new V8 version every 8 weeks
+and gets fixes in between. See [`v8.lock`](v8.lock) for this checkout's exact
+revision, or check `MiniRacer::V8_VERSION` and `MiniRacer::V8_BUILD_ID` in a
+running CRuby process.
 
 MiniRacer was created as an alternative to the excellent [therubyracer](https://github.com/cowboyd/therubyracer), which is [no longer maintained](https://github.com/rubyjs/therubyracer/issues/462). Keeping the bridge small makes it easier to upgrade V8 and test the integration.
 
 MiniRacer has an adapter for [execjs](https://github.com/rails/execjs) so it can be used directly with Rails projects to minify assets, run babel or compile CoffeeScript.
 
+## Supported Platforms
+
+The native gem supports CRuby 3.3, 3.4 and 4.0 on:
+
+| Platform | Architectures | Minimum version |
+| --- | --- | --- |
+| Linux (glibc) | x86-64, ARM64 | glibc 2.27 (e.g. RHEL 8, Debian 10, Ubuntu 18.04) |
+| Linux (musl) | x86-64, ARM64 | musl 1.2.5 (Alpine 3.20) |
+| macOS | Intel, Apple Silicon | macOS 13 |
+
+CI runs the full test suite on the current Debian and Alpine Ruby images, and
+on macOS 15 and 26. Older versions down to the minimum should work, but CI
+doesn't cover them.
+
+TruffleRuby is supported on Linux and macOS, and uses GraalJS instead of V8.
+JRuby and native Windows (MinGW) are not supported.
+
 ## Supported Ruby Versions & Troubleshooting
 
 MiniRacer only supports non-EOL versions of Ruby. See [Ruby Maintenance Branches](https://www.ruby-lang.org/en/downloads/branches/) for the list of non-EOL Rubies. If you require support for older versions of Ruby install an older version of the gem. [TruffleRuby](https://github.com/oracle/truffleruby) is also supported.
-
-The native gem targets CRuby 3.3, 3.4 and 4.0 on x86-64 and ARM64 Linux
-(glibc and musl) and macOS. TruffleRuby uses GraalJS, not V8. JRuby and
-native Windows/MinGW are not supported.
 
 **Migration status:** this README describes the new packaging in this checkout.
 Existing releases still use `libv8-node`. The first verified engine releases
@@ -547,7 +572,7 @@ Libraries and integrations built with MiniRacer:
 
 ### Notable users
 
-- [Discourse](https://github.com/discourse/discourse) — A large Rails application using MiniRacer for JavaScript compilation, processing, and sandboxed evaluation.
+- [Discourse](https://github.com/discourse/discourse) — A large Rails application using MiniRacer for JavaScript compilation and processing.
 - [rack-mini-profiler](https://github.com/MiniProfiler/rack-mini-profiler) — Uses MiniRacer in its JavaScript build tooling.
 
 ## Contributing

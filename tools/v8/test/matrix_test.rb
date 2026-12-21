@@ -72,7 +72,7 @@ class V8MatrixTest < Minitest::Test
   end
 
   def test_only_verification_can_use_unlocked_cache_entries
-    %w[stable refresh-engines].each do |operation|
+    %w[extended refresh-engines].each do |operation|
       matrix(operation)
         .fetch("builds")
         .each do |build|
@@ -95,7 +95,7 @@ class V8MatrixTest < Minitest::Test
         .fetch("platforms")
         .to_h { |platform| [platform, V8Build::Engine.new(platform).metadata] }
     File.write(File.join(@dir, "engines.lock"), JSON.generate(lock))
-    %w[verify beta stable refresh-engines publish].each do |operation|
+    %w[verify beta extended refresh-engines publish].each do |operation|
       matrix(operation)
         .fetch("builds")
         .each do |build|

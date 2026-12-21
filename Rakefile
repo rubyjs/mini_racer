@@ -57,11 +57,21 @@ else
     task :prepare do
       V8Build::Engine.new.prepare("lib/mini_racer/engine", download: true)
     rescue RuntimeError => error
+      # The remaining lines are advice for gem installs, not for a checkout.
+      problem = error.message.lines.first.strip
+      if ENV["MINI_RACER_ENGINE_DIR"]
+        abort "#{problem}\nCheck or unset MINI_RACER_ENGINE_DIR=#{ENV["MINI_RACER_ENGINE_DIR"]}"
+      end
       abort <<~MESSAGE
-        #{error.message.strip}
+        #{problem}
 
-        For this checkout, use bin/setup --engine DIR with a trusted matching build,
-        or bin/setup --build-v8 to build V8 locally (large download). See tools/v8/README.md.
+        Build it with:
+
+          bundle exec rake v8:build compile
+
+        The first build downloads several GB. Later builds are incremental, so don't clean.
+        Already have a matching build? Run: bin/setup --engine DIR
+        More options: tools/v8/README.md
       MESSAGE
     end
   end

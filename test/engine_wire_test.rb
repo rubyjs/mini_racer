@@ -189,7 +189,7 @@ class MiniRacerEngineWireTest < Minitest::Test
     context&.dispose
   end
 
-  def test_snapshot_v15_9_layout_and_readonly_checksum_validation
+  def test_snapshot_layout_and_readonly_checksum_validation
     stdout, stderr, status = run_ruby_script(<<~'RUBY')
       require "zlib"
 

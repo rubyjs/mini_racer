@@ -3,13 +3,13 @@ name: Tests
 on:
   pull_request:
   schedule:
-    - cron: '17 4 * * *' # Stable
+    - cron: '17 4 * * *' # Extended Stable
     - cron: '23 5 * * 1' # Beta compatibility, never published
   workflow_dispatch:
     inputs:
       operation:
         type: choice
-        options: [verify, stable, beta, refresh-engines, publish]
+        options: [verify, extended, beta, refresh-engines, publish]
         default: verify
 
   push:
@@ -95,10 +95,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PROMOTION: ${{ vars.MINI_RACER_PROMOTION }}
-          OP: ${{ inputs.operation || (github.event.schedule == '23 5 * * 1' && 'beta') || (github.event_name == 'schedule' && 'stable') || 'verify' }}
+          OP: ${{ inputs.operation || (github.event.schedule == '23 5 * * 1' && 'beta') || (github.event_name == 'schedule' && 'extended') || 'verify' }}
         run: |
           case "$OP" in
-            stable)
+            extended)
               bin/v8 bump
               git diff --quiet -- v8.lock && exit 0
               if [ "$GITHUB_EVENT_NAME" = schedule ]; then
@@ -108,7 +108,7 @@ jobs:
                   exit 0
                 fi
               fi
-              # Don't cold-build the same unpromotable Stable update every day.
+              # Don't cold-build the same unpromotable update every day.
               if [ "$PROMOTION" != enabled ]; then OP=verify; fi ;;
             beta) bin/v8 beta ;;
           esac
@@ -284,7 +284,7 @@ jobs:
     needs: [plan, lint, test-truffleruby, engine, native, installed, source]
     if: >-
       vars.MINI_RACER_PROMOTION == 'enabled' && github.ref == 'refs/heads/main' &&
-      (needs.plan.outputs.operation == 'stable' || needs.plan.outputs.operation == 'refresh-engines')
+      (needs.plan.outputs.operation == 'extended' || needs.plan.outputs.operation == 'refresh-engines')
     environment: engines
     concurrency: promote-engines
     permissions:

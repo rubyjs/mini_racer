@@ -650,7 +650,7 @@ MemoryUsage measure_memory(State& st)
 {
     v8::HeapStatistics s;
     st.isolate->GetHeapStatistics(&s);
-    // V8 15.9's HeapStatistics only counts ArrayBuffer backing stores. Wasm
+    // V8's HeapStatistics only counts ArrayBuffer backing stores. Wasm
     // memory is charged separately, even before JS accesses memory.buffer.
     // Despite its name, this is V8's public read-only isolate-wide counter.
     int64_t registered = v8::ExternalMemoryAccounter::
@@ -1404,7 +1404,7 @@ static uint32_t snapshot_adler32(const uint8_t *data, size_t n)
     return (s2 << 16) | s1;
 }
 
-// The header/section offsets below mirror V8 15.9's SnapshotImpl. Keep them
+// The header/section offsets below mirror V8's SnapshotImpl. Keep them
 // in sync with the pinned V8 revision; this validation is intentionally limited
 // to preventing V8's fatal deserializer checks, not to sandboxing untrusted
 // snapshots.
