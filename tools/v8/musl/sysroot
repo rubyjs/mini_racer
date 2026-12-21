@@ -11,8 +11,11 @@ root=$(cd "$2" && pwd)
 docker run --rm -v "$root:/sysroot" alpine:3.23.3@sha256:25109184c71bdad752c8312a8623239686a9a2071e8825f20acb8f2198c3f659 \
   sh -ec '
     mkdir -p /sysroot/etc/apk
-    cp -a /etc/apk/repositories /etc/apk/keys /sysroot/etc/apk/
-    apk --no-cache --no-scripts --initdb --arch "$1" --root /sysroot add \
+    cp /etc/apk/repositories /sysroot/etc/apk/
+    # /etc/apk/keys only trusts the host architecture. Use the target keys
+    # directly from the pinned image so their relative symlinks resolve.
+    apk --no-cache --no-scripts --initdb --arch "$1" --root /sysroot \
+      --keys-dir "/usr/share/apk/keys/$1" add \
       gcc=15.2.0-r2 libgcc=15.2.0-r2 musl-dev=1.2.5-r24 linux-headers=6.16.12-r0
     ln -sf "../../lib/ld-musl-$1.so.1" /sysroot/usr/lib/libc.so
   ' sh "$arch"

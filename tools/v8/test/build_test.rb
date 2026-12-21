@@ -2,6 +2,7 @@
 
 require "minitest/autorun"
 require "minitest/mock"
+require "open3"
 require_relative "../build"
 
 class BuildTest < Minitest::Test
@@ -21,6 +22,33 @@ class BuildTest < Minitest::Test
                  ],
                  bootstrap
     assert_equal [File.join(depot, "python-bin/python3"), "--version"], check
+  end
+
+  def test_musl_sysroot_uses_the_target_architecture_signing_keys
+    # Run the container command with a recording apk, without Docker or downloads.
+    probe = <<~'SH'
+      docker() {
+        while [ "$1" != "-ec" ]; do shift; done
+        script=$2
+        shift 2
+        stubs='
+          mkdir() { :; }
+          cp() { :; }
+          ln() { :; }
+          apk() { echo "$@"; }
+        '
+        sh -ec "$stubs$script" "$@"
+      }
+      . ./tools/v8/musl/sysroot
+    SH
+    %w[aarch64 x86_64].each do |arch|
+      out, err, status =
+        Open3.capture3("sh", "-c", probe, "sysroot", "#{arch}-linux-musl", ".")
+      assert status.success?, err
+      assert_includes out, "--arch #{arch} "
+      assert_includes out, "--keys-dir /usr/share/apk/keys/#{arch} "
+      refute_includes out, "--allow-untrusted"
+    end
   end
 
   def test_build_uses_available_processors_unless_overridden
