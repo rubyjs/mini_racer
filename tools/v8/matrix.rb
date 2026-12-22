@@ -1,9 +1,31 @@
 # frozen_string_literal: true
 
+require "open3"
 require_relative "engine"
+
+# What to do for the version on main. Publishing needs locked engines, so if any
+# are missing, build and lock those first.
+def release_operation
+  require_relative "../../lib/mini_racer/version"
+  version = MiniRacer::VERSION
+  tag = "refs/tags/v#{version}"
+  out, status = Open3.capture2("git", "ls-remote", "origin", tag)
+  abort "Can't look up #{tag}" unless status.success?
+  return "verify" unless out.empty?
+  changelog = File.read(File.join(V8Build::ROOT, "CHANGELOG"))
+  unless changelog.match?(/^- #{Regexp.escape(version)} - \d/)
+    abort "Add #{version} and its date to the CHANGELOG to release it"
+  end
+  locked =
+    V8Build::MATRIX
+      .fetch("platforms")
+      .all? { |platform| V8Build::Engine.new(platform).locked }
+  locked ? "publish" : "refresh-engines"
+end
 
 # Build once per platform; fan the same bytes out to OS/Ruby test jobs.
 operation = ARGV.fetch(0, "verify")
+operation = release_operation if operation == "release"
 platforms = V8Build::MATRIX.fetch("platforms")
 platforms = platforms.grep(/^x86_64-linux-/) if operation == "beta"
 builds = []
@@ -37,5 +59,6 @@ platforms.each do |platform|
     tests << { platform: platform, runner: runner, ruby: ruby }
   end
 end
+puts "operation=#{operation}"
 puts "builds=#{JSON.generate(builds)}"
 puts "tests=#{JSON.generate(tests)}"

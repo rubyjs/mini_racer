@@ -32,10 +32,7 @@ class V8MatrixTest < Minitest::Test
         chdir: @dir
       )
     assert status.success?, err
-    out.lines.to_h do |line|
-      name, json = line.split("=", 2)
-      [name, JSON.parse(json)]
-    end
+    out.scan(/^(builds|tests)=(.+)$/).to_h { |k, v| [k, JSON.parse(v)] }
   end
 
   def keys

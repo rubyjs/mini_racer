@@ -19,13 +19,10 @@ end
 
 task default: %i[compile test]
 
-# Bundler's version only pushes the source gem. This one has CI build, test and
-# push the native gems too.
+# Bundler's task would push the source gem without the native ones.
 Rake::Task["release"].clear
-desc "Publish the committed version: V8 engines, tag and all gems"
 task :release do
-  require_relative "tools/v8/release"
-  V8Build::Release.new.run
+  abort "Push a new version to main and CI releases it, see tools/v8/README.md"
 end
 
 gem = Gem::Specification.load(File.dirname(__FILE__) + "/mini_racer.gemspec")

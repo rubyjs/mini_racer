@@ -1,6 +1,4 @@
 name: Tests
-# `rake release` finds its runs by this title. Other events keep their own.
-run-name: ${{ inputs.operation }}
 
 on:
   pull_request:
@@ -11,7 +9,7 @@ on:
     inputs:
       operation:
         type: choice
-        options: [verify, extended, beta, refresh-engines, publish]
+        options: [verify, extended, beta, refresh-engines]
         default: verify
 
   push:
@@ -113,8 +111,10 @@ jobs:
               # Don't cold-build the same unpromotable update every day.
               if [ "$PROMOTION" != enabled ]; then OP=verify; fi ;;
             beta) bin/v8 beta ;;
+            verify)
+              # A new version on main is a release.
+              if [ "$GITHUB_REF" = refs/heads/main ] && [ "$PROMOTION" = enabled ]; then OP=release; fi ;;
           esac
-          echo "operation=$OP" >> "$GITHUB_OUTPUT"
           ruby tools/v8/matrix.rb "$OP" >> "$GITHUB_OUTPUT"
           echo 'run=true' >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -345,15 +345,20 @@ jobs:
     environment: engines
     concurrency: promote-engines
     permissions:
+      actions: write
       contents: write
       pull-requests: write
     runs-on: ubuntu-24.04
     steps:
+      # Not the commit that was built: main may have moved during the build.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          ref: main
       - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1
         with:
           ruby-version: '4.0'
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: needs.plan.outputs.operation == 'extended'
         with:
           name: pin
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -362,23 +367,22 @@ jobs:
           path: built
       - env:
           GH_TOKEN: ${{ github.token }}
-        run: tools/v8/promote-engines
+          OPERATION: ${{ needs.plan.outputs.operation }}
+        run: tools/v8/promote-engines "$OPERATION"
 
   publish:
     needs: [plan, lint, test-truffleruby, engine, native, installed, source]
     if: >-
-      vars.MINI_RACER_PROMOTION == 'enabled' && github.event_name == 'workflow_dispatch' &&
-      startsWith(github.ref, 'refs/tags/v') && needs.plan.outputs.operation == 'publish'
+      vars.MINI_RACER_PROMOTION == 'enabled' && github.ref == 'refs/heads/main' &&
+      needs.plan.outputs.operation == 'publish'
     environment: rubygems
     concurrency: publish-gems
     runs-on: ubuntu-24.04
     permissions:
       id-token: write
-      contents: read
+      contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
-        with:
-          persist-credentials: false
       - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1
         with:
           ruby-version: '4.0'

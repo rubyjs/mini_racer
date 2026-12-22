@@ -2,39 +2,70 @@
 # Only used by CI in a protected environment, from reviewed main. Do not run
 # contributor code, rebuild, or overwrite an asset in the promotion job.
 set -euo pipefail
-# A delayed approval must not promote a superseded recipe or roll back a PR.
-[[ $(git ls-remote origin refs/heads/main | cut -f1) == "$GITHUB_SHA" ]]
-ruby tools/v8/lock.rb built
-version=$(jq -r .version v8.lock)
-previous=$(git show HEAD:v8.lock | jq -r .commit)
-commit=$(jq -r .commit v8.lock)
-for dir in built/engine-*; do
-  id=$(jq -r .id "$dir/manifest.json")
-  [[ $id =~ ^[a-f0-9]{64}$ ]]
-  tag=engine-$id
-  if gh release view "$tag" >/dev/null 2>&1; then
-    existing=$(mktemp -d)
-    gh release download "$tag" -D "$existing"
-    for file in "$dir"/libmini_racer_v8.* "$dir/NOTICE.txt"; do
-      cmp "$file" "$existing/${file##*/}"
-    done
-  else
-    gh release create "$tag" --prerelease --target "$GITHUB_SHA" \
-      --title "V8 $version (${dir#built/engine-})" --notes "Upstream V8: $commit" \
-      "$dir"/libmini_racer_v8.* "$dir/NOTICE.txt" "$dir/manifest.json"
-  fi
-done
+operation=$1
 branch=automation/v8
-git add -- v8.lock engines.lock
-git diff --cached --quiet && exit 0
-git -c user.name=github-actions -c 'user.email=41898282+github-actions[bot]@users.noreply.github.com' \
-  commit -m "Update bundled V8 to $version"
-# Only update the dedicated bot branch; reject concurrent changes.
-old=$(git ls-remote origin "refs/heads/$branch" | cut -f1)
-git push --force-with-lease="refs/heads/$branch:$old" origin "HEAD:refs/heads/$branch"
-args=(--title "Update bundled V8 to $version" --body "[Upstream diff](https://chromium.googlesource.com/v8/v8/+log/$previous..$commit) · [Installed gem tests]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)")
-if gh pr view "$branch" --json state --jq .state 2>/dev/null | grep -qx OPEN; then
-  gh pr edit "$branch" "${args[@]}"
-else
-  gh pr create --base main --head "$branch" "${args[@]}"
+version=$(jq -r .version v8.lock)
+run=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
+
+# Publishes the engines and opens a pull request with their checksums.
+promote() {
+  local title=$1 body=$2 note=$3
+  ruby tools/v8/lock.rb built
+  for dir in built/engine-*; do
+    id=$(jq -r .id "$dir/manifest.json")
+    [[ $id =~ ^[a-f0-9]{64}$ ]]
+    tag=engine-$id
+    if gh release view "$tag" >/dev/null 2>&1; then
+      existing=$(mktemp -d)
+      gh release download "$tag" -D "$existing"
+      for file in "$dir"/libmini_racer_v8.* "$dir/NOTICE.txt"; do
+        cmp "$file" "$existing/${file##*/}"
+      done
+    else
+      gh release create "$tag" --prerelease --target "$(git rev-parse HEAD)" \
+        --title "V8 $version (${dir#built/engine-})" --notes "Upstream V8: $(jq -r .commit v8.lock)" \
+        "$dir"/libmini_racer_v8.* "$dir/NOTICE.txt" "$dir/manifest.json"
+    fi
+  done
+  git add -- v8.lock engines.lock
+  git -c user.name=github-actions -c 'user.email=41898282+github-actions[bot]@users.noreply.github.com' \
+    commit -m "$title" -m "$note"
+  # Only update the dedicated bot branch; reject concurrent changes.
+  old=$(git ls-remote origin "refs/heads/$branch" | cut -f1)
+  git push --force-with-lease="refs/heads/$branch:$old" origin "HEAD:refs/heads/$branch"
+  if gh pr view "$branch" --json state --jq .state 2>/dev/null | grep -qx OPEN; then
+    gh pr edit "$branch" --title "$title" --body "$body"
+  else
+    gh pr create --base main --head "$branch" --title "$title" --body "$body"
+  fi
+}
+
+# A new V8 version is for a maintainer to review and merge.
+if [[ $operation == extended ]]; then
+  # A delayed approval must not promote a superseded recipe or roll back a PR.
+  [[ $(git ls-remote origin refs/heads/main | cut -f1) == "$GITHUB_SHA" ]]
+  log=$(git show HEAD:v8.lock | jq -r .commit)..$(jq -r .commit v8.lock)
+  promote "Update bundled V8 to $version" \
+    "[Upstream diff](https://chromium.googlesource.com/v8/v8/+log/$log) · [Installed gem tests]($run)" ""
+  exit
+fi
+
+# Other changes may have landed on main during the build. They don't matter
+# unless they changed the engine, and then main's own run builds that.
+needed=$(ruby -r ./tools/v8/engine -e '
+  engines = V8Build::MATRIX.fetch("platforms").map { |name| V8Build::Engine.new(name) }
+  built = engines.map { |e| JSON.parse(File.read("built/engine-#{e.platform}/manifest.json"))["id"] }
+  puts built == engines.map(&:id) && !engines.all?(&:locked)')
+if [[ $needed == true ]]; then
+  # There is nothing to review in checksums of what main already contains.
+  promote "Lock the engines for V8 $version" "[Installed gem tests]($run)" "[skip ci]"
+  merge=(gh pr merge "$branch" --squash --match-head-commit "$(git rev-parse HEAD)")
+  # GitHub may still be checking whether a new pull request can be merged.
+  "${merge[@]}" || { sleep 20; "${merge[@]}"; }
+fi
+# Merging with this token doesn't start a run. Main needs one, which also
+# publishes a new version.
+head=$(git ls-remote origin refs/heads/main | cut -f1)
+if [[ $(gh run list --workflow ci.yml --commit "$head" --json databaseId --jq length) == 0 ]]; then
+  gh workflow run ci.yml --ref main
 fi

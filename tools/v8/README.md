@@ -144,20 +144,27 @@ engine per platform across all Ruby adapters and installed-gem tests.
 
 ## Releasing
 
-1. Set the version in `lib/mini_racer/version.rb`, such as `0.23.0.pre1` or `0.23.0`.
+Push a new version to `main`, directly or by merging a PR:
+
+1. Set it in `lib/mini_racer/version.rb`, such as `0.23.0.pre1` or `0.23.0`.
 2. Give the top `CHANGELOG` entry that version and today's date. If V8 changed,
    mention its exact version.
-3. Commit both to `main` and run `bundle exec rake release`.
 
-This needs the [GitHub CLI](https://cli.github.com) and permission to push to
-`main`. The task pushes `main`, has CI build V8 for any platform that
-`engines.lock` doesn't cover yet, merges the new checksums, tags the version and
-has CI test and publish all seven gems. It waits for CI and tells you when to
-approve the publication.
+CI releases any version on `main` that has no `vVERSION` tag yet, without asking for
+an approval. It first builds and tests all seven gems. Only if everything passes does
+it tag the commit and push them. If anything fails before that, fix it and push to
+`main`: CI starts over with the same version. To stop a release, cancel its run
+before the `publish` job starts.
 
-Building V8 takes about 2 hours, and nobody should push to `main` meanwhile. You can
-stop the task at any point. Run it again to carry on, also after a failure: it only
-retries the failed jobs. If publishing isn't set up yet, it lists what to do.
+RubyGems takes one gem at a time and never accepts a different file for the same
+version. CI retries if RubyGems has problems halfway. If that isn't enough, choose
+**Re-run failed jobs** to push the rest, or release a new version. If RubyGems took
+none of the gems, CI removes the tag, so a fix can still go out as the same version.
+
+If `engines.lock` doesn't cover every platform's current engine, CI first builds the
+missing ones, which takes about 2 hours. It merges their checksums itself and starts
+the release in a new run. You can keep pushing to `main` during the build, unless you
+change V8, the bridge or the build recipe, which starts it again.
 
 ## Maintainers
 
@@ -175,28 +182,31 @@ retries the failed jobs. If publishing isn't set up yet, it lists what to do.
   `bin/v8 beta` **replaces the local pin** for compatibility testing only;
   use a disposable checkout. Keep `engines.lock` generated, not hand-edited.
 * The Tests workflow checks Extended Stable daily (no new pin means no builds) and
-  exercises Beta weekly on x64 glibc and musl. `verify` tests the checkout;
-  `extended` checks for an update immediately. Locked targets are downloaded
-  and verified. Changed targets build from upstream, once per target. The
-  adapter-only rake-compiler-dock tasks and `package.rb` assemble native
-  gems. Installed tests run outside the checkout, including offline Linux
-  smoke tests before installing build tools. `source` builds the generic gem
-  with the generated lock and tests a local-engine installation.
+  exercises Beta weekly on x64 glibc and musl. `verify` tests the checkout, and on
+  `main` it also releases a new version. `extended` checks for an update
+  immediately. Locked targets are downloaded and verified. Changed targets build
+  from upstream, once per target. The adapter-only rake-compiler-dock tasks and
+  `package.rb` assemble native gems. Installed tests run outside the checkout,
+  including offline Linux smoke tests before installing build tools. `source`
+  builds the generic gem with the generated lock and tests a local-engine
+  installation.
 * **Promotion is disabled by default.** Protect `main`, release tags, and
-  both GitHub environments (`engines`: main only; `rubygems`: approved
-  release tags only). Enable Actions PR creation, configure RubyGems Trusted
-  Publishing for `ci.yml` and the `rubygems` environment, and only then set
-  repository variable `MINI_RACER_PROMOTION=enabled`. To bootstrap or after
-  merging recipe/bridge changes, dispatch `refresh-engines` on reviewed
-  `main`. On a green matrix, the protected update job publishes immutable
-  `engine-<id>` assets and opens/refreshes `automation/v8` with both locks.
-  This also happens for Extended Stable rolls. The matrix runs on the candidate bytes
-  **before** the bot PR; bot pushes may not trigger new PR checks.
-* `rake release` dispatches `publish` on the `vVERSION` tag, which requires six
-  locked engines. The job pushes the same tested native files, confirms their
-  registry SHA-256 values, then pushes `ruby` last. On partial failure rerun only
-  the failed publication job with the original artifacts, as `rake release` does.
-  Never overwrite an existing version.
+  both GitHub environments (`engines` and `rubygems`: main only). Enable
+  Actions PR creation, configure RubyGems Trusted Publishing for `ci.yml` and
+  the `rubygems` environment, and only then set repository variable
+  `MINI_RACER_PROMOTION=enabled`. From then on, whoever can push to `main` can
+  release. To change that, add required reviewers to `rubygems`.
+* A release builds missing engines itself. To lock them earlier, after merging
+  recipe/bridge changes, dispatch `refresh-engines` on reviewed `main`. On a green
+  matrix, the protected update job publishes immutable `engine-<id>` assets,
+  opens/refreshes `automation/v8` with the new checksums and merges it. Extended
+  Stable rolls also update `v8.lock`, so a maintainer has to merge those. The matrix
+  runs on the candidate bytes **before** the bot PR; bot pushes may not trigger new
+  PR checks.
+* Publishing requires six locked engines. The job tags the commit, pushes the same
+  tested native files, confirms their registry SHA-256 values, then pushes `ruby`
+  last. On partial failure rerun only the failed publication job with the original
+  artifacts. Never overwrite an existing version.
 
 Before the first stable gem release, qualify both Alpine architectures, macOS signing,
 resource limits, glibc and macOS deployment floors, allocator preloads, and

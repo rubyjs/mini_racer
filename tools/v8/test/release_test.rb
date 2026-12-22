@@ -2,274 +2,369 @@
 
 require "minitest/autorun"
 require "open3"
+require "rubygems/package"
 require_relative "../engine"
 
-# Runs the real task on local Git repositories, with a stand-in for GitHub.
+# Runs the scripts behind a release on local Git repositories, with stand-ins
+# for GitHub and RubyGems.
 class ReleaseTest < Minitest::Test
-  LOCK =
-    V8Build::MATRIX
-      .fetch("platforms")
-      .to_h { |platform| [platform, V8Build::Engine.new(platform).metadata] }
+  PLATFORMS = V8Build::MATRIX.fetch("platforms")
 
-  GH = <<~'RUBY'
-    #!/usr/bin/env ruby
-    require "json"
-    Dir.chdir(ENV.fetch("FAKE_GITHUB"))
-    state = JSON.parse(File.read("state.json"))
-    at_exit { File.write("state.json", JSON.generate(state)) }
-    git = ->(*args) { IO.popen(["git", "-C", "bot", *args], &:read).strip }
+  GH = <<~'SH'
+    #!/bin/bash
+    cd "$FAKE" || exit
+    echo "$*" >> calls
+    case "$1 $2" in
+      "release view") [[ -e $3 ]] ;;
+      "release create") touch "$3" ;;
+      "pr view") exit 1 ;;
+      "pr merge")
+        if [[ -e busy ]]; then rm busy; exit 1; fi
+        git -C origin update-ref refs/heads/main refs/heads/automation/v8 ;;
+      "run list") grep -c "$6" runs ;;
+      "workflow run") git -C origin rev-parse main >> runs ;;
+    esac
+  SH
 
-    # GitHub shows runs and retries a little late. Every look moves them along.
-    start = ->(run) do
-      attempt = run["attempt"].to_i + 1
-      run["steps"] = [
-        { attempt: attempt, status: "queued" },
-        { status: "waiting" },
-        { status: "completed" }
-      ]
-      run
+  # Like RubyGems, this never takes the same gem twice.
+  GEM = <<~'SH'
+    #!/bin/bash
+    cd "$FAKE" || exit
+    file=$OLDPWD/$4
+    read -r failures name < failures
+    if [[ $failures != 0 && $file == *$name* ]]; then
+      echo "$((failures - 1)) $name" > failures
+      exit 1
+    fi
+    git -C origin tag >> tagged
+    [[ ! -e registry/${file##*/} ]] || exit 1
+    cp "$file" registry/
+    echo "${file##*/}" >> pushed
+    [[ $file != *musl* ]]
+  SH
+
+  RUBYGEMS = <<~'RUBY'
+    require "net/http"
+    require "rubygems/package"
+    module Kernel
+      def sleep(*) = system(ENV.fetch("ON_SLEEP", "true"))
     end
-    finish = ->(run) do
-      operation = run["displayTitle"]
-      failed = state["failures"].delete(operation)
-      run["conclusion"] = failed ? "failure" : "success"
-      next if failed || operation != "refresh-engines"
-      git.("checkout", "-q", "-B", "automation/v8", "origin/main")
-      File.write("bot/engines.lock", File.read("engines.lock"))
-      git.("commit", "-qam", "Lock")
-      git.("push", "-qf", "origin", "automation/v8")
-      commit = git.("rev-parse", "HEAD")
-      state["pulls"] = [{ number: 7, headRefOid: commit, isCrossRepository: false }]
+    def (Net::HTTP).get_response(*)
+      raise SocketError if File.exist?(File.join(ENV.fetch("FAKE"), "offline"))
+      rows =
+        Dir[File.join(ENV.fetch("FAKE"), "registry/*.gem")].map do |file|
+          spec = Gem::Package.new(file).spec
+          sha = Digest::SHA256.file(file).hexdigest
+          { number: spec.version.to_s, platform: spec.platform.to_s, sha: sha }
+        end
+      Struct.new(:body) { def value = nil }.new(JSON.generate(rows))
     end
+  RUBY
 
-    git.("fetch", "-q", "--tags", "origin")
-    case ARGV
-    in ["variable", "list", *]
-      puts JSON.generate(state["variables"])
-    in ["pr", "list", *]
-      puts JSON.generate(state["pulls"])
-    in ["pr", "merge", "7", "--squash", "--match-head-commit", commit, *]
-      state["calls"] << "merge"
-      state["pulls"].clear
-      git.("checkout", "-q", "-B", "main", "origin/main")
-      git.("merge", "-q", "--squash", commit)
-      git.("commit", "-qm", "Lock (#7)")
-      git.("push", "-q", "origin", "main")
-    in ["workflow", "run", "ci.yml", "--ref", ref, "-f", input, *]
-      operation = input.delete_prefix("operation=")
-      state["calls"] << "#{operation} on #{ref}"
-      ref = "origin/main" if ref == "main"
-      run = {
-        displayTitle: operation,
-        commit: git.("rev-parse", "#{ref}^{commit}"),
-        databaseId: state["runs"].size + 1,
-        url: "https://example.test/#{operation}"
-      }
-      state["runs"].unshift(start.(run))
-    in ["run", "rerun", id, "--failed", *]
-      run = state["runs"].find { |r| r["databaseId"] == id.to_i }
-      state["calls"] << "retry #{run["displayTitle"]}"
-      start.(run)
-    in ["run", "list", *, "--commit", commit, "--json", _, "-R", _]
-      runs = state["runs"].select { |r| r["commit"] == commit }
-      waiting = runs.any? { |r| r["status"] == "waiting" }
-      abort "offline" if waiting && state["failures"].delete("network")
-      puts JSON.generate(runs.select { |r| r["status"] })
-      runs.each do |run|
-        step = run["steps"].shift or next
-        run.merge!(step)
-        finish.(run) if run["status"] == "completed"
+  # GitHub doesn't let CI tag a commit that has another workflow than main.
+  HOOK = <<~'SH'
+    #!/bin/sh
+    case $1:$3 in
+      refs/tags/*:*[!0]*) git diff --quiet main "$3" -- .github ;;
+    esac
+  SH
+
+  BUILD = <<~'RUBY'
+    require "./tools/v8/engine"
+    V8Build::MATRIX.fetch("platforms").each do |platform|
+      engine = V8Build::Engine.new(platform)
+      sha = Digest::SHA256.hexdigest("built")
+      manifest = engine.metadata.merge("sha256" => sha, "notice_sha256" => sha)
+      Dir.chdir(FileUtils.mkdir_p("built/engine-#{platform}").first) do
+        File.write(engine.filename, "built")
+        File.write("NOTICE.txt", "built")
+        File.write("manifest.json", JSON.generate(manifest))
       end
     end
   RUBY
 
   def setup
     @dir = Dir.mktmpdir("mini-racer-release-")
-    @origin = File.join(@dir, "rubyjs/mini_racer.git")
     @checkout = File.join(@dir, "checkout")
-    @bot = File.join(@dir, "bot")
     @env = {
-      "PATH" => "#{@dir}:#{ENV.fetch("PATH")}",
-      "FAKE_GITHUB" => @dir,
+      "FAKE" => @dir,
+      "PATH" => "#{@dir}/bin:#{ENV.fetch("PATH")}",
       "RUBYOPT" => nil,
       "BUNDLER_SETUP" => nil,
       "GIT_CONFIG_GLOBAL" => File::NULL,
-      "GIT_CONFIG_NOSYSTEM" => "1"
+      "GIT_CONFIG_NOSYSTEM" => "1",
+      "GITHUB_SERVER_URL" => "https://github.test",
+      "GITHUB_REPOSITORY" => "rubyjs/mini_racer",
+      "GITHUB_RUN_ID" => "1"
     }
-    %w[AUTHOR COMMITTER].each do |role|
-      @env["GIT_#{role}_NAME"] = "Test"
-      @env["GIT_#{role}_EMAIL"] = "test@example.test"
+    %w[bin registry checkout].each { |d| FileUtils.mkdir(File.join(@dir, d)) }
+    { gh: GH, gem: GEM, sleep: "#!/bin/sh" }.each do |name, script|
+      File.write(File.join(@dir, "bin", name.to_s), script, perm: 0o755)
     end
-    File.write(File.join(@dir, "gh"), GH, perm: 0o755)
-    File.write(File.join(@dir, "engines.lock"), JSON.generate(LOCK))
-    enabled = { name: "MINI_RACER_PROMOTION", value: "enabled" }
-    update(variables: [enabled], runs: [], pulls: [], failures: [], calls: [])
+    File.write(rubygems, RUBYGEMS)
+    %w[calls runs pushed tagged].each { |f| File.write(File.join(@dir, f), "") }
+    fail_uploads(0)
 
-    sources = "{v8.lock,tools/v8/**/*,ext/mini_racer_extension/*.{cc,h}}"
-    Dir.glob(sources, base: V8Build::ROOT) do |file|
-      source = File.join(V8Build::ROOT, file)
-      write(file, File.binread(source)) if File.file?(source)
-    end
-    write("engines.lock", "{}")
-    git("init", "-q", "--bare", "-b", "main", dir: @origin)
+    origin = File.join(@dir, "origin")
+    run!("git", "init", "-q", "--bare", "-b", "main", origin)
+    FileUtils.mkdir_p(File.join(origin, "hooks"))
+    File.write(File.join(origin, "hooks/update"), HOOK, perm: 0o755)
     git("init", "-q", "-b", "main")
-    git("remote", "add", "origin", @origin)
-    commit("Start")
-    git("push", "-q", "-u", "origin", "main")
-    git("clone", "-q", @origin, ".", dir: @bot)
-    commit_version("9.0.0.pre1")
+    git("remote", "add", "origin", origin)
+    sources = "{v8.lock,tools/v8/**/*,ext/mini_racer_extension/*.{cc,h}}"
+    files =
+      Dir
+        .glob(sources, base: V8Build::ROOT)
+        .select { |file| File.file?(File.join(V8Build::ROOT, file)) }
+        .to_h { |file| [file, File.binread(File.join(V8Build::ROOT, file))] }
+    push(files.merge(".gitignore" => "built\npkg\n", "engines.lock" => "{}"))
+    push(version("9.0.0.pre1"))
   end
 
   def teardown
     FileUtils.remove_entry(@dir)
   end
 
-  def test_builds_engines_then_tags_and_publishes
-    out, = release
-    assert_equal ["refresh-engines on main", "merge", "publish on v9.0.0.pre1"],
-                 calls
-    assert_includes out, "It needs your approval there"
-    assert_includes out,
-                    "https://rubygems.org/gems/mini_racer/versions/9.0.0.pre1"
-    tagged = git("rev-parse", "v9.0.0.pre1^{commit}", dir: @origin)
-    assert_equal git("rev-parse", "main", dir: @origin), tagged
-    assert_equal LOCK, JSON.parse(git("show", "#{tagged}:engines.lock"))
+  def test_a_new_version_locks_its_engines_and_gets_published
+    assert_equal "refresh-engines", plan
+    build
+    push("README.md" => "More work")
+    File.write(File.join(@dir, "busy"), "")
+    promote("refresh-engines")
+    assert_equal "More work", git("show", "origin/main:README.md")
+    # Without this, GitHub asks to approve a pointless run for the pull request.
+    assert_includes git("log", "-1", "--format=%B", "origin/main"), "[skip ci]"
+    assert_equal PLATFORMS.size, calls.grep(/^release create engine-/).size
+    assert_equal "workflow run ci.yml --ref main", calls.last
 
-    # Nothing is left to do, and the next version can use the same engines.
-    release
-    assert_equal 3, calls.size
-    commit_version("9.0.0.pre2")
-    release
-    assert_equal ["publish on v9.0.0.pre2"], calls.drop(3)
+    # That starts this run.
+    assert_equal "publish", plan
+    package("9.0.0.pre1")
+    publish
+    commit = git("rev-parse", "origin/main")
+    assert_equal commit, git("rev-parse", "v9.0.0.pre1^{commit}")
+    assert_equal PLATFORMS.size + 1, log("pushed").size
+    assert_equal "mini_racer-9.0.0.pre1.gem", log("pushed").last
+    # So that no other run can get in between.
+    assert_equal ["v9.0.0.pre1"] * (PLATFORMS.size + 1), log("tagged")
+
+    assert_equal "verify", plan
+    push(version("9.0.0.pre2"))
+    assert_equal "publish", plan
   end
 
-  def test_running_it_again_only_retries_what_failed
-    update(failures: %w[network refresh-engines publish])
-    _, err = release(success: false)
-    assert_includes err, "refresh-engines failed: https://example.test/refresh"
-    assert_includes err, "Run this again to retry the failed jobs"
-    _, err = release(success: false)
-    assert_includes err, "publish failed"
-
-    # It's tagged by now, so this doesn't have to wait for the release.
-    git("checkout", "-q", "-B", "main", "origin/main", dir: @bot)
-    git("commit", "-q", "--allow-empty", "-m", "More work", dir: @bot)
-    git("push", "-q", "origin", "main", dir: @bot)
-    release
-    assert_equal [
-                   "refresh-engines on main",
-                   "retry refresh-engines",
-                   "merge",
-                   "publish on v9.0.0.pre1",
-                   "retry publish"
-                 ],
-                 calls
+  def test_a_release_needs_a_changelog_entry
+    push("CHANGELOG" => "- Unreleased\n- 8.0.0 - 01-02-2029\n")
+    _, err = run_plan(success: false)
+    assert_includes err, "Add 9.0.0.pre1 and its date to the CHANGELOG"
   end
 
-  def test_only_merges_the_workflows_own_checksums
-    lock = { "engines.lock" => JSON.generate(LOCK) }
-    [
-      pull(lock).merge(isCrossRepository: true),
-      pull(lock.merge("Rakefile" => "raise")),
-      pull("engines.lock" => "{\"x86_64-linux-gnu\": {}}")
-    ].each do |other|
-      update(pulls: [other], failures: ["refresh-engines"])
-      release(success: false)
-      refute_includes calls, "merge"
-    end
-
-    # There's no need to build these again.
-    update(pulls: [pull(lock)], calls: [])
-    release
-    assert_equal ["merge", "publish on v9.0.0.pre1"], calls
+  def test_leaves_a_changed_engine_to_the_next_run
+    build
+    push("ext/mini_racer_extension/mini_racer_v8.cc" => "new bridge")
+    promote("refresh-engines")
+    assert_empty calls.grep(/^(release|pr|workflow)/)
   end
 
-  def test_stops_before_changing_anything
-    start = git("rev-parse", "main", dir: @origin)
-    refused = ->(message) do
-      _, err = release(success: false)
-      assert_includes err, message
-      assert_empty calls
-      assert_equal start, git("rev-parse", "main", dir: @origin)
-      assert_empty git("tag", dir: @origin)
-    end
+  def test_engines_are_locked_once
+    build
+    promote("refresh-engines")
+    before = calls.size
+    promote("refresh-engines")
+    assert_empty calls.drop(before).grep(/^(release|pr|workflow)/)
 
-    write("notes.txt", "draft")
-    refused.call("Commit these first:\n?? notes.txt")
-    git("clean", "-qf")
-
-    enabled = state["variables"]
-    update(variables: [])
-    refused.call("gh variable set MINI_RACER_PROMOTION")
-    update(variables: enabled)
-
-    git("switch", "-q", "-c", "feature")
-    refused.call("Switch to main first")
-    git("switch", "-q", "main")
-
-    write("CHANGELOG", "- Unreleased\n")
-    commit("Forgot the changelog")
-    refused.call("Add 9.0.0.pre1 and its date to the CHANGELOG first")
+    # Locked, but starting main's run failed.
+    File.write(File.join(@dir, "runs"), "")
+    promote("refresh-engines")
+    assert_equal ["workflow run ci.yml --ref main"],
+                 calls.drop(before).grep(/^(release|pr|workflow)/)
   end
 
-  def test_a_released_version_needs_a_bump
-    release
-    write("notes.txt", "More work")
-    commit("More work")
-    _, err = release(success: false)
-    assert_includes err, "v9.0.0.pre1 is already on another commit. Bump"
-    assert_equal 3, calls.size
+  def test_v8_updates_wait_for_a_review
+    @env["GITHUB_SHA"] = git("rev-parse", "HEAD")
+    update = { "commit" => "1" * 40, "version" => "99.1.2.3" }
+    pin = JSON.generate(V8Build::PIN.merge(update))
+    write("v8.lock", pin)
+    build
+    promote("extended")
+    assert_includes calls.last, "pr create --base main --head automation/v8"
+    assert_includes calls.last, "Update bundled V8 to 99.1.2.3"
+    assert_empty calls.grep(/^(pr merge|workflow)/)
+    assert_equal @env["GITHUB_SHA"], git("rev-parse", "origin/main")
+
+    push("README.md" => "More work")
+    write("v8.lock", pin)
+    before = calls.size
+    promote("extended", success: false)
+    assert_equal before, calls.size
   end
 
-  def test_rake_release_replaces_bundlers_task
-    script = <<~'RUBY'
-      require "rake"
-      Rake.application.init("rake", ["--silent"])
-      Rake.application.load_rakefile
-      task = Rake::Task["release"]
-      puts task.prerequisites.size, task.actions.size
-    RUBY
-    out, err, status =
-      Open3.capture3(RbConfig.ruby, "-e", script, chdir: V8Build::ROOT)
-    assert status.success?, err
-    assert_equal %w[0 1], out.split
+  def test_nothing_goes_out_without_all_gems
+    package("9.0.0.pre1")
+    FileUtils.rm(Dir[File.join(pkg, "*-arm64-darwin.gem")])
+    assert_includes publish(success: false), "Incomplete release"
+    assert_empty log("pushed")
+    # So the same version can still go out once that's fixed.
+    assert_empty tags
+
+    # Someone may have pushed one of them by hand.
+    package("9.0.0.pre1", summary: "By hand")
+    file = File.join(pkg, "mini_racer-9.0.0.pre1.gem")
+    FileUtils.cp(file, File.join(@dir, "registry"))
+    package("9.0.0.pre1")
+    assert_includes publish(success: false), "RubyGems already has a different"
+    assert_empty log("pushed")
+    assert_empty tags
+  end
+
+  def test_a_fixed_workflow_takes_over_the_release
+    package("9.0.0.pre1")
+    commit = git("rev-parse", "HEAD")
+    push(".github/workflows/ci.yml" => "fixed")
+    git("checkout", "-q", commit)
+    publish(success: false)
+    assert_empty log("pushed")
+    assert_empty tags
+
+    git("checkout", "-q", "main")
+    publish
+    assert_equal PLATFORMS.size + 1, log("pushed").size
+  end
+
+  def test_a_hiccup_does_not_leave_half_a_release
+    package("9.0.0.pre1")
+    fail_uploads(4)
+    publish
+    assert_equal PLATFORMS.size + 1, log("pushed").size
+  end
+
+  def test_half_a_release_can_only_continue_with_the_same_gems
+    package("9.0.0.pre1")
+    commit = git("rev-parse", "HEAD")
+    fail_uploads(5)
+    assert_includes publish(success: false), "Re-run this job to push the rest"
+    pushed = log("pushed")
+    assert_equal 4, pushed.size
+
+    # Neither another run for this commit nor a later commit can add to that.
+    FileUtils.mv(pkg, File.join(@dir, "pkg"))
+    package("9.0.0.pre1", summary: "Rebuilt")
+    assert_includes publish(success: false), "RubyGems already has a different"
+    push(".github/workflows/ci.yml" => "fixed")
+    publish
+    assert_equal "verify", plan
+    assert_equal pushed, log("pushed")
+
+    git("checkout", "-q", commit)
+    FileUtils.rm_r(pkg)
+    FileUtils.mv(File.join(@dir, "pkg"), pkg)
+    publish
+    assert_equal pushed, log("pushed").first(4)
+    assert_equal PLATFORMS.size + 1, log("pushed").size
+  end
+
+  def test_a_version_stays_free_if_rubygems_takes_no_gem
+    package("9.0.0.pre1")
+    fail_uploads(5, of: "")
+    assert_includes publish(success: false), "RubyGems took none of the gems"
+    assert_empty tags
+
+    # But if RubyGems is down, some may be out.
+    fail_uploads(5, of: "")
+    @env["ON_SLEEP"] = "touch $FAKE/offline"
+    assert_includes publish(success: false), "Re-run this job to push the rest"
+    refute_empty tags
+    @env["ON_SLEEP"] = "true"
+    FileUtils.rm(File.join(@dir, "offline"))
+    publish
+    assert_equal PLATFORMS.size + 1, log("pushed").size
+  end
+
+  def test_only_one_run_releases_a_version
+    package("9.0.0.pre1")
+    publish
+    package("9.0.0.pre1", summary: "Another run for this commit")
+    publish
+    push("README.md" => "More work")
+    publish
+    assert_equal PLATFORMS.size + 1, log("pushed").size
   end
 
   private
 
-  def release(success: true)
-    script = <<~'RUBY'
-      module Kernel
-        def sleep(*) = 0
-      end
-      require "./tools/v8/release"
-      V8Build::Release.new.run
-    RUBY
-    out, err, status =
-      Open3.capture3(@env, RbConfig.ruby, "-e", script, chdir: @checkout)
-    assert_equal success, status.success?, out + err
-    [out, err]
+  def plan = run_plan.first[/^operation=(.+)$/, 1]
+
+  def run_plan(success: true)
+    script = %w[tools/v8/matrix.rb release]
+    run_script("ruby", *script, success: success)
   end
 
-  def commit_version(version)
-    write("lib/mini_racer/version.rb", <<~RUBY)
-      module MiniRacer
-        VERSION = "#{version}"
-      end
-    RUBY
-    write("CHANGELOG", "- #{version} - 01-02-2030\n")
-    commit("Version #{version}")
+  # What the engine jobs leave behind for the current commit.
+  def build
+    run!("ruby", "-e", BUILD)
   end
 
-  # Pushes a commit with these files to the workflow's branch.
-  def pull(files)
-    git("switch", "-q", "-C", "automation/v8")
+  # Runs on the newest main, whatever commit was built.
+  def promote(operation, success: true)
+    git("fetch", "-q", "origin")
+    pin = File.read(File.join(@checkout, "v8.lock"))
+    git("checkout", "-q", "-f", "-B", "main", "origin/main")
+    write("v8.lock", pin) if operation == "extended"
+    run_script("bash", "tools/v8/promote-engines", operation, success: success)
+    git("fetch", "-q", "origin")
+    git("checkout", "-q", "-f", "-B", "main", "origin/main")
+  end
+
+  def package(version, summary: "Test")
+    FileUtils.mkdir_p(pkg)
+    [*PLATFORMS, "ruby"].each do |platform|
+      spec =
+        Gem::Specification.new("mini_racer", version) do |s|
+          s.platform = platform
+          s.summary = summary
+          s.authors = ["Test"]
+        end
+      file = File.join(pkg, spec.file_name)
+      capture_io { Gem::Package.build(spec, true, false, file) }
+    end
+  end
+
+  def publish(success: true)
+    script = "tools/v8/publish.rb"
+    _, err = run_script("ruby", "-r", rubygems, script, success: success)
+    git("fetch", "-q", "--tags", "--force", "origin")
+    err
+  end
+
+  def fail_uploads(count, of: "darwin")
+    File.write(File.join(@dir, "failures"), "#{count} #{of}\n")
+  end
+
+  def tags = git("ls-remote", "--tags", "origin")
+
+  def pkg = File.join(@checkout, "pkg")
+
+  def rubygems = File.join(@dir, "rubygems.rb")
+
+  def version(version)
+    {
+      "lib/mini_racer/version.rb" =>
+        "module MiniRacer\n  VERSION = #{version.dump}\nend\n",
+      "CHANGELOG" => "- #{version} - 01-02-2030\n"
+    }
+  end
+
+  # GitHub starts a run for each of these.
+  def push(files)
     files.each { |file, content| write(file, content) }
-    commit("Lock")
-    git("push", "-qf", "origin", "automation/v8")
-    head = git("rev-parse", "HEAD")
-    git("switch", "-q", "main")
-    { number: 7, headRefOid: head, isCrossRepository: false }
+    git("add", "-A")
+    git(*%w[-c user.name=Test -c user.email=test@example.test commit -qm Work])
+    git("push", "-q", "origin", "main")
+    File.write(
+      File.join(@dir, "runs"),
+      git("rev-parse", "HEAD") + "\n",
+      mode: "a"
+    )
   end
 
   def write(file, content)
@@ -278,28 +373,17 @@ class ReleaseTest < Minitest::Test
     File.binwrite(path, content)
   end
 
-  def commit(message)
-    git("add", "-A")
-    git("commit", "-qm", message)
-  end
+  def calls = log("calls")
 
-  def git(*args, dir: @checkout)
-    FileUtils.mkdir_p(dir)
-    out, err, status = Open3.capture3(@env, "git", *args, chdir: dir)
-    assert status.success?, "git #{args.join(" ")}: #{err}"
-    out.strip
-  end
+  def log(name) = File.readlines(File.join(@dir, name), chomp: true)
 
-  def calls = state["calls"]
+  def git(*args) = run!("git", *args)
 
-  def state = JSON.parse(File.read(File.join(@dir, "state.json")))
+  def run!(*command) = run_script(*command).first.strip
 
-  def update(changes)
-    path = File.join(@dir, "state.json")
-    before = File.exist?(path) ? state : {}
-    File.write(
-      path,
-      JSON.generate(before.merge(changes.transform_keys(&:to_s)))
-    )
+  def run_script(*command, success: true)
+    out, err, status = Open3.capture3(@env, *command, chdir: @checkout)
+    assert_equal success, status.success?, "#{command.join(" ")}\n#{out}#{err}"
+    [out, err]
   end
 end
