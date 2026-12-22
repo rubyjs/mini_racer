@@ -79,6 +79,77 @@ puts context.eval("adder(20,22)")
 it discards the script's final value, so loading a file does not invoke getters
 while converting that value to Ruby. Script errors still propagate normally.
 
+### Browser and Node.js APIs
+
+A context has the JavaScript language, but not the APIs that browsers and
+Node.js add, such as `window`, the DOM, `fetch`, `process`, `require` and
+`setTimeout`. On CRuby, `console` exists but prints nothing. Attach or define
+what your code needs:
+
+```ruby
+context = MiniRacer::Context.new
+context.attach("console.log", proc { |*args| puts args.join(" ") })
+context.eval("console.log('hello', 42)")
+# prints "hello 42"
+```
+
+On CRuby you can build timers on `Atomics.waitAsync`.
+[`eval_await` and `call_await`](#promises-call_await-and-eval_await) run them
+while they wait:
+
+```ruby
+context = MiniRacer::Context.new
+context.eval(<<~JS)
+  {
+    const pending = new Set();
+    let lastId = 0;
+    globalThis.setTimeout = (callback, ms = 0, ...args) => {
+      const id = ++lastId;
+      const cell = new Int32Array(new SharedArrayBuffer(4));
+      pending.add(id);
+      Atomics.waitAsync(cell, 0, 0, Math.max(ms, 1)).value.then(() => {
+        if (pending.delete(id)) callback(...args);
+      });
+      return id;
+    };
+    globalThis.clearTimeout = (id) => { pending.delete(id); };
+  }
+JS
+context.eval_await("new Promise((resolve) => setTimeout(resolve, 100, 'done'))")
+# => "done" after 100 ms
+```
+
+After a plain `eval` or `call`, nothing runs the timers until you do. To run
+those that are due, use `nil while context.pump_message_loop`. Catch errors
+inside the callback. Like any unhandled promise rejection, they are lost
+otherwise.
+
+### Modules and npm packages
+
+`eval` and `load` run plain scripts. `import` and `export` raise
+`MiniRacer::ParseError`, and there is no `require`. Bundle modules into one
+script that sets a global first, for example with
+[esbuild](https://esbuild.github.io):
+
+```sh
+esbuild src/index.js --bundle --format=iife --global-name=MyLib --outfile=my_lib.js
+```
+
+```ruby
+context = MiniRacer::Context.new
+context.load("my_lib.js")
+context.call("MyLib.greet", "Ada") # greet is exported by src/index.js
+# => "Hello, Ada!"
+```
+
+With webpack, set `output.library`, `output.libraryTarget` and
+`output.globalObject` as in
+[this example](examples/source-map-support/webpack.config.js).
+
+Some bundles expect a browser and fail while loading. If `window` is all they
+need, run `context.eval("globalThis.window = globalThis")` first. Code that
+needs a DOM won't work, so use the package's server-side build if it has one.
+
 ### Attach global Ruby functions to your JavaScript context
 
 You can attach one or many ruby proc that can be accessed via JavaScript
@@ -97,6 +168,48 @@ puts context.eval("array_and_hash()")
 # => {"a" => 1, "b" => [1, {"a" => 1}]}
 ```
 
+A dotted name such as `math.adder` creates the objects it needs. Ruby receives
+the JavaScript arguments, but not `this`. Use a `proc` if callers may leave out
+arguments or add extra ones, as JavaScript allows. A lambda or method raises
+`ArgumentError` instead.
+
+### Converting values between Ruby and JavaScript
+
+Values are copied, so changing one side doesn't affect the other. On CRuby:
+
+| Ruby | JavaScript |
+| --- | --- |
+| `nil` | `null` |
+| `true`, `false` | boolean |
+| `Integer` | number, or `BigInt` beyond `Number.MAX_SAFE_INTEGER` |
+| `Float` | number |
+| `String`, `Symbol` | string |
+| `Array` | `Array` |
+| `Hash` with string, symbol or integer keys | object |
+| `Time`, `DateTime`, `Date` | `Date` |
+| [`MiniRacer::Binary`](#return-binary-data-from-ruby-to-javascript) | `Uint8Array` |
+
+| JavaScript | Ruby |
+| --- | --- |
+| `null`, `undefined` | `nil` |
+| boolean | `true`, `false` |
+| number | `Integer` if whole, otherwise `Float` |
+| `BigInt` | `Integer` |
+| string | `String` |
+| `Array`, `Set` | `Array` |
+| `Map` | `Hash` |
+| other objects | `Hash` with string keys |
+| `Date` | `Time` |
+| `RegExp` | its source as a `String` |
+| `ArrayBuffer`, typed arrays | binary `String` |
+| `Error` | `MiniRacer::ScriptError` |
+| [function](#functions-and-symbols) | `MiniRacer::JavaScriptFunction`, a placeholder |
+| [`Symbol`](#functions-and-symbols) | its description as a `String` |
+
+Convert other Ruby objects yourself first. Most raise an error, but a few, such
+as `BigDecimal`, `Set` and `Proc`, arrive as the string
+`"Undefined Conversion"`.
+
 Ruby `Date` and `DateTime` values, including those nested in arrays or hashes,
 are converted to JavaScript `Date` objects via `to_time`. A date-only `Date`
 therefore represents midnight in Ruby's local timezone. `DateTime` keeps its
@@ -106,6 +219,37 @@ offset. JavaScript dates are returned to Ruby as `Time` values.
 Ruby `Integer` and JavaScript `BigInt` values are converted exactly up to a
 16 MiB magnitude (about 134 million bits). Larger individual values are
 rejected with a serialization error rather than truncated.
+
+#### Functions and symbols
+
+JavaScript functions can't be passed to Ruby. A `MiniRacer::JavaScriptFunction`
+only marks that there was one: you can't call it or pass it back. Keep the
+function in JavaScript and give Ruby an id for it:
+
+```ruby
+context = MiniRacer::Context.new
+context.eval(<<~JS)
+  const callbacks = new Map();
+  let lastId = 0;
+  function register(callback) {
+    callbacks.set(++lastId, callback);
+    return lastId;
+  }
+  function invoke(id, ...args) {
+    return callbacks.get(id)(...args);
+  }
+JS
+context.attach("withPrice", proc { |id| context.call("invoke", id, 20) })
+context.eval("withPrice(register((price) => price * 2))")
+# => 40
+```
+
+JavaScript symbols don't survive a round trip either. Ruby gets the description,
+and passing it back gives JavaScript a string.
+
+Don't put functions or symbols inside arrays or objects that you pass to Ruby.
+Depending on where they are, they are dropped, raise an error, or turn the whole
+result into `{"error" => "..."}`.
 
 ### Return binary data from Ruby to JavaScript
 
@@ -372,6 +516,10 @@ context.eval("function hello(name) { return `Hello, ${name}!` }")
 context.call("hello", "George")
 # "Hello, George!"
 ```
+
+`call` looks the name up on the global object, so dotted paths such as
+`math.add` work too. Functions declared with `let`, `const` or `class` aren't on
+the global object, and `call` can't find them.
 
 Performance is slightly better than running `context.eval("hello('George')")` since:
 
