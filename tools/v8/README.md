@@ -1,9 +1,9 @@
 # Building and updating the private engine
 
 `v8.lock` pins upstream V8. `engines.lock` maps each target to a tested build ID,
-provenance and digests. An empty lock is deliberate during bootstrap: there is
-no trusted prebuilt engine yet. Do not add checksums from an untrusted PR or
-from the same server as a download.
+provenance and digests. While it's empty, there is no trusted prebuilt engine
+yet. Do not add checksums from an untrusted PR or from the same server as a
+download.
 
 ## Development
 
@@ -85,6 +85,11 @@ the checkout and the engine cache.
 The build uses one job per available logical CPU by default. Set `V8_JOBS`
 to a positive integer to override it, for example on a memory-limited host.
 
+Set `V8_CC_WRAPPER=ccache` and `CCACHE_COMPILERCHECK=content` to keep compiled
+files across `rake v8:clean`. The second setting matters because V8's clang gets
+a new timestamp whenever it's unpacked. Turning the wrapper on or off recompiles
+everything once.
+
 The build uses `.v8-build/`, its own pinned `depot_tools`, V8's DEPS, bundled Clang, libc++,
 Rust, embedded ICU data and embedded startup snapshot. For a specific target
 run `ruby tools/v8/build.rb PLATFORM` using a name from `platforms.json`.
@@ -121,16 +126,38 @@ engine per platform across all Ruby adapters and installed-gem tests.
   files and verifies them against the committed checksums instead of compiling.
 * Before promotion, `verify` and Beta runs cache just the finished library,
   manifest and notices using the exact platform build ID. Later pushes on the
-  same PR wait for an in-progress build of that ID and reuse it when available.
+  same PR wait for an in-progress build and reuse it if the ID is the same.
   A cache miss or eviction means a rebuild. An invalid cache hit fails verification;
   delete the affected Actions cache entry before retrying.
+* Those rebuilds use ccache to reuse V8's compiled files from the platform's last
+  build, so a bridge edit doesn't recompile V8's C++. A build that fails still saves
+  what it compiled. The first build of a V8 version compiles everything, once on the
+  PR and again on `main`. GitHub drops caches that nothing has read for 7 days,
+  unless you raise the repository's cache retention setting.
 * The ID includes the upstream pin, bridge, headers and recipe. A musl-only
   patch invalidates only musl. Ruby, adapter C, tests and gem version changes
   reuse the engine. PR caches are scoped to the PR, not shared back to `main`.
 * Promotion builds (`refresh-engines` and promotion-enabled Extended Stable) never
-  use verification caches. They build missing entries from reviewed inputs.
+  use verification caches or ccache. They build missing entries from reviewed inputs.
   `publish` requires all platforms locked. An Extended Stable check with promotion
   disabled runs as verification only if a new pin is found.
+
+## Releasing
+
+1. Set the version in `lib/mini_racer/version.rb`, such as `0.23.0.pre1` or `0.23.0`.
+2. Give the top `CHANGELOG` entry that version and today's date. If V8 changed,
+   mention its exact version.
+3. Commit both to `main` and run `bundle exec rake release`.
+
+This needs the [GitHub CLI](https://cli.github.com) and permission to push to
+`main`. The task pushes `main`, has CI build V8 for any platform that
+`engines.lock` doesn't cover yet, merges the new checksums, tags the version and
+has CI test and publish all seven gems. It waits for CI and tells you when to
+approve the publication.
+
+Building V8 takes about 2 hours, and nobody should push to `main` meanwhile. You can
+stop the task at any point. Run it again to carry on, also after a failure: it only
+retries the failed jobs. If publishing isn't set up yet, it lists what to do.
 
 ## Maintainers
 
@@ -165,14 +192,11 @@ engine per platform across all Ruby adapters and installed-gem tests.
   `engine-<id>` assets and opens/refreshes `automation/v8` with both locks.
   This also happens for Extended Stable rolls. The matrix runs on the candidate bytes
   **before** the bot PR; bot pushes may not trigger new PR checks.
-* After merging the locks, choose a **new** gem version and changelog entry
-  (including the exact V8 version), tag that reviewed commit `vVERSION`,
-  dispatch `publish` on that tag and approve the protected environment.
-  This requires six locked engines. The job pushes the same tested native
-  files, confirms their registry SHA-256 values, then pushes `ruby` last.
-  On partial failure rerun only the failed publication job with the original
-  artifacts. Never overwrite an existing version or run `rake release`
-  for the source package alone.
+* `rake release` dispatches `publish` on the `vVERSION` tag, which requires six
+  locked engines. The job pushes the same tested native files, confirms their
+  registry SHA-256 values, then pushes `ruby` last. On partial failure rerun only
+  the failed publication job with the original artifacts, as `rake release` does.
+  Never overwrite an existing version.
 
 Before the first stable gem release, qualify both Alpine architectures, macOS signing,
 resource limits, glibc and macOS deployment floors, allocator preloads, and

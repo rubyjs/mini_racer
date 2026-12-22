@@ -1,5 +1,6 @@
-- Unreleased
+- 0.23.0.pre1 - 22-12-2026
   - Package upstream V8 15.6.75.113 (Chrome's Extended Stable branch) in a private, Ruby-independent shared library with precompiled CRuby adapters instead of depending on libv8-node. TruffleRuby continues to use GraalJS.
+  - Installing no longer needs a compiler for CRuby 3.3, 3.4 and 4.0 on x86-64 and ARM64 Linux (glibc 2.27+ or musl 1.2.5+) and on macOS 13+. For other CRuby versions, the source gem needs `MINI_RACER_DOWNLOAD_ENGINE=1` to download V8, or a build of it in `MINI_RACER_ENGINE_DIR`
   - Document that running untrusted JavaScript is outside MiniRacer's threat model
   - Expose MiniRacer::V8_VERSION and MiniRacer::V8_BUILD_ID on CRuby. Rebuild persisted snapshots when changing engines.
   - Count external V8 backing store memory (fixed and resizable `ArrayBuffer`, `TypedArray`, fixed `SharedArrayBuffer`, and `WebAssembly.Memory`) toward `max_memory` and cap oversized single buffer allocations (#460)

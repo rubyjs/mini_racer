@@ -19,6 +19,15 @@ end
 
 task default: %i[compile test]
 
+# Bundler's version only pushes the source gem. This one has CI build, test and
+# push the native gems too.
+Rake::Task["release"].clear
+desc "Publish the committed version: V8 engines, tag and all gems"
+task :release do
+  require_relative "tools/v8/release"
+  V8Build::Release.new.run
+end
+
 gem = Gem::Specification.load(File.dirname(__FILE__) + "/mini_racer.gemspec")
 
 if RUBY_ENGINE == "truffleruby"

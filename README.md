@@ -50,10 +50,8 @@ JRuby and native Windows (MinGW) are not supported.
 
 MiniRacer only supports non-EOL versions of Ruby. See [Ruby Maintenance Branches](https://www.ruby-lang.org/en/downloads/branches/) for the list of non-EOL Rubies. If you require support for older versions of Ruby install an older version of the gem. [TruffleRuby](https://github.com/oracle/truffleruby) is also supported.
 
-**Migration status:** this README describes the new packaging in this checkout.
-Existing releases still use `libv8-node`. The first verified engine releases
-aren't published yet. [Contributors can reuse a trusted build](#contributing)
-without compiling V8 themselves.
+Versions before 0.23.0 use `libv8-node` instead of bundling V8. To try a
+prerelease, name it in your Gemfile, e.g. `gem "mini_racer", "~> 0.23.0.pre1"`.
 
 If Bundler selects the `ruby` source gem instead of a native gem:
 
@@ -757,8 +755,8 @@ fetches the release for your platform and verifies it against
 [`engines.lock`](engines.lock). It never checks out V8. TruffleRuby needs the
 GraalVM JavaScript component instead and skips the native build.
 
-**No matching engine?** Until the first release is locked, choose one of
-these setup commands instead of plain `bin/setup`:
+**No matching engine?** If this checkout's engine isn't released yet, choose one
+of these setup commands instead of plain `bin/setup`:
 
 * **Reuse a build:** `bin/setup --engine /path/to/engine`. For example, point
   it at `../another-checkout/lib/mini_racer/engine` or a trusted, unpacked

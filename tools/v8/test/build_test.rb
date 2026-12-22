@@ -67,4 +67,22 @@ class BuildTest < Minitest::Test
   ensure
     ENV["V8_JOBS"] = saved
   end
+
+  def test_compiler_wrapper_is_opt_in
+    saved = ENV.delete("V8_CC_WRAPPER")
+    builder = V8Build::Builder.new(V8Build::Engine.new("x86_64-linux-gnu"))
+    configure = -> do
+      Dir.mktmpdir do |dir|
+        Dir.chdir(dir) do
+          builder.stub(:system, true) { builder.send(:configure) }
+          File.read("out/mini_racer-x86_64-linux-gnu/args.gn")
+        end
+      end
+    end
+    refute_includes configure.call, "cc_wrapper"
+    ENV["V8_CC_WRAPPER"] = "ccache"
+    assert_includes configure.call, %(\ncc_wrapper = "ccache"\n)
+  ensure
+    ENV["V8_CC_WRAPPER"] = saved
+  end
 end

@@ -1,4 +1,6 @@
 name: Tests
+# `rake release` finds its runs by this title. Other events keep their own.
+run-name: ${{ inputs.operation }}
 
 on:
   pull_request:
@@ -129,10 +131,10 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.builds) }}
     runs-on: ${{ matrix.runner }}
-    # Let the first cold build finish and populate the cache for later pushes.
+    # Let the first cold build finish and populate the caches for later pushes.
     # Locked downloads and promotion builds never wait on verification jobs.
     concurrency:
-      group: engine-${{ github.ref }}-${{ matrix.platform }}-${{ matrix.cache_key || github.run_id }}
+      group: engine-${{ github.ref }}-${{ matrix.platform }}-${{ matrix.cache_key && needs.plan.outputs.operation || github.run_id }}
       cancel-in-progress: false
     timeout-minutes: 330
     env:
@@ -160,6 +162,43 @@ jobs:
       - name: Verify cached engine identity and file checksums
         if: steps.cache.outputs.cache-hit == 'true'
         run: ruby -r ./tools/v8/engine -e 'e = V8Build::Engine.new(ENV.fetch("PLATFORM")); e.verify!(e.output)'
+      # Most engine changes only touch our bridge, so reuse V8's compiled files.
+      # Promotion builds have no cache key and always compile everything.
+      - name: Restore V8's compiled files
+        if: matrix.cache_key != '' && steps.cache.outputs.cache-hit != 'true'
+        id: compiled
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .v8-build/ccache/
+          key: mini-racer-ccache-${{ matrix.platform }}-${{ hashFiles('v8.lock') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            mini-racer-ccache-${{ matrix.platform }}-${{ hashFiles('v8.lock') }}-
+            mini-racer-ccache-${{ matrix.platform }}-
+      - name: Install ccache
+        if: steps.compiled.outcome == 'success'
+        env:
+          VERSION: 4.14.4
+        run: |
+          case "$RUNNER_OS" in
+            Linux) build=linux-x86_64-musl-static sha=0bc8e7d2f7f23a9c31d824955d51e6b61eb4ffbe32ae2615696769d87c3a07a2 ;;
+            macOS) build=darwin sha=de1429cbcd37d761c5b01153aa99f6f7df7b9a6796d0bd6661bea72782954c72 ;;
+          esac
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o ccache.tar.gz "https://github.com/ccache/ccache/releases/download/v$VERSION/ccache-$VERSION-$build.tar.gz"
+          echo "$sha  ccache.tar.gz" | shasum -a 256 -c
+          mkdir ccache
+          tar -xzf ccache.tar.gz -C ccache --strip-components 1
+          export CCACHE_DIR="$GITHUB_WORKSPACE/.v8-build/ccache"
+          ccache/ccache --zero-stats
+          echo "$PWD/ccache" >> "$GITHUB_PATH"
+          # V8's clang gets a new timestamp whenever it's unpacked, so compare
+          # its contents. The size is limited below, by dropping unused files.
+          cat >> "$GITHUB_ENV" <<EOF
+          V8_CC_WRAPPER=ccache
+          CCACHE_DIR=$CCACHE_DIR
+          CCACHE_COMPILERCHECK=content
+          CCACHE_MAXSIZE=0
+          EOF
       - name: Build upstream V8 and bridge in one GN graph
         if: "!matrix.locked && steps.cache.outputs.cache-hit != 'true'"
         env:
@@ -171,6 +210,24 @@ jobs:
           fi
           time ruby tools/v8/build.rb "$PLATFORM"
           du -sh .v8-build/*
+      - name: Report on ccache and drop unused files
+        if: always() && env.V8_CC_WRAPPER != ''
+        id: ccache
+        env:
+          STATUS: ${{ job.status }}
+        run: |
+          ccache --show-stats
+          echo "misses=$(ccache --print-stats | awk '$1 == "cache_miss" { print $2 }')" >> "$GITHUB_OUTPUT"
+          # A build that stopped early hasn't used everything the next one needs.
+          if [ "$STATUS" = success ]; then ccache --evict-older-than 1d; fi
+      # Also after a failed build, so the next one can carry on from there. The
+      # bridge always misses, but that alone isn't worth another copy.
+      - name: Save V8's compiled files
+        if: always() && steps.ccache.outputs.misses > 100
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .v8-build/ccache/
+          key: ${{ steps.compiled.outputs.cache-primary-key }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: engine-${{ matrix.platform }}

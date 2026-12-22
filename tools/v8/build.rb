@@ -156,6 +156,10 @@ module V8Build
       File.write(File.join(TARGET, "engine_id"), @engine.id)
       args = File.read(File.join(GN, "args.gn"))
       args << "target_cpu = \"#{@cpu}\"\nv8_target_cpu = \"#{@cpu}\"\n"
+      # Such as ccache. The engine ID doesn't cover it, so it must not change
+      # what the compiler writes.
+      wrapper = ENV["V8_CC_WRAPPER"]
+      args << "cc_wrapper = \"#{wrapper}\"\n" if wrapper
       if @platform.end_with?("-darwin")
         args << "mac_deployment_target = \"13.0\"\n"
       else
