@@ -1613,6 +1613,7 @@ static VALUE context_alloc(VALUE klass)
     pthread_mutexattr_t mattr;
     pthread_condattr_t cattr;
     const char *cause;
+    VALUE procs, self;
     Context *c;
     int r;
 
@@ -1623,10 +1624,14 @@ static VALUE context_alloc(VALUE klass)
         if (Qtrue == rb_funcall(m, rb_intern("const_defined?"), 1, rb_str_new_cstr("Binary")))
             binary_class = rb_const_get(m, rb_intern("Binary"));
     }
-    c = ruby_xmalloc(sizeof(*c));
-    memset(c, 0, sizeof(*c));
+    // Don't use ruby_xmalloc: the v8 thread frees |c|. At process exit that can
+    // happen after the main thread freed the ruby vm, which ruby_xfree uses.
+    c = calloc(1, sizeof(*c));
+    if (!c)
+        rb_memerror();
+    procs = rb_ary_new();
     c->exception = Qnil;
-    c->procs = rb_ary_new();
+    c->procs = procs;
     buf_init(&c->snapshot);
     buf_init(&c->req);
     buf_init(&c->res);
@@ -1664,7 +1669,9 @@ static VALUE context_alloc(VALUE klass)
     if ((r = barrier_init(&c->late_init, 2)))
         goto fail7;
     pthread_condattr_destroy(&cattr);
-    return TypedData_Wrap_Struct(klass, &context_type, c);
+    self = TypedData_Wrap_Struct(klass, &context_type, c);
+    RB_GC_GUARD(procs); // allocating |self| can run the gc, which can't see |c| yet
+    return self;
 fail7:
     barrier_destroy(&c->early_init);
 fail6:
@@ -1680,7 +1687,7 @@ fail2:
 fail1:
     pthread_condattr_destroy(&cattr);
 fail0:
-    ruby_xfree(c);
+    free(c);
     rb_raise(runtime_error, "%s: %s", cause, strerror(r));
     return Qnil; // pacify compiler
 }
@@ -1741,9 +1748,10 @@ static void context_abandon(Context *c)
     buf_reset(&c->req);
     buf_reset(&c->res);
     buf_reset(&c->v8_req);
-    ruby_xfree(c);
+    free(c);
 }
 
+// can run on the v8 thread, don't call into ruby; see also context_alloc
 static void context_destroy(Context *c)
 {
     pthread_mutex_unlock(&c->mtx);
@@ -1757,7 +1765,7 @@ static void context_destroy(Context *c)
     buf_reset(&c->req);
     buf_reset(&c->res);
     buf_reset(&c->v8_req);
-    ruby_xfree(c);
+    free(c);
 }
 
 static void context_mark(void *arg)
@@ -2229,12 +2237,16 @@ fail:
 
 static VALUE snapshot_alloc(VALUE klass)
 {
+    VALUE blob, self;
     Snapshot *ss;
 
     ensure_engine_loaded();
     ss = ruby_xmalloc(sizeof(*ss));
-    ss->blob = rb_enc_str_new("", 0, rb_ascii8bit_encoding());
-    return TypedData_Wrap_Struct(klass, &snapshot_type, ss);
+    blob = rb_enc_str_new("", 0, rb_ascii8bit_encoding());
+    ss->blob = blob;
+    self = TypedData_Wrap_Struct(klass, &snapshot_type, ss);
+    RB_GC_GUARD(blob); // see context_alloc
+    return self;
 }
 
 static void snapshot_free(void *arg)

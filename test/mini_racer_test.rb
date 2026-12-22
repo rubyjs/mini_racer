@@ -1531,6 +1531,36 @@ class MiniRacerTest < Minitest::Test
     GC.start
   end
 
+  def test_gc_while_allocating_contexts_and_snapshots
+    skip "C extension is only used on CRuby" unless RUBY_ENGINE == "ruby"
+
+    assert_ruby_script(<<~'RUBY')
+      GC.stress = true
+      context = MiniRacer::Context.new
+      snapshot = MiniRacer::Snapshot.allocate
+      GC.stress = false
+
+      context.attach("answer", proc { 42 })
+      raise "bad callback" unless context.eval("answer()") == 42
+      raise "bad snapshot" unless snapshot.dump == ""
+    RUBY
+  end
+
+  def test_contexts_do_not_use_the_ruby_allocator
+    skip "C extension is only used on CRuby" unless RUBY_ENGINE == "ruby"
+
+    # A context is freed by its V8 thread. At process exit, that can happen after
+    # Ruby's allocator is gone, which used to crash the process. The timing is too
+    # rare to test for, so check that Ruby doesn't count the memory as its own.
+    assert_ruby_script(<<~'RUBY')
+      GC.disable
+      before = GC.stat(:malloc_increase_bytes)
+      contexts = Array.new(1_000) { MiniRacer::Context.allocate }
+      bytes = GC.stat(:malloc_increase_bytes) - before
+      raise "#{bytes} bytes for #{contexts.size} contexts" if bytes > 100_000
+    RUBY
+  end
+
   def test_snapshots_can_be_warmed_up_with_no_side_effects
     # shamelessly inspired by https://github.com/v8/v8/blob/5.3.254/test/cctest/test-serialize.cc#L792-L854
     snapshot_source = <<-JS
