@@ -9,4 +9,8 @@ Gemfile.lock
 /tmp/
 lib/mini_racer_extension.so
 lib/mini_racer_loader.so
+lib/mini_racer/*/mini_racer_extension.so
 *.bundle
+
+/.v8-build/
+/lib/mini_racer/engine/

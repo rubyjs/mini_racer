@@ -3,41 +3,18 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <dlfcn.h>
 #include <pthread.h>
 #include <unistd.h>
 #include <errno.h>
 #include <math.h>
-
-#if defined(__linux__) && !defined(__GLIBC__)
-// musl compatibility for glibc-linked libraries (e.g. libv8-node)
-// some versions of libv8-node are accidentally linked against glibc symbols
-// or compiled with a toolchain that emits these C23 compatibility symbols
-unsigned long long __isoc23_strtoull(const char *nptr, char **endptr, int base) {
-    return strtoull(nptr, endptr, base);
-}
-unsigned long __isoc23_strtoul(const char *nptr, char **endptr, int base) {
-    return strtoul(nptr, endptr, base);
-}
-long long __isoc23_strtoll(const char *nptr, char **endptr, int base) {
-    return strtoll(nptr, endptr, base);
-}
-long __isoc23_strtol(const char *nptr, char **endptr, int base) {
-    return strtol(nptr, endptr, base);
-}
-double __isoc23_strtod(const char *nptr, char **endptr) {
-    return strtod(nptr, endptr);
-}
-float __isoc23_strtof(const char *nptr, char **endptr) {
-    return strtof(nptr, endptr);
-}
-#endif
 
 #include "ruby.h"
 #include "ruby/encoding.h"
 #include "ruby/version.h"
 #include "ruby/thread.h"
 #include "serde.c"
-#include "mini_racer_v8.h"
+#include "mini_racer_engine.h"
 
 // for debugging
 #define RB_PUTS(v)                                          \
@@ -68,7 +45,7 @@ static inline void rb_thread_lock_native_thread(void)
 
 // mostly RO: assigned once by platform_set_flag1 while holding |flags_mtx|,
 // from then on read-only and accessible without holding locks
-int single_threaded;
+static int single_threaded;
 
 // work around missing pthread_barrier_t on macOS
 typedef struct Barrier
@@ -126,6 +103,7 @@ static inline int barrier_wait(Barrier *b)
 typedef struct Context
 {
     int depth;     // call depth, protected by |rr_mtx|
+    int initialized;
     // protected by |mtx|; RW for ruby threads, RO for v8 thread;
     // atomic because context_stop (which can be called from other ruby
     // threads) writes it without holding |mtx|, to avoid deadlocking
@@ -196,6 +174,7 @@ static const rb_data_type_t snapshot_type = {
     },
 };
 
+static VALUE mini_racer_error;
 static VALUE platform_init_error;
 static VALUE context_disposed_error;
 static VALUE parse_error;
@@ -212,8 +191,22 @@ static VALUE date_time_class;
 static VALUE binary_class;
 static VALUE js_function_class;
 
+static rb_encoding *latin1_encoding;  // see load_encodings
+static rb_encoding *utf16le_encoding; // see load_encodings
+
 static pthread_mutex_t flags_mtx = PTHREAD_MUTEX_INITIALIZER;
 static Buf flags; // protected by |flags_mtx|
+
+static pthread_mutex_t engine_mtx = PTHREAD_MUTEX_INITIALIZER;
+static atomic_int engine_loaded;
+static void *engine_handle; // kept alive for process lifetime
+static MiniRacerEngineApi engine_api;
+
+static void ensure_engine_loaded(void)
+{
+    if (!atomic_load_explicit(&engine_loaded, memory_order_acquire))
+        rb_raise(mini_racer_error, "MiniRacer V8 engine is not loaded");
+}
 
 // arg == &(struct rendezvous_nogvl){...}
 static void *rendezvous_callback(void *arg);
@@ -230,6 +223,7 @@ typedef struct DesCtx
 {
     State   *tos;
     VALUE   refs; // object refs array
+    uint8_t pending_refs; // V8 IDs for the next scalar value
     uint8_t transcode_latin1:1;
     char    err[64];
     State   stack[512];
@@ -254,9 +248,16 @@ static void DesCtx_init(DesCtx *c)
 {
     c->tos  = c->stack;
     c->refs = rb_ary_new();
+    c->pending_refs = 0;
     *c->tos = (State){Qundef, Qundef, /*verbatim_keys*/0};
     *c->err = '\0';
     c->transcode_latin1 = 1; // convert to utf8
+}
+
+static void des_ref_next(void *arg)
+{
+    DesCtx *c = arg;
+    c->pending_refs++;
 }
 
 static void put(DesCtx *c, VALUE v)
@@ -265,6 +266,10 @@ static void put(DesCtx *c, VALUE v)
 
     if (*c->err)
         return;
+    while (c->pending_refs) {
+        rb_ary_push(c->refs, v);
+        c->pending_refs--;
+    }
     a = &c->tos->a;
     b = &c->tos->b;
     switch (TYPE(*a)) {
@@ -290,7 +295,8 @@ static void put(DesCtx *c, VALUE v)
     }
 }
 
-static void push(DesCtx *c, VALUE v)
+// Temporary frames for named properties and error fields have no V8 ID.
+static void push_frame(DesCtx *c, VALUE v)
 {
     if (*c->err)
         return;
@@ -299,7 +305,13 @@ static void push(DesCtx *c, VALUE v)
         return;
     }
     *++c->tos = (State){v, Qundef, /*verbatim_keys*/0};
-    rb_ary_push(c->refs, v);
+}
+
+static void push(DesCtx *c, VALUE v)
+{
+    push_frame(c, v);
+    if (!*c->err)
+        rb_ary_push(c->refs, v);
 }
 
 // see also des_named_props_end
@@ -400,9 +412,22 @@ static VALUE str_encode_bang(VALUE v)
     return rb_funcall(v, rb_intern("encode!"), 1, rb_str_new_cstr("UTF-8"));
 }
 
+// Ruby loads encodings and converters on first use, inside whatever call needs
+// them. An interrupt (Timeout, Thread#raise) landing in that load gets lost and
+// can abort the process with a "cfp consistency error". Load the ones needed by
+// des_string8 and des_string16 up front, with interrupts deferred.
+static VALUE load_encodings(RB_BLOCK_CALL_FUNC_ARGLIST(yielded, data))
+{
+    latin1_encoding = rb_enc_find("ISO-8859-1");
+    utf16le_encoding = rb_enc_find("UTF-16LE");
+    // non-ASCII because Ruby skips the converter for plain ASCII strings
+    str_encode_bang(rb_enc_str_new("\xE9", 1, latin1_encoding));
+    str_encode_bang(rb_enc_str_new("\xE9\0", 2, utf16le_encoding));
+    return Qnil;
+}
+
 static void des_string8(void *arg, const uint8_t *s, size_t n)
 {
-    rb_encoding *e;
     DesCtx *c;
     VALUE v;
 
@@ -410,12 +435,7 @@ static void des_string8(void *arg, const uint8_t *s, size_t n)
     if (*c->err)
         return;
     if (c->transcode_latin1) {
-        e = rb_enc_find("ISO-8859-1"); // TODO cache?
-        if (!e) {
-            snprintf(c->err, sizeof(c->err), "no ISO-8859-1 encoding");
-            return;
-        }
-        v = rb_enc_str_new((char *)s, n, e);
+        v = rb_enc_str_new((char *)s, n, latin1_encoding);
         v = str_encode_bang(v); // cannot fail
     } else {
         v = rb_enc_str_new((char *)s, n, rb_ascii8bit_encoding());
@@ -423,14 +443,17 @@ static void des_string8(void *arg, const uint8_t *s, size_t n)
     put(c, v);
 }
 
+static VALUE keep_utf16(VALUE str, VALUE error)
+{
+    return str;
+}
+
 // des_string16: |s| is not word aligned
 // des_string16: |n| is in bytes, not code points
 static void des_string16(void *arg, const void *s, size_t n)
 {
-    rb_encoding *e;
-    VALUE v, r;
+    VALUE v;
     DesCtx *c;
-    int exc;
 
     c = arg;
     if (*c->err)
@@ -438,20 +461,10 @@ static void des_string16(void *arg, const void *s, size_t n)
     // TODO(bnoordhuis) replace this hack with something more principled
     if (n == sizeof(js_function_marker) && !memcmp(js_function_marker, s, n))
         return put(c, rb_funcall(js_function_class, rb_intern("new"), 0));
-    e = rb_enc_find("UTF-16LE"); // TODO cache?
-    if (!e) {
-        snprintf(c->err, sizeof(c->err), "no UTF16-LE encoding");
-        return;
-    }
-    v = rb_enc_str_new((char *)s, n, e);
+    v = rb_enc_str_new((char *)s, n, utf16le_encoding);
     // JS strings can contain unmatched or illegal surrogate pairs
     // that Ruby won't decode; return the string as-is in that case
-    r = rb_protect(str_encode_bang, v, &exc);
-    if (exc) {
-        rb_set_errinfo(Qnil);
-        r = v;
-    }
-    put(c, r);
+    put(c, rb_rescue2(str_encode_bang, v, keep_utf16, v, rb_eEncodingError, (VALUE)0));
 }
 
 // ruby doesn't really have a concept of a byte array so store it as
@@ -474,7 +487,7 @@ static void des_array_end(void *arg)
 
 static void des_named_props_begin(void *arg)
 {
-    push(arg, rb_hash_new());
+    push_frame(arg, rb_hash_new());
 }
 
 // see also pop
@@ -522,29 +535,35 @@ static void des_object_ref(void *arg, uint32_t id)
     VALUE v;
 
     c = arg;
+    if (id >= RARRAY_LEN(c->refs)) {
+        snprintf(c->err, sizeof(c->err), "bad object reference");
+        return;
+    }
     v = rb_ary_entry(c->refs, id);
     put(c, v);
 }
 
 static void des_error_begin(void *arg)
 {
-    push(arg, rb_ary_new());
+    // Register the exception before decoding its (possibly cyclic) cause.
+    push(arg, rb_obj_alloc(script_error));
+    push_frame(arg, rb_hash_new());
 }
 
 static void des_error_end(void *arg)
 {
-    VALUE *a, h, message, stack, cause, newline;
+    VALUE error, h, message, stack, cause, newline;
     DesCtx *c;
 
     c = arg;
     if (*c->err)
         return;
-    if (c->tos == c->stack) {
+    if (c->tos < c->stack + 2) {
         snprintf(c->err, sizeof(c->err), "stack underflow");
         return;
     }
-    a = &c->tos->a;
-    h = rb_ary_pop(*a);
+    h = (c->tos--)->a;
+    error = c->tos->a;
     message = rb_hash_aref(h, rb_str_new_cstr("message"));
     stack = rb_hash_aref(h, rb_str_new_cstr("stack"));
     cause = rb_hash_aref(h, rb_str_new_cstr("cause"));
@@ -554,9 +573,9 @@ static void des_error_end(void *arg)
         newline = rb_str_new_cstr("\n");
         message = rb_funcall(message, rb_intern("concat"), 2, newline, stack);
     }
-    *a = rb_class_new_instance(1, &message, script_error);
+    rb_obj_call_init(error, 1, &message);
     if (!NIL_P(cause))
-        rb_iv_set(*a, "@cause", cause);
+        rb_iv_set(error, "@cause", cause);
     pop(c);
 }
 
@@ -634,8 +653,7 @@ static int serialize1(Ser *s, VALUE refs, VALUE v, int depth)
             id = rb_hash_lookup(refs, obj_id);
             if (NIL_P(id)) {
                 n = RARRAY_LENINT(v);
-                i = rb_hash_size_num(refs);
-                rb_hash_aset(refs, obj_id, LONG2FIX(i));
+                rb_hash_aset(refs, obj_id, LONG2FIX(s->next_id));
                 ser_array_begin(s, n);
                 for (i = 0; i < n; i++)
                     if (serialize1(s, refs, rb_ary_entry(v, i), depth + 1))
@@ -652,9 +670,8 @@ static int serialize1(Ser *s, VALUE refs, VALUE v, int depth)
             id = rb_hash_lookup(refs, obj_id);
             if (NIL_P(id)) {
                 a = rb_ary_new();
-                i = rb_hash_size_num(refs);
                 n = rb_hash_size_num(v);
-                rb_hash_aset(refs, obj_id, LONG2FIX(i));
+                rb_hash_aset(refs, obj_id, LONG2FIX(s->next_id));
                 rb_hash_foreach(v, collect, a);
                 for (i = 0; i < 2*n; i += 2) {
                     t = rb_ary_entry(a, i);
@@ -758,8 +775,6 @@ static int serialize1(Ser *s, VALUE refs, VALUE v, int depth)
     return 0;
 }
 
-// don't mix with ser_array_begin/ser_object_begin because
-// that will throw off the object reference count
 static int serialize(Ser *s, VALUE v)
 {
     return serialize1(s, rb_hash_new(), v, 0);
@@ -795,6 +810,8 @@ static int deadline_exceeded(struct timespec deadline)
     return timespec_le(deadline, deadline_ms(0));
 }
 
+static void host_v8_reply(Context *c, const uint8_t *p, size_t n);
+
 static void *v8_watchdog(void *arg)
 {
     struct timespec deadline;
@@ -810,7 +827,7 @@ static void *v8_watchdog(void *arg)
         if (c->wd.cancel)
             break;
         if (deadline_exceeded(deadline)) {
-            v8_terminate_watchdog(c->pst);
+            engine_api.v8_terminate_watchdog(c->pst);
             pthread_mutex_unlock(&c->wd.mtx);
             return c; // deadline expired
         }
@@ -843,7 +860,7 @@ static bool v8_join_watchdog(Context *c)
     pthread_cond_signal(&c->wd.cv);
     pthread_mutex_unlock(&c->wd.mtx);
     pthread_join(c->wd.thread, &expired);
-    v8_cancel_watchdog_termination(c->pst);
+    engine_api.v8_cancel_watchdog_termination(c->pst);
     c->wd.cancel = 0;
     c->wd.active = false;
     return expired != NULL;
@@ -865,7 +882,7 @@ static void v8_dispatch_pump(Context *c)
 {
     bool owns_recovery = !c->wd.active && !c->wd.pump_recovery;
     if (owns_recovery) c->wd.pump_recovery = true;
-    v8_pump_message_loop(c->pst);
+    engine_api.v8_pump_message_loop(c->pst);
     if (owns_recovery) {
         if (c->wd.active) v8_join_watchdog(c);
         c->wd.pump_recovery = false;
@@ -878,21 +895,21 @@ static void dispatch1(Context *c, const uint8_t *p, size_t n)
 
     assert(n > 0);
     switch (*p) {
-    case 'A': return v8_attach(c->pst, p+1, n-1);
-    case 'C': return v8_timedwait(c, p+1, n-1, v8_call);
-    case 'D': return v8_timedwait(c, p+1, n-1, v8_call_await);
-    case 'E': return v8_timedwait(c, p+1, n-1, v8_eval);
-    case 'F': return v8_timedwait(c, p+1, n-1, v8_eval_await);
-    case 'H': return v8_heap_snapshot(c->pst);
-    case 'M': return v8_perform_microtask_checkpoint(c->pst);
+    case 'A': return engine_api.v8_attach(c->pst, p+1, n-1);
+    case 'C': return v8_timedwait(c, p+1, n-1, engine_api.v8_call);
+    case 'D': return v8_timedwait(c, p+1, n-1, engine_api.v8_call_await);
+    case 'E': return v8_timedwait(c, p+1, n-1, engine_api.v8_eval);
+    case 'F': return v8_timedwait(c, p+1, n-1, engine_api.v8_eval_await);
+    case 'H': return engine_api.v8_heap_snapshot(c->pst);
+    case 'M': return engine_api.v8_perform_microtask_checkpoint(c->pst);
     case 'P': return v8_dispatch_pump(c);
-    case 'S': return v8_heap_stats(c->pst);
-    case 'T': return v8_snapshot(c->pst, p+1, n-1);
-    case 'W': return v8_warmup(c->pst, p+1, n-1);
+    case 'S': return engine_api.v8_heap_stats(c->pst);
+    case 'T': return engine_api.v8_snapshot(c->pst, p+1, n-1);
+    case 'W': return engine_api.v8_warmup(c->pst, p+1, n-1);
     case 'L':
         b = 0;
-        v8_reply(c, &b, 1); // doesn't matter what as long as it's not empty
-        return v8_low_memory_notification(c->pst);
+        host_v8_reply(c, &b, 1); // doesn't matter what as long as it's not empty
+        return engine_api.v8_low_memory_notification(c->pst);
     }
     fprintf(stderr, "mini_racer: bad request %02x\n", *p);
     fflush(stderr);
@@ -922,8 +939,8 @@ static void dispatch(Context *c)
     dispatch_buf(c, &c->req);
 }
 
-// called by v8_isolate_and_context
-void v8_thread_main(Context *c, struct State *pst)
+// called by v8_thread_init via engine host callback table
+static void host_v8_thread_main(Context *c, struct State *pst)
 {
     struct timespec deadline;
     bool issued_idle_gc = true;
@@ -937,7 +954,7 @@ void v8_thread_main(Context *c, struct State *pst)
                 deadline = deadline_ms(c->idle_gc);
                 pthread_cond_timedwait(&c->cv, &c->mtx, &deadline);
                 if (deadline_exceeded(deadline) && !issued_idle_gc) {
-                    v8_low_memory_notification(c->pst);
+                    engine_api.v8_low_memory_notification(c->pst);
                     issued_idle_gc = true;
                 }
             } else {
@@ -952,8 +969,8 @@ void v8_thread_main(Context *c, struct State *pst)
     }
 }
 
-// called by v8_thread_main and from mini_racer_v8.cc
-void v8_dispatch(Context *c)
+// called from engine via host callback table
+static void host_v8_dispatch(Context *c)
 {
     pthread_mutex_lock(&c->mtx);
     dispatch_buf(c, &c->v8_req);
@@ -962,7 +979,7 @@ void v8_dispatch(Context *c)
 
 // only called when inside v8_call, v8_eval (and their await variants),
 // or v8_pump_message_loop
-void v8_roundtrip(Context *c, const uint8_t **p, size_t *n)
+static void host_v8_roundtrip(Context *c, const uint8_t **p, size_t *n)
 {
     pthread_mutex_lock(&c->mtx);
     buf_reset(&c->v8_req);
@@ -986,17 +1003,43 @@ void v8_roundtrip(Context *c, const uint8_t **p, size_t *n)
     pthread_mutex_unlock(&c->mtx);
 }
 
-void v8_reply(Context *c, const uint8_t *p, size_t n)
+static void host_v8_reply(Context *c, const uint8_t *p, size_t n)
 {
     pthread_mutex_lock(&c->mtx);
     buf_put(&c->res, p, n);
     pthread_mutex_unlock(&c->mtx);
 }
 
+static void v8_once_init_cb(void)
+{
+    Buf local_flags;
+    int is_single_threaded;
+
+    buf_init(&local_flags);
+    pthread_mutex_lock(&flags_mtx);
+    if (flags.len) {
+        buf_move(&flags, &local_flags);
+    } else {
+        buf_init(&flags);
+    }
+    buf_putc(&flags, 1); // marker to indicate platform is initialized
+    is_single_threaded = single_threaded;
+    pthread_mutex_unlock(&flags_mtx);
+
+    if (is_single_threaded)
+        rb_thread_lock_native_thread();
+
+    engine_api.v8_global_init(
+        local_flags.len ? (const char *)local_flags.buf : NULL,
+        local_flags.len,
+        is_single_threaded);
+    buf_reset(&local_flags);
+}
+
 static void v8_once_init(void)
 {
     static pthread_once_t once = PTHREAD_ONCE_INIT;
-    pthread_once(&once, v8_global_init);
+    pthread_once(&once, v8_once_init_cb);
 }
 
 static void *v8_thread_start(void *arg)
@@ -1006,7 +1049,7 @@ static void *v8_thread_start(void *arg)
     c = arg;
     barrier_wait(&c->early_init);
     v8_once_init();
-    v8_thread_init(c, c->snapshot.buf, c->snapshot.len, c->max_memory, c->verbose_exceptions);
+    engine_api.v8_thread_init(c, c->snapshot.buf, c->snapshot.len, c->max_memory, c->verbose_exceptions);
     while (c->quit < 2)
         pthread_cond_wait(&c->cv, &c->mtx);
     context_destroy(c);
@@ -1186,7 +1229,7 @@ static void *single_threaded_runner(void *arg)
             pthread_cond_wait(&c->cv, &c->mtx);
         if (atomic_load(&c->quit) >= 1)
             break;
-        v8_single_threaded_enter(c->pst, c, dispatch);
+        engine_api.v8_single_threaded_enter(c->pst, c, dispatch);
         pthread_cond_signal(&c->cv);
     }
     pthread_mutex_unlock(&c->mtx);
@@ -1350,7 +1393,7 @@ static void terminate_ubf(void *arg)
 
     c = arg;
     if (c->pst)
-        v8_terminate_execution(c->pst);
+        engine_api.v8_terminate_execution(c->pst);
     pthread_cond_broadcast(&c->cv);
 }
 
@@ -1366,7 +1409,7 @@ static void *rendezvous_cancel_nogvl(void *arg)
     c = a->context;
     atomic_store(&a->active, 0);
     if (c->pst)
-        v8_terminate_execution(c->pst);
+        engine_api.v8_terminate_execution(c->pst);
     pthread_mutex_lock(&c->mtx);
     pthread_cond_broadcast(&c->cv);
     while (!atomic_load(&c->quit)) {
@@ -1389,7 +1432,7 @@ static void *rendezvous_cancel_nogvl(void *arg)
     pthread_cond_broadcast(&c->cv);
     pthread_mutex_unlock(&c->mtx);
     if (c->pst)
-        v8_cancel_terminate_execution(c->pst);
+        engine_api.v8_cancel_terminate_execution(c->pst);
     a->finished = 1;
     rendezvous_release(a);
     return NULL;
@@ -1432,6 +1475,10 @@ static void rendezvous_no_des(Context *c, Buf *req, Buf *res)
     VALUE rv;
     struct rendezvous_nogvl a;
 
+    if (!c->initialized) {
+        buf_reset(req);
+        rb_raise(mini_racer_error, "uninitialized context");
+    }
     if (atomic_load(&c->quit)) {
         buf_reset(req);
         rb_raise(context_disposed_error, "disposed context");
@@ -1478,11 +1525,10 @@ static VALUE rendezvous1(Context *c, Buf *req, DesCtx *d)
     }
     r = rb_protect(deserialize, (VALUE)&(struct rendezvous_des){d, &res}, &exc);
     buf_reset(&res);
-    if (exc) {
-        r = rb_errinfo();
-        rb_set_errinfo(Qnil);
-        rb_exc_raise(r);
-    }
+    // Thread#kill and throw are not exception objects. Propagate the original
+    // Ruby jump after releasing the wire buffer, including for ordinary raises.
+    if (exc)
+        rb_jump_tag(exc);
     return r;
 }
 
@@ -1570,6 +1616,7 @@ static VALUE context_alloc(VALUE klass)
     Context *c;
     int r;
 
+    ensure_engine_loaded();
     // Safe to lazy init because we hold the GVL
     if (NIL_P(binary_class)) {
         VALUE m = rb_const_get(rb_cObject, rb_intern("MiniRacer"));
@@ -1659,7 +1706,7 @@ static void *context_free_do(void *arg)
         pthread_join(c->single_threaded_thr, NULL);
     }
     if (c->pst)
-        v8_single_threaded_dispose(c->pst);
+        engine_api.v8_single_threaded_dispose(c->pst);
     pthread_mutex_lock(&c->mtx);
     context_destroy(c);
     return NULL;
@@ -1670,6 +1717,11 @@ static void context_free(void *arg)
     Context *c;
 
     c = arg;
+    if (!c->initialized) {
+        pthread_mutex_lock(&c->mtx);
+        context_destroy(c);
+        return;
+    }
     if (single_threaded) {
         // Free synchronously. A detached cleanup thread can race normal Ruby
         // process shutdown and trip glibc malloc corruption checks while V8 is
@@ -1731,6 +1783,8 @@ static VALUE context_attach(VALUE self, VALUE name, VALUE proc)
     long id;
 
     TypedData_Get_Struct(self, Context, &context_type, c);
+    if (!c->initialized)
+        rb_raise(mini_racer_error, "uninitialized context");
     id = RARRAY_LEN(c->procs);
     if (id > INT32_MAX)
         rb_raise(runtime_error, "too many callbacks");
@@ -1766,7 +1820,7 @@ static void *context_dispose_do(void *arg)
         if (r != EBUSY)
             return (void *)(intptr_t)r;
         if (c->pst)
-            v8_terminate_execution(c->pst);
+            engine_api.v8_terminate_execution(c->pst);
         pthread_cond_broadcast(&c->cv);
     }
     if (single_threaded) {
@@ -1799,6 +1853,10 @@ static VALUE context_dispose(VALUE self)
     void *r;
 
     TypedData_Get_Struct(self, Context, &context_type, c);
+    if (!c->initialized) {
+        atomic_store(&c->quit, 1);
+        return Qnil;
+    }
     r = rb_thread_call_without_gvl(context_dispose_do, c, terminate_ubf, c);
     if (r)
         rb_raise(runtime_error, "context dispose: %s", strerror((int)(intptr_t)r));
@@ -1812,9 +1870,13 @@ static VALUE context_stop(VALUE self)
     // does not grab |mtx| because Context.stop can be called from another
     // thread and then we deadlock if e.g. the V8 thread busy-loops in JS
     TypedData_Get_Struct(self, Context, &context_type, c);
+    if (!c->initialized)
+        rb_raise(mini_racer_error, "uninitialized context");
     if (atomic_load(&c->quit))
         rb_raise(context_disposed_error, "disposed context");
-    v8_terminate_execution(c->pst);
+    if (!c->pst)
+        rb_raise(mini_racer_error, "uninitialized context");
+    engine_api.v8_terminate_execution(c->pst);
     return Qnil;
 }
 
@@ -2080,28 +2142,6 @@ fail:
     rb_raise(platform_init_error, "platform already initialized");
 }
 
-// called by v8_global_init; caller must free |*p| with free()
-void v8_get_flags(char **p, size_t *n)
-{
-    *p = NULL;
-    *n = 0;
-    pthread_mutex_lock(&flags_mtx);
-    if (!flags.len)
-        goto out;
-    *p = malloc(flags.len);
-    if (!*p)
-        goto out;
-    *n = flags.len;
-    memcpy(*p, flags.buf, *n);
-    buf_reset(&flags);
-out:
-    buf_init(&flags);
-    buf_putc(&flags, 1); // marker to indicate it's been cleared
-    pthread_mutex_unlock(&flags_mtx);
-    if (single_threaded)
-        rb_thread_lock_native_thread();
-}
-
 static VALUE context_initialize(int argc, VALUE *argv, VALUE self)
 {
     VALUE kwargs, a, k, v;
@@ -2114,6 +2154,10 @@ static VALUE context_initialize(int argc, VALUE *argv, VALUE self)
     int r;
 
     TypedData_Get_Struct(self, Context, &context_type, c);
+    if (c->initialized)
+        rb_raise(mini_racer_error, "context already initialized");
+    if (atomic_load(&c->quit))
+        rb_raise(context_disposed_error, "disposed context");
     rb_scan_args(argc, argv, ":", &kwargs);
     if (NIL_P(kwargs))
         goto init;
@@ -2156,7 +2200,11 @@ static VALUE context_initialize(int argc, VALUE *argv, VALUE self)
 init:
     if (single_threaded) {
         v8_once_init();
-        c->pst = v8_thread_init(c, c->snapshot.buf, c->snapshot.len, c->max_memory, c->verbose_exceptions);
+        c->pst = engine_api.v8_thread_init(c, c->snapshot.buf, c->snapshot.len,
+                                           c->max_memory, c->verbose_exceptions);
+        if (!c->pst)
+            rb_raise(runtime_error, "Context.initialize: failed to initialize V8 state");
+        c->initialized = 1;
     } else {
         cause = "pthread_attr_init";
         if ((r = pthread_attr_init(&attr)))
@@ -2169,6 +2217,7 @@ init:
         pthread_attr_destroy(&attr);
         if (r)
             goto fail;
+        c->initialized = 1;
         barrier_wait(&c->early_init);
         barrier_wait(&c->late_init);
     }
@@ -2182,6 +2231,7 @@ static VALUE snapshot_alloc(VALUE klass)
 {
     Snapshot *ss;
 
+    ensure_engine_loaded();
     ss = ruby_xmalloc(sizeof(*ss));
     ss->blob = rb_enc_str_new("", 0, rb_ascii8bit_encoding());
     return TypedData_Wrap_Struct(klass, &snapshot_type, ss);
@@ -2284,9 +2334,10 @@ static VALUE snapshot_load(VALUE klass, VALUE blob)
     VALUE self;
     char err[128];
 
+    ensure_engine_loaded();
     Check_Type(blob, T_STRING);
-    if (v8_snapshot_validate((const uint8_t *)RSTRING_PTR(blob),
-                             (size_t)RSTRING_LEN(blob), err, sizeof(err))) {
+    if (engine_api.v8_snapshot_validate((const uint8_t *)RSTRING_PTR(blob),
+                                        (size_t)RSTRING_LEN(blob), err, sizeof(err))) {
         rb_raise(snapshot_error, "%s", err);
     }
     self = snapshot_alloc(klass);
@@ -2310,13 +2361,203 @@ static VALUE script_error_cause(VALUE self)
     return rb_iv_get(self, "@cause");
 }
 
-__attribute__((visibility("default")))
+static const char *engine_api_missing_field(const MiniRacerEngineApi *api)
+{
+    if (!api->v8_global_init) return "v8_global_init";
+    if (!api->v8_thread_init) return "v8_thread_init";
+    if (!api->v8_attach) return "v8_attach";
+    if (!api->v8_call) return "v8_call";
+    if (!api->v8_call_await) return "v8_call_await";
+    if (!api->v8_eval) return "v8_eval";
+    if (!api->v8_eval_await) return "v8_eval_await";
+    if (!api->v8_heap_stats) return "v8_heap_stats";
+    if (!api->v8_heap_snapshot) return "v8_heap_snapshot";
+    if (!api->v8_perform_microtask_checkpoint) return "v8_perform_microtask_checkpoint";
+    if (!api->v8_pump_message_loop) return "v8_pump_message_loop";
+    if (!api->v8_snapshot) return "v8_snapshot";
+    if (!api->v8_warmup) return "v8_warmup";
+    if (!api->v8_snapshot_validate) return "v8_snapshot_validate";
+    if (!api->v8_low_memory_notification) return "v8_low_memory_notification";
+    if (!api->v8_terminate_execution) return "v8_terminate_execution";
+    if (!api->v8_terminate_watchdog) return "v8_terminate_watchdog";
+    if (!api->v8_cancel_watchdog_termination) return "v8_cancel_watchdog_termination";
+    if (!api->v8_cancel_terminate_execution) return "v8_cancel_terminate_execution";
+    if (!api->v8_single_threaded_enter) return "v8_single_threaded_enter";
+    if (!api->v8_single_threaded_dispose) return "v8_single_threaded_dispose";
+    return NULL;
+}
+
+static const char *engine_status_message(int status)
+{
+    switch (status) {
+    case MINI_RACER_ENGINE_ERR_INVALID_ARG:      return "invalid handshake arguments";
+    case MINI_RACER_ENGINE_ERR_ABI_MISMATCH:     return "ABI version or magic mismatch";
+    case MINI_RACER_ENGINE_ERR_SIZE_MISMATCH:    return "API table size mismatch";
+    case MINI_RACER_ENGINE_ERR_MISSING_CALLBACK: return "missing host callback";
+    case MINI_RACER_ENGINE_ERR_ALREADY_BOUND:    return "engine already bound to another host";
+    default:                                     return "unknown error";
+    }
+}
+
+static VALUE mini_racer_load_engine(VALUE self, VALUE path_val,
+                                    VALUE expected_build_id_val,
+                                    VALUE expected_v8_version_val)
+{
+    VALUE path_os, v8_version_str, v8_build_id_str;
+    const char *path, *expected_build_id, *expected_v8_version;
+    const char *dl_err, *missing;
+    mini_racer_v8_get_api_fn get_api;
+    MiniRacerHostApi host;
+    MiniRacerEngineApi api;
+    void *handle, *sym;
+    int dlflags, status, already_loaded;
+
+    if (atomic_load_explicit(&engine_loaded, memory_order_acquire))
+        rb_raise(rb_eLoadError, "MiniRacer V8 engine is already loaded");
+
+    FilePathValue(path_val);
+    path_os = rb_str_encode_ospath(path_val);
+    path = StringValueCStr(path_os);
+    if (path[0] == '\0')
+        rb_raise(rb_eArgError, "MiniRacer engine path must not be empty");
+    if (path[0] != '/')
+        rb_raise(rb_eArgError, "MiniRacer engine path must be absolute: %s", path);
+
+    Check_Type(expected_build_id_val, T_STRING);
+    Check_Type(expected_v8_version_val, T_STRING);
+    expected_build_id = StringValueCStr(expected_build_id_val);
+    expected_v8_version = StringValueCStr(expected_v8_version_val);
+
+    dlflags = RTLD_NOW | RTLD_LOCAL;
+#ifdef RTLD_DEEPBIND
+    {
+        const char *ld_preload = getenv("LD_PRELOAD");
+        if (!ld_preload || (!strstr(ld_preload, "malloc") && !strstr(ld_preload, "asan")))
+            dlflags |= RTLD_DEEPBIND;
+    }
+#endif
+
+    dlerror();
+    handle = dlopen(path, dlflags);
+    if (!handle) {
+        dl_err = dlerror();
+        rb_raise(rb_eLoadError, "Failed to load MiniRacer V8 engine %s: %s",
+                 path, dl_err ? dl_err : "unknown dlopen error");
+    }
+
+    dlerror();
+    sym = dlsym(handle, MINI_RACER_ENGINE_GET_API_SYMBOL);
+    dl_err = dlerror();
+    if (!sym || dl_err) {
+        rb_raise(rb_eLoadError, "MiniRacer V8 engine %s does not export %s: %s",
+                 path, MINI_RACER_ENGINE_GET_API_SYMBOL,
+                 dl_err ? dl_err : "symbol not found");
+    }
+
+    memcpy(&get_api, &sym, sizeof(get_api));
+
+    memset(&host, 0, sizeof(host));
+    host.magic = MINI_RACER_ENGINE_ABI_MAGIC;
+    host.abi_version = MINI_RACER_ENGINE_ABI_VERSION;
+    host.struct_size = sizeof(host);
+    host.v8_thread_main = host_v8_thread_main;
+    host.v8_dispatch = host_v8_dispatch;
+    host.v8_reply = host_v8_reply;
+    host.v8_roundtrip = host_v8_roundtrip;
+
+    memset(&api, 0, sizeof(api));
+    api.magic = MINI_RACER_ENGINE_ABI_MAGIC;
+    api.abi_version = MINI_RACER_ENGINE_ABI_VERSION;
+    api.struct_size = sizeof(api);
+
+    status = get_api(MINI_RACER_ENGINE_ABI_VERSION, &host, &api);
+    if (status != MINI_RACER_ENGINE_OK) {
+        rb_raise(rb_eLoadError,
+                 "MiniRacer V8 engine handshake failed for %s: %s "
+                 "(status=%d, abi=%u, host_size=%zu, engine_size=%zu)",
+                 path, engine_status_message(status), status,
+                 (unsigned)MINI_RACER_ENGINE_ABI_VERSION, sizeof(host), sizeof(api));
+    }
+
+    if (api.magic != MINI_RACER_ENGINE_ABI_MAGIC) {
+        rb_raise(rb_eLoadError,
+                 "MiniRacer V8 engine magic mismatch for %s: expected 0x%08x, got 0x%08x",
+                 path, (unsigned)MINI_RACER_ENGINE_ABI_MAGIC, (unsigned)api.magic);
+    }
+    if (api.abi_version != MINI_RACER_ENGINE_ABI_VERSION) {
+        rb_raise(rb_eLoadError,
+                 "MiniRacer V8 engine ABI mismatch for %s: expected %u, got %u",
+                 path, (unsigned)MINI_RACER_ENGINE_ABI_VERSION, (unsigned)api.abi_version);
+    }
+    if (api.struct_size != sizeof(api)) {
+        rb_raise(rb_eLoadError,
+                 "MiniRacer V8 engine API table size mismatch for %s: expected %zu, got %zu",
+                 path, sizeof(api), api.struct_size);
+    }
+    if (!api.build_id || api.build_id[0] == '\0') {
+        rb_raise(rb_eLoadError, "MiniRacer V8 engine %s reported empty build ID", path);
+    }
+    if (!api.v8_version || api.v8_version[0] == '\0') {
+        rb_raise(rb_eLoadError, "MiniRacer V8 engine %s reported empty V8 version", path);
+    }
+    if ((missing = engine_api_missing_field(&api)) != NULL) {
+        rb_raise(rb_eLoadError,
+                 "MiniRacer V8 engine %s returned incomplete API table (missing %s)",
+                 path, missing);
+    }
+    if (strcmp(api.build_id, expected_build_id) != 0) {
+        rb_raise(rb_eLoadError,
+                 "MiniRacer V8 engine build ID mismatch for %s: expected %s, got %s",
+                 path, expected_build_id, api.build_id);
+    }
+    if (strcmp(api.v8_version, expected_v8_version) != 0) {
+        rb_raise(rb_eLoadError,
+                 "MiniRacer V8 engine V8 version mismatch for %s: expected %s, got %s",
+                 path, expected_v8_version, api.v8_version);
+    }
+
+    v8_version_str = rb_obj_freeze(rb_utf8_str_new_cstr(api.v8_version));
+    v8_build_id_str = rb_obj_freeze(rb_utf8_str_new_cstr(api.build_id));
+
+    pthread_mutex_lock(&engine_mtx);
+    already_loaded = (engine_handle != NULL ||
+                      atomic_load_explicit(&engine_loaded, memory_order_relaxed));
+    if (!already_loaded) {
+        engine_handle = handle;
+        engine_api = api;
+        atomic_store_explicit(&engine_loaded, 1, memory_order_release);
+    }
+    pthread_mutex_unlock(&engine_mtx);
+
+    if (already_loaded)
+        rb_raise(rb_eLoadError, "MiniRacer V8 engine is already loaded");
+
+    rb_define_const(self, "V8_VERSION", v8_version_str);
+    rb_define_const(self, "V8_BUILD_ID", v8_build_id_str);
+
+    RB_GC_GUARD(path_os);
+    RB_GC_GUARD(expected_build_id_val);
+    RB_GC_GUARD(expected_v8_version_val);
+    return Qtrue;
+}
+
+MINI_RACER_ENGINE_EXPORT
+void Init_mini_racer_extension(void);
+
+MINI_RACER_ENGINE_EXPORT
 void Init_mini_racer_extension(void)
 {
-    VALUE c, m;
+    VALUE c, m, mask;
+
+    mask = rb_hash_new();
+    rb_hash_aset(mask, rb_cObject, rb_id2sym(rb_intern("never")));
+    rb_block_call(rb_cThread, rb_intern("handle_interrupt"), 1, &mask,
+                  load_encodings, Qnil);
 
     m = rb_define_module("MiniRacer");
-    c = rb_define_class_under(m, "Error", rb_eStandardError);
+    rb_define_private_method(rb_singleton_class(m), "__load_engine", mini_racer_load_engine, 3);
+
+    c = mini_racer_error = rb_define_class_under(m, "Error", rb_eStandardError);
     snapshot_error = rb_define_class_under(m, "SnapshotError", c);
     platform_init_error = rb_define_class_under(m, "PlatformAlreadyInitialized", c);
     context_disposed_error = rb_define_class_under(m, "ContextDisposedError", c);

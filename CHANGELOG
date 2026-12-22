@@ -1,7 +1,14 @@
 - Unreleased
-  - Count external V8 backing store memory (fixed and resizable `ArrayBuffer`, `TypedArray`, fixed `SharedArrayBuffer`, and non-shared `WebAssembly.Memory`) toward `max_memory` and cap oversized single buffer allocations (#460)
+  - Package upstream V8 15.6.75.113 (Chrome's Extended Stable branch) in a private, Ruby-independent shared library with precompiled CRuby adapters instead of depending on libv8-node. TruffleRuby continues to use GraalJS.
+  - Document that running untrusted JavaScript is outside MiniRacer's threat model
+  - Expose MiniRacer::V8_VERSION and MiniRacer::V8_BUILD_ID on CRuby. Rebuild persisted snapshots when changing engines.
+  - Count external V8 backing store memory (fixed and resizable `ArrayBuffer`, `TypedArray`, fixed `SharedArrayBuffer`, and `WebAssembly.Memory`) toward `max_memory` and cap oversized single buffer allocations (#460)
+  - Preserve repeated object references across binary views, dates, and boxed values, and keep sparse array entries with large indexes on CRuby
   - Fix CRuby eval and call hanging after termination when Promise jobs are queued, and preserve Ruby callback exceptions during termination cleanup
   - Bound the rest of a CRuby `pump_message_loop` turn after a nested eval or call times out, allowing the callback to recover without hanging on queued Promise jobs
+  - Release a CRuby context's queued V8 tasks when it is freed. A new context could inherit them, delaying its own timers and tasks in `pump_message_loop`
+  - Fix `Timeout` and `Thread#raise` getting lost, or aborting the process, when they interrupted a CRuby process's first `eval` or `call`, or the first one returning a non-Latin-1 string
+  - Turn off V8's loop unrolling on CRuby until V8 fixes a bug in it that lets some loops, such as one creating a `new Array(1000)` each time around, ignore `timeout`, `Context#stop` and `max_memory`. Tight numeric loops can run about 10% slower. `MiniRacer::Platform.set_flags!(:turboshaft_loop_unrolling)` turns it back on
   - Preserve multiline JavaScript runtime error messages separately from backtraces (#262)
   - Convert Ruby Date values, including nested values and callback results, to JavaScript Date using to_time (#136)
   - Discard Context#load's completion value to avoid invoking getters during result conversion; load now returns nil (#197)

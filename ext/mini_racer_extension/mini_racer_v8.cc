@@ -1,7 +1,10 @@
 #include "v8.h"
+#include "v8-external-memory-accounter.h"
 #include "v8-profiler.h"
+#include "v8-value-serializer-version.h"
 #include "libplatform/libplatform.h"
 #include "mini_racer_v8.h"
+#include "mini_racer_wire.h"
 #include <atomic>
 #include <memory>
 #include <utility>
@@ -13,6 +16,15 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+
+static_assert(v8::CurrentValueSerializerFormatVersion() ==
+                  MINI_RACER_WIRE_FORMAT_VERSION,
+              "Update serde.c and MINI_RACER_WIRE_FORMAT_VERSION for V8 "
+              "ValueSerializer format changes");
+
+constexpr v8::ExternalPointerTypeTag kCallbackExternalTag = 1;
+static_assert(kCallbackExternalTag < v8::kFirstInternalExternalPointerTypeTag,
+              "Callback external pointer tag must be in embedder range");
 
 // note: the filter function gets called inside the safe context,
 // i.e., the context that has not been tampered with by user JS
@@ -122,7 +134,7 @@ struct State
     uint64_t checked_external_alloc_count;
     uint64_t checked_v8_external_memory;
     std::vector<Callback*> callbacks;
-    // Destroyed after isolate->Dispose() and before the external-memory atomics above.
+    // Destroyed after the isolate and before the external-memory atomics above.
     std::unique_ptr<v8::ArrayBuffer::Allocator> allocator;
     inline ~State();
 };
@@ -234,6 +246,17 @@ private:
 // deliberately leaked on program exit,
 // not safe to destroy after main() returns
 v8::Platform *platform;
+
+// The platform keeps each isolate's queued tasks under its address, which the
+// next isolate can be given. Drop them while the address is still taken, or a
+// new context runs the leftovers of a dead one before its own tasks. This has
+// to come after Deinitialize() because teardown itself can post tasks.
+void dispose_isolate(v8::Isolate *isolate)
+{
+    isolate->Deinitialize();
+    v8::platform::NotifyIsolateShutdown(platform, isolate);
+    v8::Isolate::Free(isolate);
+}
 
 struct Serialized
 {
@@ -592,17 +615,28 @@ v8::Local<v8::Value> to_error(State& st, v8::TryCatch *try_catch, int cause)
     return string_from_bytes(st.isolate, buf);
 }
 
-extern "C" void v8_global_init(void)
+extern "C" void v8_global_init(const char *flags, size_t len, int is_single_threaded)
 {
-    char *p;
-    size_t n;
-
-    v8_get_flags(&p, &n);
-    if (p) {
-        for (char *s = p; s < p+n; s += 1 + strlen(s)) {
-            v8::V8::SetFlagsFromString(s);
+    single_threaded = is_single_threaded ? 1 : 0;
+    // This phase can remove the interrupt check from the wrong loop, such as one
+    // that creates a new Array(1000) each time around. Nothing can stop that loop
+    // then: not a timeout, Context#stop or max_memory. Set before the caller's
+    // flags so that they can turn it back on.
+    // TODO: drop once V8 fixes LoopStackCheckElisionReducer
+    v8::V8::SetFlagsFromString("--no-turboshaft-loop-unrolling");
+    if (flags && len > 0) {
+        const char *s = flags;
+        const char *end = flags + len;
+        while (s < end) {
+            const void *nul = memchr(s, '\0', static_cast<size_t>(end - s));
+            size_t flag_len = nul
+                ? static_cast<size_t>(static_cast<const char*>(nul) - s)
+                : static_cast<size_t>(end - s);
+            if (flag_len > 0) {
+                v8::V8::SetFlagsFromString(s, flag_len);
+            }
+            s += flag_len + (nul ? 1 : 0);
         }
-        free(p);
     }
     v8::V8::InitializeICU();
     if (single_threaded) {
@@ -633,12 +667,18 @@ MemoryUsage measure_memory(State& st)
 {
     v8::HeapStatistics s;
     st.isolate->GetHeapStatistics(&s);
-    uint64_t v8_external = static_cast<uint64_t>(s.external_memory());
-    uint64_t alloc_external = static_cast<uint64_t>(
-        st.allocated_external_bytes.load(std::memory_order_relaxed));
-    // Taking max avoids double-counting fixed ArrayBuffers while still tracking
-    // fixed SharedArrayBuffers and resizable/Wasm backing stores (within 2x).
-    uint64_t external = v8_external > alloc_external ? v8_external : alloc_external;
+    // V8's HeapStatistics only counts ArrayBuffer backing stores. Wasm
+    // memory is charged separately, even before JS accesses memory.buffer.
+    // Despite its name, this is V8's public read-only isolate-wide counter.
+    int64_t registered = v8::ExternalMemoryAccounter::
+        GetTotalAmountOfExternalAllocatedMemoryForTesting(st.isolate);
+    uint64_t buffers = s.external_memory();
+    uint64_t v8_external = registered > 0 ? static_cast<uint64_t>(registered) : 0;
+    uint64_t allocated = st.allocated_external_bytes.load(std::memory_order_relaxed);
+    // Only the ArrayBuffer part overlaps our allocator. Keep the larger of
+    // those two counts (resizable vs. shared) and add the managed memory once.
+    uint64_t managed = v8_external > buffers ? v8_external - buffers : 0;
+    uint64_t external = managed + (allocated > buffers ? allocated : buffers);
     return {static_cast<uint64_t>(s.used_heap_size()), v8_external, external};
 }
 
@@ -764,7 +804,7 @@ extern "C" State *v8_thread_init(Context *c, const uint8_t *snapshot_buf,
         st.context = v8::Context::New(st.isolate);
         v8::Context::Scope context_scope(st.context);
         {
-            v8::Context::Scope context_scope(st.safe_context);
+            v8::Context::Scope safe_context_scope(st.safe_context);
             auto source = v8::String::NewFromUtf8Literal(st.isolate, safe_context_script_source);
             auto filename = v8::String::NewFromUtf8Literal(st.isolate, "safe_context_script.js");
             v8::ScriptOrigin origin(filename);
@@ -804,8 +844,8 @@ extern "C" State *v8_thread_init(Context *c, const uint8_t *snapshot_buf,
 
 void v8_api_callback(const v8::FunctionCallbackInfo<v8::Value>& info)
 {
-    auto ext = v8::External::Cast(*info.Data());
-    Callback *cb = static_cast<Callback*>(ext->Value());
+    auto ext = v8::External::Cast(*info.DataV2());
+    Callback *cb = static_cast<Callback*>(ext->Value(kCallbackExternalTag));
     State& st = *cb->st;
     v8::Local<v8::Array> request;
     {
@@ -854,7 +894,7 @@ struct JavascriptCallScope
 {
     int& depth;
 
-    explicit JavascriptCallScope(int& depth) : depth(depth) { depth++; }
+    explicit JavascriptCallScope(int& counter) : depth(counter) { depth++; }
     ~JavascriptCallScope() { depth--; }
 };
 
@@ -877,14 +917,14 @@ struct OutermostEvalMemoryScope
 };
 
 // response is err or empty string
-extern "C" void v8_attach(State *pst, const uint8_t *p, size_t n)
+extern "C" void v8_attach(State *pst, const uint8_t *data, size_t size)
 {
     State& st = *pst;
     JavascriptCallScope call_scope(st.attach_depth);
     v8::TryCatch try_catch(st.isolate);
     try_catch.SetVerbose(st.verbose_exceptions);
     v8::HandleScope handle_scope(st.isolate);
-    v8::ValueDeserializer des(st.isolate, p, n);
+    v8::ValueDeserializer des(st.isolate, data, size);
     des.ReadHeader(st.context).Check();
     int cause = INTERNAL_ERROR;
     {
@@ -921,7 +961,8 @@ extern "C" void v8_attach(State *pst, const uint8_t *p, size_t n)
             obj = val.As<v8::Object>();
         }
         std::unique_ptr<Callback> cb(new Callback{pst, id});
-        v8::Local<v8::External> ext = v8::External::New(st.isolate, cb.get());
+        v8::Local<v8::External> ext =
+            v8::External::New(st.isolate, cb.get(), kCallbackExternalTag);
         v8::Local<v8::Function> function;
         if (!v8::Function::New(st.context, v8_api_callback, ext).ToLocal(&function)) goto fail;
         st.callbacks.push_back(cb.release());
@@ -1043,19 +1084,63 @@ void handle_external_allocation_oom(State& st, bool nested, int& cause,
     }
 }
 
+// Ends a call or eval by sending its [result, err] response, or the marker that
+// makes Ruby reraise its own exception. |result| only matters if |cause| is
+// NO_ERROR.
+void finish_evaluation(State& st, v8::TryCatch *try_catch, bool nested,
+                       int cause, v8::Local<v8::Value> result)
+{
+    for (;;) {
+        bool preserve_termination = suspend_termination(st, nested, cause);
+        if (bubble_up_ruby_exception(st, try_catch)) {
+            restore_termination(st, preserve_termination);
+            return;
+        }
+        handle_external_allocation_oom(st, nested, cause, preserve_termination);
+        if (!cause && try_catch->HasCaught()) cause = RUNTIME_ERROR;
+        if (cause) result = v8::Undefined(st.isolate);
+        auto err = to_error(st, try_catch, cause);
+        // Error formatting can run user JS (for example Error.prepareStackTrace)
+        // which may call Context#stop. Do not let that termination leak into the
+        // reply or the next evaluation.
+        if (st.terminate_requested.load() || st.isolate->IsExecutionTerminating()) {
+            preserve_termination =
+                suspend_termination(st, nested, cause) || preserve_termination;
+            result = v8::Undefined(st.isolate);
+            err = to_error(st, try_catch, cause);
+        }
+        bool check_memory = (cause == NO_ERROR || cause == RUNTIME_ERROR);
+        if (!reply(st, result, err, check_memory)) {
+            assert(try_catch->HasCaught() || st.terminate_requested.load() ||
+                   st.isolate->IsExecutionTerminating());
+            continue; // retry; can be termination exception or OOM
+        }
+        if (!nested &&
+            (st.terminate_requested.load() || st.isolate->IsExecutionTerminating())) {
+            // A callback invoked by the serializer (for example a getter) can
+            // request termination after the last suspend_termination check. Do not
+            // leak that request into the next outermost evaluation.
+            st.terminate_requested.store(0);
+            st.isolate->CancelTerminateExecution();
+            st.err_reason = NO_ERROR;
+        }
+        restore_termination(st, preserve_termination);
+        return;
+    }
+}
+
 // response is errback [result, err] array
-void v8_call_impl(State *pst, const uint8_t *p, size_t n, bool await)
+void v8_call_impl(State *pst, const uint8_t *data, size_t size, bool await)
 {
     State& st = *pst;
     v8::TryCatch try_catch(st.isolate);
     try_catch.SetVerbose(st.verbose_exceptions);
     v8::HandleScope handle_scope(st.isolate);
-    v8::ValueDeserializer des(st.isolate, p, n);
-    std::vector<v8::Local<v8::Value>> args;
+    v8::ValueDeserializer des(st.isolate, data, size);
+    v8::LocalVector<v8::Value> args(st.isolate);
     des.ReadHeader(st.context).Check();
     v8::Local<v8::Value> result;
     int cause = INTERNAL_ERROR;
-    bool preserve_termination = false;
     bool nested = st.javascript_call_depth > 0;
     JavascriptCallScope call_scope(st.javascript_call_depth);
     OutermostEvalMemoryScope eval_memory_scope(st, !nested);
@@ -1118,44 +1203,7 @@ void v8_call_impl(State *pst, const uint8_t *p, size_t n, bool await)
     }
     cause = NO_ERROR;
 fail:
-    preserve_termination = suspend_termination(st, nested, cause);
-    if (bubble_up_ruby_exception(st, &try_catch)) {
-        restore_termination(st, preserve_termination);
-        return;
-    }
-    handle_external_allocation_oom(st, nested, cause, preserve_termination);
-    if (!cause && try_catch.HasCaught()) cause = RUNTIME_ERROR;
-    if (cause) result = v8::Undefined(st.isolate);
-    auto err = to_error(st, &try_catch, cause);
-    // Error formatting can run user JS (for example Error.prepareStackTrace)
-    // which may call Context#stop. Do not let that termination leak into the
-    // reply or the next evaluation.
-    bool terminated_during_error = false;
-    if (st.terminate_requested.load() || st.isolate->IsExecutionTerminating()) {
-        terminated_during_error = true;
-        preserve_termination =
-            suspend_termination(st, nested, cause) || preserve_termination;
-    }
-    if (terminated_during_error) {
-        result = v8::Undefined(st.isolate);
-        err = to_error(st, &try_catch, cause);
-    }
-    bool check_memory = (cause == NO_ERROR || cause == RUNTIME_ERROR);
-    if (!reply(st, result, err, check_memory)) {
-        assert(try_catch.HasCaught() || st.terminate_requested.load() ||
-               st.isolate->IsExecutionTerminating());
-        goto fail; // retry; can be termination exception or OOM
-    }
-    if (!nested &&
-        (st.terminate_requested.load() || st.isolate->IsExecutionTerminating())) {
-        // A callback invoked by the serializer (for example a getter) can
-        // request termination after the last suspend_termination check. Do not
-        // leak that request into the next outermost evaluation.
-        st.terminate_requested.store(0);
-        st.isolate->CancelTerminateExecution();
-        st.err_reason = NO_ERROR;
-    }
-    restore_termination(st, preserve_termination);
+    finish_evaluation(st, &try_catch, nested, cause, result);
 }
 
 extern "C" void v8_call(State *pst, const uint8_t *p, size_t n)
@@ -1179,7 +1227,6 @@ void v8_eval_impl(State *pst, const uint8_t *p, size_t n, bool await)
     des.ReadHeader(st.context).Check();
     v8::Local<v8::Value> result;
     int cause = INTERNAL_ERROR;
-    bool preserve_termination = false;
     bool nested = st.javascript_call_depth > 0;
     JavascriptCallScope call_scope(st.javascript_call_depth);
     OutermostEvalMemoryScope eval_memory_scope(st, !nested);
@@ -1214,44 +1261,7 @@ void v8_eval_impl(State *pst, const uint8_t *p, size_t n, bool await)
     }
     cause = NO_ERROR;
 fail:
-    preserve_termination = suspend_termination(st, nested, cause);
-    if (bubble_up_ruby_exception(st, &try_catch)) {
-        restore_termination(st, preserve_termination);
-        return;
-    }
-    handle_external_allocation_oom(st, nested, cause, preserve_termination);
-    if (!cause && try_catch.HasCaught()) cause = RUNTIME_ERROR;
-    if (cause) result = v8::Undefined(st.isolate);
-    auto err = to_error(st, &try_catch, cause);
-    // Error formatting can run user JS (for example Error.prepareStackTrace)
-    // which may call Context#stop. Do not let that termination leak into the
-    // reply or the next evaluation.
-    bool terminated_during_error = false;
-    if (st.terminate_requested.load() || st.isolate->IsExecutionTerminating()) {
-        terminated_during_error = true;
-        preserve_termination =
-            suspend_termination(st, nested, cause) || preserve_termination;
-    }
-    if (terminated_during_error) {
-        result = v8::Undefined(st.isolate);
-        err = to_error(st, &try_catch, cause);
-    }
-    bool check_memory = (cause == NO_ERROR || cause == RUNTIME_ERROR);
-    if (!reply(st, result, err, check_memory)) {
-        assert(try_catch.HasCaught() || st.terminate_requested.load() ||
-               st.isolate->IsExecutionTerminating());
-        goto fail; // retry; can be termination exception or OOM
-    }
-    if (!nested &&
-        (st.terminate_requested.load() || st.isolate->IsExecutionTerminating())) {
-        // A callback invoked by the serializer (for example a getter) can
-        // request termination after the last suspend_termination check. Do not
-        // leak that request into the next outermost evaluation.
-        st.terminate_requested.store(0);
-        st.isolate->CancelTerminateExecution();
-        st.err_reason = NO_ERROR;
-    }
-    restore_termination(st, preserve_termination);
+    finish_evaluation(st, &try_catch, nested, cause, result);
 }
 
 extern "C" void v8_eval(State *pst, const uint8_t *p, size_t n)
@@ -1370,35 +1380,20 @@ static uint32_t read_le32(const uint8_t *p)
          | static_cast<uint32_t>(p[3]) << 24;
 }
 
-static bool snapshot_checksum_matches(const uint8_t *data, size_t n)
+static uint32_t snapshot_adler32(const uint8_t *data, size_t n)
 {
-    if (n < 13)
-        return false;
-    uint32_t expected = read_le32(data + 8);
-
-    // V8 uses zlib's adler32 when built with V8_USE_ZLIB, otherwise a
-    // Fletcher-32 variant. Accept either so this check remains portable
-    // across libv8-node builds. This is a corruption check, not a sandbox:
-    // snapshots are still trusted-input-only.
     uint32_t s1 = 0, s2 = 0;
-    for (size_t i = 12; i < n; i++) {
+    for (size_t i = 0; i < n; i++) {
         s1 = (s1 + data[i]) % 65521;
         s2 = (s2 + s1) % 65521;
     }
-    if ((s2 << 16 | s1) == expected)
-        return true;
-
-    s1 = s2 = 0;
-    for (size_t i = 12; i < n; i++) {
-        s1 = (s1 + data[i]) % 65535;
-        s2 = (s2 + s1) % 65535;
-    }
-    return (s2 << 16 | s1) == expected;
+    return (s2 << 16) | s1;
 }
 
-// The header/section offsets below mirror V8 13.6's SnapshotImpl. Keep them
-// in sync with libv8-node; the fallback is intentionally limited to preventing
-// V8's fatal deserializer checks, not to sandboxing untrusted snapshots.
+// The header/section offsets below mirror V8's SnapshotImpl. Keep them
+// in sync with the pinned V8 revision; this validation is intentionally limited
+// to preventing V8's fatal deserializer checks, not to sandboxing untrusted
+// snapshots.
 extern "C" int v8_snapshot_validate(const uint8_t *data, size_t n,
                                      char *err, size_t errlen)
 {
@@ -1432,27 +1427,34 @@ extern "C" int v8_snapshot_validate(const uint8_t *data, size_t n,
 
     const size_t pointer_size = sizeof(void*);
     size_t header_size = 88 + static_cast<size_t>(num_contexts) * 4;
-    size_t startup_offset =
+    size_t read_only_offset =
         (header_size + pointer_size - 1) & ~(pointer_size - 1);
-    if (startup_offset > n)
+    if (read_only_offset >= n)
         SNAPSHOT_INVALID("snapshot context table is invalid");
 
-    uint32_t read_only_offset = read_le32(data + 80);
+    uint32_t startup_offset = read_le32(data + 80);
     uint32_t shared_heap_offset = read_le32(data + 84);
-    if (read_only_offset <= startup_offset || read_only_offset > n)
+    if (startup_offset <= read_only_offset || startup_offset >= n)
         SNAPSHOT_INVALID("snapshot read-only section is invalid");
-    if (shared_heap_offset <= read_only_offset || shared_heap_offset > n)
-        SNAPSHOT_INVALID("snapshot shared-heap section is invalid");
+    if (shared_heap_offset <= startup_offset || shared_heap_offset >= n)
+        SNAPSHOT_INVALID("snapshot startup section is invalid");
 
     size_t previous_offset = shared_heap_offset;
     for (uint32_t i = 0; i < num_contexts; i++) {
         uint32_t offset = read_le32(data + 88 + static_cast<size_t>(i) * 4);
-        if (offset <= previous_offset || offset >= n)
-            SNAPSHOT_INVALID("snapshot context section is invalid");
+        if (offset <= previous_offset || offset >= n) {
+            SNAPSHOT_INVALID(i == 0 && offset <= previous_offset
+                                 ? "snapshot shared-heap section is invalid"
+                                 : "snapshot context section is invalid");
+        }
         previous_offset = offset;
     }
 
-    if (!snapshot_checksum_matches(data, n))
+    // The engine recipe pins v8_use_zlib. V8 uses adler32(0, ...), not
+    // zlib's default initial state, for the blob and its read-only section.
+    if (snapshot_adler32(data + 12, n - 12) != read_le32(data + 8) ||
+        snapshot_adler32(data + read_only_offset, startup_offset - read_only_offset) !=
+            read_le32(data + 12))
         SNAPSHOT_INVALID("snapshot checksum mismatch");
 
     return 0;
@@ -1499,15 +1501,21 @@ int snapshot(bool is_warmup, bool verbose_exceptions,
              v8::StartupData blob, v8::StartupData *result,
              std::vector<char> *errbuf)
 {
-    // SnapshotCreator takes ownership of isolate
-    v8::Isolate *isolate = v8::Isolate::Allocate();
+    std::unique_ptr<v8::ArrayBuffer::Allocator> allocator(
+        v8::ArrayBuffer::Allocator::NewDefaultAllocator());
+    v8::Isolate::CreateParams params;
+    params.array_buffer_allocator = allocator.get();
     // An empty loaded snapshot means "start from V8's built-in snapshot", just
     // like Context.new. Passing a non-null StartupData with raw_size == 0 to
     // SnapshotCreator trips CHECK(!artifacts) during warmup.
-    v8::StartupData *existing_blob =
-        (is_warmup && blob.data && blob.raw_size > 0) ? &blob : nullptr;
-    v8::SnapshotCreator snapshot_creator(isolate, nullptr, existing_blob);
-    v8::Isolate::Scope isolate_scope(isolate);
+    if (is_warmup && blob.data && blob.raw_size > 0) {
+        params.snapshot_blob = &blob;
+    }
+    // Outlives the creator, which exits the isolate but does not own it.
+    std::unique_ptr<v8::Isolate, decltype(&dispose_isolate)> isolate_owner(
+        v8::Isolate::Allocate(), dispose_isolate);
+    v8::Isolate *isolate = isolate_owner.get();
+    v8::SnapshotCreator snapshot_creator(isolate, params);
     v8::TryCatch try_catch(isolate);
     try_catch.SetVerbose(verbose_exceptions);
     auto mode = is_warmup
@@ -1686,7 +1694,7 @@ int snapshot(bool is_warmup, bool verbose_exceptions,
     }
     if (is_warmup) {
         v8::HandleScope handle_scope(isolate);
-        isolate->ContextDisposedNotification(false);
+        isolate->ContextDisposedNotification(v8::ContextDependants::kNoDependants);
         auto context = v8::Context::New(isolate);
         snapshot_creator.SetDefaultContext(context);
     }
@@ -1771,13 +1779,11 @@ extern "C" void v8_warmup(State *pst, const uint8_t *p, size_t n)
         if (!request->Get(st.context, 0).ToLocal(&blob_data_v)) goto fail;
         v8::Local<v8::String> blob_data;
         if (!blob_data_v->ToString(st.context).ToLocal(&blob_data)) goto fail;
-        assert(blob_data->IsOneByte());
-        assert(blob_data->ContainsOnlyOneByte());
-        if (const size_t len = blob_data->Length()) {
-            auto flags = v8::String::NO_NULL_TERMINATION
-                       | v8::String::PRESERVE_ONE_BYTE_NULL;
+        if (!blob_data->ContainsOnlyOneByte()) goto fail;
+        if (const uint32_t len = static_cast<uint32_t>(blob_data->Length())) {
             storage.resize(len);
-            blob_data->WriteOneByte(st.isolate, storage.data(), 0, len, flags);
+            blob_data->WriteOneByte(st.isolate, 0, len, storage.data(),
+                                    v8::String::WriteFlags::kNone);
         }
         v8::Local<v8::Value> code_v;
         if (!request->Get(st.context, 1).ToLocal(&code_v)) goto fail;
@@ -1909,7 +1915,7 @@ State::~State()
         persistent_context.Reset();
         ruby_exception.Reset();
     }
-    isolate->Dispose();
+    dispose_isolate(isolate);
     for (Callback *cb : callbacks)
         delete cb;
 }

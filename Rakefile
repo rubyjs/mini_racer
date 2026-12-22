@@ -1,7 +1,7 @@
 require "bundler/gem_tasks"
 require "minitest/test_task"
 
-CLEAN.add("{ext,lib}/**/*.{o,so,bundle}", "pkg")
+CLEAN.add("{ext,lib}/**/*.{o,so,bundle}", "lib/mini_racer/engine", "pkg")
 CLOBBER.add("Gemfile.lock")
 
 # partial-loads-ok and undef-value-errors necessary to ignore
@@ -31,8 +31,57 @@ if RUBY_ENGINE == "truffleruby"
   end
 else
   require "rake/extensiontask"
-  Rake::ExtensionTask.new("mini_racer_loader", gem)
-  Rake::ExtensionTask.new("mini_racer_extension", gem)
+  require_relative "tools/v8/engine"
+  namespace :v8 do
+    desc "Build the pinned upstream V8 engine (large checkout)"
+    task :build do
+      ruby "tools/v8/build.rb"
+    end
+
+    desc "Remove the local V8 checkout and engine cache"
+    task :clean do
+      rm_rf V8Build::WORK
+      rm_rf "lib/mini_racer/engine"
+    end
+
+    desc "Cache a trusted engine from MINI_RACER_ENGINE_DIR for this checkout"
+    task :import do
+      if ENV["MINI_RACER_ENGINE_DIR"].to_s.empty?
+        abort "Pass a trusted engine directory with bin/setup --engine DIR"
+      end
+      engine = V8Build::Engine.new
+      engine.prepare(engine.output)
+    end
+
+    desc "Stage a local or checksum-locked engine for development"
+    task :prepare do
+      V8Build::Engine.new.prepare("lib/mini_racer/engine", download: true)
+    rescue RuntimeError => error
+      # The remaining lines are advice for gem installs, not for a checkout.
+      problem = error.message.lines.first.strip
+      if ENV["MINI_RACER_ENGINE_DIR"]
+        abort "#{problem}\nCheck or unset MINI_RACER_ENGINE_DIR=#{ENV["MINI_RACER_ENGINE_DIR"]}"
+      end
+      abort <<~MESSAGE
+        #{problem}
+
+        Build it with:
+
+          bundle exec rake v8:build compile
+
+        The first build downloads several GB. Later builds are incremental, so don't clean.
+        Already have a matching build? Run: bin/setup --engine DIR
+        More options: tools/v8/README.md
+      MESSAGE
+    end
+  end
+
+  task compile: "v8:prepare"
+  Rake::ExtensionTask.new("mini_racer_extension", gem) do |ext|
+    ext.config_options << "--enable-adapter-only"
+    ext.source_pattern = "*.{c,h}"
+    ext.no_native = true
+  end
 end
 
 # via http://blog.flavorjon.es/2009/06/easily-valgrind-gdb-your-ruby-c.html
@@ -97,7 +146,15 @@ desc "run Ruby linters"
 task lint: %w[lint:stree lint:rubocop]
 
 namespace :lint do
-  ruby_files = FileList["{benchmark,lib,test}/**/*.rb", "*.gemspec", "Rakefile"]
+  ruby_files =
+    FileList[
+      "{benchmark,lib,test,tools}/**/*.rb",
+      "tools/v8/*.rake",
+      "*.gemspec",
+      "Rakefile",
+      "bin/v8",
+      "ext/*/extconf.rb"
+    ]
 
   desc "check Ruby formatting with Syntax Tree"
   task :stree do
@@ -109,37 +166,12 @@ namespace :lint do
     sh "bundle", "exec", "rubocop", "--lint", *ruby_files
   end
 
-  desc "run clang-tidy linter on mini_racer_extension.cc"
+  desc "Run clang-tidy on the Ruby adapter"
   task :clang_tidy do
-    require "mkmf"
-    require "libv8-node"
-
-    Libv8.configure_makefile
-
-    conf =
-      RbConfig::CONFIG.merge(
-        "hdrdir" => $hdrdir.quote,
-        "srcdir" => $srcdir.quote,
-        "arch_hdrdir" => $arch_hdrdir.quote,
-        "top_srcdir" => $top_srcdir.quote
-      )
-    if $universal && (arch_flag = conf["ARCH_FLAG"]) && !arch_flag.empty?
-      conf["ARCH_FLAG"] = arch_flag.gsub(/(?:\G|\s)-arch\s+\S+/, "")
-    end
-
-    checks = %w[
-      bugprone-*
-      cert-*
-      cppcoreguidelines-*
-      clang-analyzer-*
-      performance-*
-      portability-*
-      readability-*
-    ].join(",")
-
-    sh RbConfig.expand(
-         "clang-tidy -checks='#{checks}' ext/mini_racer_extension/mini_racer_extension.cc -- #{$INCFLAGS} #{$CXXFLAGS}",
-         conf
-       )
+    headers = RbConfig::CONFIG.values_at("rubyhdrdir", "rubyarchhdrdir")
+    sh "clang-tidy",
+       "ext/mini_racer_extension/mini_racer_extension.c",
+       "--",
+       *headers.map { |path| "-I#{path}" }
   end
 end

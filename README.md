@@ -4,30 +4,63 @@
 
 Minimal, modern embedded V8 for Ruby.
 
-MiniRacer provides a minimal two way bridge between the V8 JavaScript engine and Ruby.
+MiniRacer provides a two-way bridge between JavaScript and Ruby. On CRuby,
+the native `mini_racer` gem bundles its own build of [upstream V8](https://v8.dev/).
+It doesn't need Node.js, `libv8-node`, a system V8, or a compiler. TruffleRuby
+uses GraalJS instead.
 
-It was created as an alternative to the excellent [therubyracer](https://github.com/cowboyd/therubyracer), which is [no longer maintained](https://github.com/rubyjs/therubyracer/issues/462). Unlike therubyracer, mini_racer only implements a minimal bridge. This reduces the surface area making upgrading v8 much simpler and exhaustive testing simpler.
+> [!WARNING]
+> **Don't use MiniRacer to run untrusted JavaScript.** It's meant for code you
+> trust, such as your own application code and its dependencies. Containing
+> malicious scripts isn't part of its threat model: V8 runs inside your Ruby
+> process, and `timeout`, `max_memory` and isolated contexts are guards against
+> mistakes, not security boundaries. To run scripts written by your users, use
+> [QuickRacer](https://github.com/discourse/quick_racer), which runs QuickJS
+> inside a Wasmtime sandbox.
+
+We track the V8 branch behind Chrome's
+[Extended Stable](https://chromium.googlesource.com/chromium/src/+/HEAD/docs/process/release_cycle.md)
+channel, independently of Node.js. It moves to a new V8 version every 8 weeks
+and gets fixes in between. See [`v8.lock`](v8.lock) for this checkout's exact
+revision, or check `MiniRacer::V8_VERSION` and `MiniRacer::V8_BUILD_ID` in a
+running CRuby process.
+
+MiniRacer was created as an alternative to the excellent [therubyracer](https://github.com/cowboyd/therubyracer), which is [no longer maintained](https://github.com/rubyjs/therubyracer/issues/462). Keeping the bridge small makes it easier to upgrade V8 and test the integration.
 
 MiniRacer has an adapter for [execjs](https://github.com/rails/execjs) so it can be used directly with Rails projects to minify assets, run babel or compile CoffeeScript.
+
+## Supported Platforms
+
+The native gem supports CRuby 3.3, 3.4 and 4.0 on:
+
+| Platform | Architectures | Minimum version |
+| --- | --- | --- |
+| Linux (glibc) | x86-64, ARM64 | glibc 2.27 (e.g. RHEL 8, Debian 10, Ubuntu 18.04) |
+| Linux (musl) | x86-64, ARM64 | musl 1.2.5 (Alpine 3.20) |
+| macOS | Intel, Apple Silicon | macOS 13 |
+
+CI runs the full test suite on the current Debian and Alpine Ruby images, and
+on macOS 15 and 26. Older versions down to the minimum should work, but CI
+doesn't cover them.
+
+TruffleRuby is supported on Linux and macOS, and uses GraalJS instead of V8.
+JRuby and native Windows (MinGW) are not supported.
 
 ## Supported Ruby Versions & Troubleshooting
 
 MiniRacer only supports non-EOL versions of Ruby. See [Ruby Maintenance Branches](https://www.ruby-lang.org/en/downloads/branches/) for the list of non-EOL Rubies. If you require support for older versions of Ruby install an older version of the gem. [TruffleRuby](https://github.com/oracle/truffleruby) is also supported.
 
-MiniRacer **does not support**
+**Migration status:** this README describes the new packaging in this checkout.
+Existing releases still use `libv8-node`. The first verified engine releases
+aren't published yet. [Contributors can reuse a trusted build](#contributing)
+without compiling V8 themselves.
 
-* [Ruby built on MinGW](https://github.com/rubyjs/mini_racer/issues/252#issuecomment-1201172236), "pure windows" no Cygwin, no WSL2 (see https://github.com/rubyjs/libv8-node/issues/9)
-* [JRuby](https://www.jruby.org)
+If Bundler selects the `ruby` source gem instead of a native gem:
 
-If you have a problem installing MiniRacer, please consider the following steps:
-
-* make sure you try the latest released version of `mini_racer`
-* make sure you have Rubygems >= 3.2.13 and bundler >= 2.2.13 installed: `gem update --system`
-* if you are using bundler
-  * make sure it is actually using the latest bundler version: [`bundle update --bundler`](https://bundler.io/v2.4/man/bundle-update.1.html)
-  * make sure to have `PLATFORMS` set correctly in `Gemfile.lock` via [`bundle lock --add-platform`](https://bundler.io/v2.4/man/bundle-lock.1.html#SUPPORTING-OTHER-PLATFORMS)
-* make sure to recompile/reinstall `mini_racer` and `libv8-node` after OS upgrades (for example via `gem uninstall --all mini_racer libv8-node`)
-* make sure you are on the latest patch/teeny version of a supported Ruby branch
+* Update RubyGems (at least 3.3.22 on Linux) and Bundler (2.5.6 or newer recommended, particularly on Alpine).
+* Check `bundle config get force_ruby_platform` and remove that setting unless you want a source build.
+* Include deployment platforms in `Gemfile.lock`, e.g. `bundle lock --add-platform x86_64-linux-gnu aarch64-linux-musl`, then `bundle update mini_racer`.
+* Once other applications no longer need `libv8-node`, it can be removed like any unused gem. MiniRacer does not remove other gems.
 
 ## Features
 
@@ -45,6 +78,77 @@ puts context.eval("adder(20,22)")
 `Context#load(path)` executes a JavaScript file and returns `nil`. Unlike `eval`,
 it discards the script's final value, so loading a file does not invoke getters
 while converting that value to Ruby. Script errors still propagate normally.
+
+### Browser and Node.js APIs
+
+A context has the JavaScript language, but not the APIs that browsers and
+Node.js add, such as `window`, the DOM, `fetch`, `process`, `require` and
+`setTimeout`. On CRuby, `console` exists but prints nothing. Attach or define
+what your code needs:
+
+```ruby
+context = MiniRacer::Context.new
+context.attach("console.log", proc { |*args| puts args.join(" ") })
+context.eval("console.log('hello', 42)")
+# prints "hello 42"
+```
+
+On CRuby you can build timers on `Atomics.waitAsync`.
+[`eval_await` and `call_await`](#promises-call_await-and-eval_await) run them
+while they wait:
+
+```ruby
+context = MiniRacer::Context.new
+context.eval(<<~JS)
+  {
+    const pending = new Set();
+    let lastId = 0;
+    globalThis.setTimeout = (callback, ms = 0, ...args) => {
+      const id = ++lastId;
+      const cell = new Int32Array(new SharedArrayBuffer(4));
+      pending.add(id);
+      Atomics.waitAsync(cell, 0, 0, Math.max(ms, 1)).value.then(() => {
+        if (pending.delete(id)) callback(...args);
+      });
+      return id;
+    };
+    globalThis.clearTimeout = (id) => { pending.delete(id); };
+  }
+JS
+context.eval_await("new Promise((resolve) => setTimeout(resolve, 100, 'done'))")
+# => "done" after 100 ms
+```
+
+After a plain `eval` or `call`, nothing runs the timers until you do. To run
+those that are due, use `nil while context.pump_message_loop`. Catch errors
+inside the callback. Like any unhandled promise rejection, they are lost
+otherwise.
+
+### Modules and npm packages
+
+`eval` and `load` run plain scripts. `import` and `export` raise
+`MiniRacer::ParseError`, and there is no `require`. Bundle modules into one
+script that sets a global first, for example with
+[esbuild](https://esbuild.github.io):
+
+```sh
+esbuild src/index.js --bundle --format=iife --global-name=MyLib --outfile=my_lib.js
+```
+
+```ruby
+context = MiniRacer::Context.new
+context.load("my_lib.js")
+context.call("MyLib.greet", "Ada") # greet is exported by src/index.js
+# => "Hello, Ada!"
+```
+
+With webpack, set `output.library`, `output.libraryTarget` and
+`output.globalObject` as in
+[this example](examples/source-map-support/webpack.config.js).
+
+Some bundles expect a browser and fail while loading. If `window` is all they
+need, run `context.eval("globalThis.window = globalThis")` first. Code that
+needs a DOM won't work, so use the package's server-side build if it has one.
 
 ### Attach global Ruby functions to your JavaScript context
 
@@ -64,6 +168,48 @@ puts context.eval("array_and_hash()")
 # => {"a" => 1, "b" => [1, {"a" => 1}]}
 ```
 
+A dotted name such as `math.adder` creates the objects it needs. Ruby receives
+the JavaScript arguments, but not `this`. Use a `proc` if callers may leave out
+arguments or add extra ones, as JavaScript allows. A lambda or method raises
+`ArgumentError` instead.
+
+### Converting values between Ruby and JavaScript
+
+Values are copied, so changing one side doesn't affect the other. On CRuby:
+
+| Ruby | JavaScript |
+| --- | --- |
+| `nil` | `null` |
+| `true`, `false` | boolean |
+| `Integer` | number, or `BigInt` beyond `Number.MAX_SAFE_INTEGER` |
+| `Float` | number |
+| `String`, `Symbol` | string |
+| `Array` | `Array` |
+| `Hash` with string, symbol or integer keys | object |
+| `Time`, `DateTime`, `Date` | `Date` |
+| [`MiniRacer::Binary`](#return-binary-data-from-ruby-to-javascript) | `Uint8Array` |
+
+| JavaScript | Ruby |
+| --- | --- |
+| `null`, `undefined` | `nil` |
+| boolean | `true`, `false` |
+| number | `Integer` if whole, otherwise `Float` |
+| `BigInt` | `Integer` |
+| string | `String` |
+| `Array`, `Set` | `Array` |
+| `Map` | `Hash` |
+| other objects | `Hash` with string keys |
+| `Date` | `Time` |
+| `RegExp` | its source as a `String` |
+| `ArrayBuffer`, typed arrays | binary `String` |
+| `Error` | `MiniRacer::ScriptError` |
+| [function](#functions-and-symbols) | `MiniRacer::JavaScriptFunction`, a placeholder |
+| [`Symbol`](#functions-and-symbols) | its description as a `String` |
+
+Convert other Ruby objects yourself first. Most raise an error, but a few, such
+as `BigDecimal`, `Set` and `Proc`, arrive as the string
+`"Undefined Conversion"`.
+
 Ruby `Date` and `DateTime` values, including those nested in arrays or hashes,
 are converted to JavaScript `Date` objects via `to_time`. A date-only `Date`
 therefore represents midnight in Ruby's local timezone. `DateTime` keeps its
@@ -73,6 +219,37 @@ offset. JavaScript dates are returned to Ruby as `Time` values.
 Ruby `Integer` and JavaScript `BigInt` values are converted exactly up to a
 16 MiB magnitude (about 134 million bits). Larger individual values are
 rejected with a serialization error rather than truncated.
+
+#### Functions and symbols
+
+JavaScript functions can't be passed to Ruby. A `MiniRacer::JavaScriptFunction`
+only marks that there was one: you can't call it or pass it back. Keep the
+function in JavaScript and give Ruby an id for it:
+
+```ruby
+context = MiniRacer::Context.new
+context.eval(<<~JS)
+  const callbacks = new Map();
+  let lastId = 0;
+  function register(callback) {
+    callbacks.set(++lastId, callback);
+    return lastId;
+  }
+  function invoke(id, ...args) {
+    return callbacks.get(id)(...args);
+  }
+JS
+context.attach("withPrice", proc { |id| context.call("invoke", id, 20) })
+context.eval("withPrice(register((price) => price * 2))")
+# => 40
+```
+
+JavaScript symbols don't survive a round trip either. Ruby gets the description,
+and passing it back gives JavaScript a string.
+
+Don't put functions or symbols inside arrays or objects that you pass to Ruby.
+Depending on where they are, they are dropped, raise an error, or turn the whole
+result into `{"error" => "..."}`.
 
 ### Return binary data from Ruby to JavaScript
 
@@ -130,7 +307,9 @@ context.eval("var a = new Array(10000); while(true) {a = a.concat(new Array(1000
 # => V8OutOfMemoryError is raised
 ```
 
-On CRuby, `max_memory` also counts external backing-store memory for fixed and resizable `ArrayBuffer`, `TypedArray`, fixed `SharedArrayBuffer`, and non-shared `WebAssembly.Memory`. Single `ArrayBuffer`, `TypedArray`, or `SharedArrayBuffer` allocations larger than `max_memory` fail with a JavaScript `RangeError` (`MiniRacer::RuntimeError`), while oversized `WebAssembly.Memory` allocations and cumulative or combined heap-plus-external overflows raise `MiniRacer::V8OutOfMemoryError` (including if JavaScript catches the allocation `RangeError` and continues). Because V8 exposes overlapping counters across backing-store kinds, mixed fixed `SharedArrayBuffer` plus resizable or WebAssembly allocations are bounded within ~2x of `max_memory`, and page-backed growable `SharedArrayBuffer` / shared `WebAssembly.Memory` allocations are not tracked cumulatively.
+On CRuby, `max_memory` also counts external memory for fixed and resizable `ArrayBuffer`, `TypedArray`, fixed `SharedArrayBuffer`, and both shared and non-shared `WebAssembly.Memory`. A single `ArrayBuffer`, `TypedArray`, or `SharedArrayBuffer` allocation larger than `max_memory` fails with a JavaScript `RangeError` (`MiniRacer::RuntimeError`). Oversized `WebAssembly.Memory` allocations and cumulative or combined heap-plus-external overflows raise `MiniRacer::V8OutOfMemoryError`, including when JavaScript catches the allocation `RangeError` and continues.
+
+This is a soft limit. V8 may round the size of a grown WebAssembly memory up to the next power of two. Overlapping counters mean that mixing fixed `SharedArrayBuffer` and resizable `ArrayBuffer` can use up to roughly twice the limit. Growable `SharedArrayBuffer` allocations are not tracked cumulatively.
 
 ### Rich Debugging with File Name in Stack Trace Support
 
@@ -258,7 +437,7 @@ context.eval("foo")
 # => "bar"
 ```
 
-Note that snapshots are architecture and V8-version specific. A snapshot created on one platform (e.g., ARM64 macOS) cannot be loaded on a different platform (e.g., x86_64 Linux). Snapshots are best used for same-machine caching or homogeneous deployment environments.
+Key snapshot caches by `MiniRacer::V8_BUILD_ID`, platform, V8 flags and script contents. Regenerate them on upgrade. Snapshots are architecture and V8-version specific. A snapshot created on one platform (e.g., ARM64 macOS) cannot be loaded on a different platform (e.g., x86_64 Linux). Snapshots are best used for same-machine caching or homogeneous deployment environments.
 
 **Security note:** Only load snapshots from trusted sources. V8 snapshots are not designed to be safely loaded from untrusted input—malformed or malicious snapshot data may cause crashes or memory corruption. `Snapshot.load` performs basic version, header, section-offset, and checksum validation, but this is not a sandbox.
 
@@ -268,54 +447,27 @@ You can make the garbage collector more aggressive by defining the context with 
 
 ### V8 Runtime flags
 
-It is possible to set V8 Runtime flags:
+On CRuby, set process-wide V8 flags **before** creating the first context or
+snapshot. Changing flags after initialization raises
+`MiniRacer::PlatformAlreadyInitialized`.
 
 ```ruby
-MiniRacer::Platform.set_flags! :noconcurrent_recompilation, max_inlining_levels: 10
-```
-
-This can come in handy if you want to use MiniRacer with Unicorn, which doesn't seem to always appreciate V8's liberal use of threading:
-
-```ruby
-MiniRacer::Platform.set_flags! :noconcurrent_recompilation, :noconcurrent_sweeping
-```
-
-Or else to unlock experimental features in V8, for example tail recursion optimization:
-
-```ruby
-MiniRacer::Platform.set_flags! :harmony
-
-js = <<-JS
-'use strict';
-var f = function f(n){
-  if (n <= 0) {
-    return  'foo';
-  }
-  return f(n - 1);
-}
-
-f(1e6);
-JS
-
+require "mini_racer"
+MiniRacer::Platform.set_flags!(:expose_gc, max_old_space_size: 256)
 context = MiniRacer::Context.new
-
-context.eval js
-# => "foo"
+context.eval("gc()")
 ```
 
-The same code without the harmony runtime flag results in a `MiniRacer::RuntimeError: RangeError: Maximum call stack size exceeded` exception.
-Please refer to http://node.green/ as a reference on other harmony features.
+`:expose_gc` makes `gc()` available to JavaScript. `:max_old_space_size` limits
+V8's old generation in MiB, not the whole process. For pre-fork servers, see
+[the `:single_threaded` guidance](#fork-safety).
 
-A list of all V8 runtime flags can be found using `node --v8-options`, or else by perusing [the V8 source code for flags (make sure to use the right version of V8)](https://github.com/v8/v8/blob/master/src/flags/flag-definitions.h).
+Flags change between V8 releases. To list the flags supported by the actual
+engine in your bundle, run this in a **separate process** (`--help` exits):
 
-Note that runtime flags must be set before any other operation (e.g. creating a context or a snapshot), otherwise an exception will be thrown.
-
-Flags:
-
-* `:expose_gc`: Will expose `gc()` which you can run in JavaScript to issue a GC run.
-* `:max_old_space_size`: defaults to 1400 (megs) on 64 bit, you can restrict memory usage by limiting this.
-
-**NOTE TO READER** our documentation could be awesome we could be properly documenting all the flags, they are hugely useful, if you feel like documenting a few more, PLEASE DO, PRs are welcome.
+```sh
+bundle exec ruby -rmini_racer -e 'MiniRacer::Platform.set_flags!(:help); MiniRacer::Context.new'
+```
 
 ## Controlling memory
 
@@ -364,6 +516,10 @@ context.eval("function hello(name) { return `Hello, ${name}!` }")
 context.call("hello", "George")
 # "Hello, George!"
 ```
+
+`call` looks the name up on the global object, so dotted paths such as
+`math.add` work too. Functions declared with `let`, `const` or `class` aren't on
+the global object, and `call` can't find them.
 
 Performance is slightly better than running `context.eval("hello('George')")` since:
 
@@ -470,11 +626,9 @@ therubyracer minify discourse_app.js twice (2 threads) NEVER FINISH
 Killed: 9
 ```
 
-The huge performance disparity (MiniRacer is 10x faster) is due to MiniRacer running latest version of V8. In July 2016 there is a queued upgrade to therubyracer which should bring some of the perf inline.
-
-Note how the global interpreter lock release leads to 2 threads doing the same work taking the same wall time as 1 thread.
-
-As a rule MiniRacer strives to always support and depend on the latest stable version of libv8.
+These historical results used the engine versions listed above. The two-thread
+example illustrates how releasing Ruby's global interpreter lock lets separate
+contexts run JavaScript in parallel.
 
 ## Source Maps
 
@@ -492,6 +646,7 @@ And then execute:
 
 ```terminal
 $ bundle
+```
 
 Or install it yourself as:
 
@@ -499,8 +654,17 @@ Or install it yourself as:
 $ gem install mini_racer
 ```
 
-**Note** using v8.h and compiling MiniRacer requires a C++20 capable compiler.
-gcc >= 12.2 and Xcode >= 13 are, at the time of writing, known to work.
+A native package includes one private V8 library and a small adapter for each
+supported Ruby ABI. It needs no compiler, system V8, Node.js, or install-time
+downloads beyond the gem itself.
+
+For a **source or Git dependency** on CRuby, you need Ruby headers, a C
+compiler, Make, and a matching engine. Set `MINI_RACER_ENGINE_DIR` to a trusted
+engine directory, or opt into a checksum-verified download with
+`MINI_RACER_DOWNLOAD_ENGINE=1 bundle install` when this revision has a published
+engine. Neither installation nor `require` starts a V8 build.
+
+Working on MiniRacer itself? See [Contributing](#contributing) instead.
 
 ## Similar Projects
 
@@ -556,12 +720,55 @@ Libraries and integrations built with MiniRacer:
 
 ### Notable users
 
-- [Discourse](https://github.com/discourse/discourse) — A large Rails application using MiniRacer for JavaScript compilation, processing, and sandboxed evaluation.
+- [Discourse](https://github.com/discourse/discourse) — A large Rails application using MiniRacer for JavaScript compilation and processing.
 - [rack-mini-profiler](https://github.com/MiniProfiler/rack-mini-profiler) — Uses MiniRacer in its JavaScript build tooling.
 
 ## Contributing
 
-Bug reports and pull requests are welcome on GitHub at https://github.com/rubyjs/mini_racer. This project is intended to be a safe, welcoming space for collaboration, and contributors are expected to adhere to the [Contributor Covenant](http://contributor-covenant.org) code of conduct.
+Bug reports and pull requests are welcome on [GitHub](https://github.com/rubyjs/mini_racer).
+Please follow our [code of conduct](CODE_OF_CONDUCT.md).
+
+### Set up a checkout
+
+**You don't need to build V8 to work on Ruby, tests, or the C adapter** if a
+matching engine is available. Install a supported Ruby with its development
+headers, Bundler, Make and a C compiler. From the repository root:
+
+```sh
+bin/setup
+bundle exec rake test
+bundle exec rake lint
+```
+
+`bin/setup` runs `bundle install` and `bundle exec rake compile`. On CRuby,
+`compile` builds only the small Ruby adapter. It reuses a local engine or
+fetches the release for your platform and verifies it against
+[`engines.lock`](engines.lock). It never checks out V8. TruffleRuby needs the
+GraalVM JavaScript component instead and skips the native build.
+
+**No matching engine?** Until the first release is locked, choose one of
+these setup commands instead of plain `bin/setup`:
+
+* **Reuse a build:** `bin/setup --engine /path/to/engine`. For example, point
+  it at `../another-checkout/lib/mini_racer/engine` or a trusted, unpacked
+  `engine-<platform>` build. Setup checks the build ID, platform and file
+  checksums, then caches the engine for future compiles. Only import native
+  code you trust. [Where to get an engine](tools/v8/README.md#reuse-an-engine).
+* **Build locally:** `bin/setup --build-v8`. This downloads upstream sources
+  and toolchains and needs tens of GB of free disk space. Check the
+  [build prerequisites](tools/v8/README.md#build-v8-locally) first.
+
+### While developing
+
+| What changed? | What to run |
+| --- | --- |
+| Ruby or tests | `bundle exec rake test` |
+| C adapter (`mini_racer_extension.c`, `serde.c`) or Ruby version | `bundle exec rake compile test` |
+| C++ bridge, shared headers, V8 pin or engine build recipe | `bundle exec rake v8:build compile test` |
+
+The V8 build is incremental. **Don't clean between edits.** To run one test
+file, use `bundle exec ruby -Itest test/mini_racer_test.rb`. For docs or
+lint-only work, `bundle install` and `bundle exec rake lint` need no engine.
 
 ## License
 

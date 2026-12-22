@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include "mini_racer_wire.h"
 
 static void des_null(void *arg);
 static void des_undefined(void *arg);
@@ -33,8 +34,10 @@ static void des_object_begin(void *arg);
 static void des_object_end(void *arg);
 static void des_map_begin(void *arg);
 static void des_map_end(void *arg);
+// A JS receiver decoded as a scalar still takes an object ID. Each call
+// reserves one ID for the next value (two for a new buffer with a view).
+static void des_ref_next(void *arg);
 static void des_object_ref(void *arg, uint32_t id);
-// des_error_begin: followed by des_object_begin + des_object_end calls
 static void des_error_begin(void *arg);
 static void des_error_end(void *arg);
 
@@ -48,6 +51,7 @@ typedef struct Buf {
 
 typedef struct Ser {
     Buf b;
+    uint32_t next_id; // V8 counts all receivers, not just Ruby arrays and hashes
     char err[64];
 } Ser;
 
@@ -91,24 +95,25 @@ static inline void buf_move(Buf *s, Buf *d)
 
 static inline int buf_grow(Buf *b, size_t n)
 {
+    uint32_t cap;
     void *p;
 
-    if ((uint64_t)n + b->len > UINT32_MAX)
+    if (n > UINT32_MAX - b->len)
         return -1;
     n += b->len;
-    if (n < b->cap)
+    if (n <= b->cap)
         return 0;
-    n = next_power_of_two(n);
+    cap = n > (1u << 31) ? UINT32_MAX : next_power_of_two((uint32_t)n);
     p = NULL;
     if (b->buf != b->buf_s)
         p = b->buf;
-    p = realloc(p, n);
+    p = realloc(p, cap);
     if (!p)
         return -1;
     if (b->buf == b->buf_s)
         memcpy(p, b->buf_s, b->len);
     b->buf = p;
-    b->cap = n;
+    b->cap = cap;
     return 0;
 }
 
@@ -166,22 +171,36 @@ static inline void w_zigzag(Ser *s, int64_t v)
     w_varint(s, t);
 }
 
-static inline int r_varint(const uint8_t **p, const uint8_t *pe, uint64_t *r)
+// Format 16 widened buffer lengths and view offsets, but not object IDs or
+// string lengths. Reject overflow in the last group before shifting.
+static inline int read_varint(const uint8_t **p, const uint8_t *pe,
+                              uint64_t *r, unsigned bits)
 {
-    int i, k;
+    const uint8_t *cur = *p;
+    uint64_t v = 0;
 
-    for (i = 0; i < 5; i++) {
-        if (*p+i == pe)
+    for (unsigned shift = 0; shift < bits && cur < pe; shift += 7) {
+        uint8_t byte = *cur++;
+        if (bits-shift < 7 && byte >= (1u << (bits-shift)))
             return -1;
-        if ((*p)[i] < 128)
-            goto ok;
+        v |= (uint64_t)(byte & 0x7f) << shift;
+        if (byte < 0x80) {
+            *p = cur;
+            *r = v;
+            return 0;
+        }
     }
     return -1;
-ok:
-    *r = 0;
-    for (k = 0; k <= i; k++, (*p)++)
-        *r |= (uint64_t)(**p & 127) << 7*k;
-    return 0;
+}
+
+static inline int r_varint(const uint8_t **p, const uint8_t *pe, uint64_t *r)
+{
+    return read_varint(p, pe, r, 32);
+}
+
+static inline int r_varint64(const uint8_t **p, const uint8_t *pe, uint64_t *r)
+{
+    return read_varint(p, pe, r, 64);
 }
 
 static inline int r_zigzag(const uint8_t **p, const uint8_t *pe, int64_t *r)
@@ -190,7 +209,7 @@ static inline int r_zigzag(const uint8_t **p, const uint8_t *pe, int64_t *r)
 
     if (r_varint(p, pe, &v))
         return -1;
-    *r = v&1 ? -(v/2)-1 : v/2;
+    *r = v&1 ? -(int64_t)(v/2)-1 : (int64_t)(v/2);
     return 0;
 }
 
@@ -203,14 +222,16 @@ static void ser_init0(Ser *s)
 static inline void ser_init(Ser *s)
 {
     ser_init0(s);
-    w(s, "\xFF\x0F", 2);
+    w_byte(s, MINI_RACER_WIRE_VERSION_TAG);
+    w_varint(s, MINI_RACER_WIRE_FORMAT_VERSION);
 }
 
 static void ser_init1(Ser *s, uint8_t c)
 {
     ser_init0(s);
     w_byte(s, c);
-    w(s, "\xFF\x0F", 2);
+    w_byte(s, MINI_RACER_WIRE_VERSION_TAG);
+    w_varint(s, MINI_RACER_WIRE_FORMAT_VERSION);
 }
 
 static void ser_reset(Ser *s)
@@ -297,6 +318,7 @@ static void ser_int(Ser *s, int64_t v)
 // |v| is the timestamp in milliseconds since the UNIX epoch
 static void ser_date(Ser *s, double v)
 {
+    s->next_id++;
     w_byte(s, 'D');
     if (isfinite(v)) {
         w(s, &v, sizeof(v));
@@ -332,6 +354,7 @@ static void ser_string16(Ser *s, const void *p, size_t n)
 // Uint8Array: ArrayBuffer header + data + typed array view descriptor
 static void ser_uint8array(Ser *s, const void *p, size_t n)
 {
+    s->next_id += 2;    // backing buffer and view
     w_byte(s, 'B');     // ArrayBuffer tag
     w_varint(s, n);     // byte length
     w(s, p, n);         // raw bytes
@@ -344,6 +367,7 @@ static void ser_uint8array(Ser *s, const void *p, size_t n)
 
 static void ser_object_begin(Ser *s)
 {
+    s->next_id++;
     w_byte(s, 'o');
 }
 
@@ -362,6 +386,7 @@ static void ser_object_ref(Ser *s, uint32_t id)
 
 static void ser_array_begin(Ser *s, uint32_t count)
 {
+    s->next_id++;
     w_byte(s, 'A');     // 'A'=dense, 'a'=sparse
     w_varint(s, count); // element count
 }
@@ -394,6 +419,10 @@ static int des1_num(const uint8_t **p, const uint8_t *pe, double *d)
 static int des1(char (*err)[64], const uint8_t **p, const uint8_t *pe,
                 void *arg, int depth)
 {
+    const uint8_t *buf_ptr = NULL;
+    uint64_t buf_len = 0;
+    bool has_buf = false;
+    bool is_rab = false;
     uint64_t s, t, u;
     uint8_t c;
     int64_t i;
@@ -419,9 +448,7 @@ again:
     case '^':
         if (r_varint(p, pe, &u))
             goto bad_varint;
-        des_object_ref(arg, u);
-        // object refs can (but need not be) followed by a typed array
-        // that is a view over the arraybufferview
+        // A new view can also refer to an already serialized buffer.
         goto typed_array;
     case '0':
         des_null(arg);
@@ -474,49 +501,89 @@ again:
         des_array_end(arg);
         break;
     case 'B': // arraybuffer
+    case 'C': // immutable arraybuffer
     case '~': // resizable arraybuffer (RAB)
-        if (r_varint(p, pe, &u))
+        if (r_varint64(p, pe, &u))
             goto bad_varint;
-        if (c == '~')
-            if (r_varint(p, pe, &t)) // maxByteLength, unused
+        if (c == '~') {
+            if (r_varint64(p, pe, &t)) // maxByteLength
                 goto bad_varint;
-        if (pe-*p < (int64_t)u)
+            if (u > t)
+                return bail(err, "bad arraybuffer");
+        }
+        if (u > (uint64_t)(size_t)(pe - *p))
             goto too_short;
-        des_arraybuffer(arg, *p, u);
-        *p += u;
-        // arraybuffers can (but need not be) followed by a typed array
-        // that is a view over the arraybufferview
-        // typed arrays aren't efficiently representable in ruby, and the
-        // concept of a memory view is wholly unrepresentable, so we
-        // simply skip over them; callers get just the arraybuffer
+        buf_ptr = *p;
+        buf_len = u;
+        has_buf = true;
+        is_rab = (c == '~');
+        *p += (size_t)u;
+        des_ref_next(arg); // backing buffer
     typed_array:
-        if (pe-*p < 2)
-            break;
-        if (**p != 'V')
-            break;
-        (*p)++;
-        c = *(*p)++;
-        // ? DataView
-        // B Uint8Array
-        // C Uint8ClampedArray
-        // D Uint32Array
-        // F Float64Array
-        // Q BigUint64Array
-        // W Uint16Array
-        // b Int8Array
-        // d Int32Array
-        // f Float32Array
-        // h Float16Array
-        // q BigInt64Array
-        // w Int16Array
-        if (!strchr("?BCDFQWbdfhqw", **p))
-            return bail(err, "bad typed array");
-        if (r_varint(p, pe, &t)) // byteOffset
-            goto bad_varint;
-        if (r_varint(p, pe, &t)) // byteLength
-            goto bad_varint;
-        if (r_varint(p, pe, &t)) // flags, only non-zero when backed by RAB
-            goto bad_varint;
+        {
+            const uint8_t *q = *p;
+            while (q < pe && *q == '\0')
+                q++;
+            if (q < pe && *q == 'V') {
+                uint64_t view_tag, view_offset, view_len, view_flags;
+                size_t elem_size;
+
+                *p = q + 1;
+                if (r_varint(p, pe, &view_tag))
+                    goto bad_varint;
+                switch (view_tag) {
+                case '?': // DataView
+                case 'B': // Uint8Array
+                case 'C': // Uint8ClampedArray
+                case 'b': // Int8Array
+                    elem_size = 1;
+                    break;
+                case 'W': // Uint16Array
+                case 'w': // Int16Array
+                case 'h': // Float16Array
+                    elem_size = 2;
+                    break;
+                case 'D': // Uint32Array
+                case 'd': // Int32Array
+                case 'f': // Float32Array
+                    elem_size = 4;
+                    break;
+                case 'Q': // BigUint64Array
+                case 'q': // BigInt64Array
+                case 'F': // Float64Array
+                    elem_size = 8;
+                    break;
+                default:
+                    return bail(err, "bad typed array");
+                }
+                if (r_varint64(p, pe, &view_offset)) // byteOffset
+                    goto bad_varint;
+                if (r_varint64(p, pe, &view_len)) // byteLength
+                    goto bad_varint;
+                if (r_varint(p, pe, &view_flags)) // flags, only non-zero when backed by RAB
+                    goto bad_varint;
+                if (view_offset % elem_size != 0 || view_len % elem_size != 0)
+                    return bail(err, "bad typed array");
+                if (view_offset > UINT64_MAX - view_len)
+                    return bail(err, "bad typed array");
+                if (has_buf) {
+                    bool is_length_tracking = (view_flags & 1u) != 0;
+                    bool is_backed_by_rab = (view_flags & 2u) != 0;
+                    if (view_offset > buf_len || view_len > buf_len - view_offset)
+                        return bail(err, "bad typed array");
+                    if ((is_length_tracking || is_backed_by_rab) && !is_rab)
+                        return bail(err, "bad typed array");
+                    if (is_rab && !is_backed_by_rab)
+                        return bail(err, "bad typed array");
+                }
+                // Views have distinct IDs, but Ruby gets the full backing string.
+                des_ref_next(arg);
+            }
+        }
+        if (has_buf)
+            des_arraybuffer(arg, buf_ptr, (size_t)buf_len);
+        else
+            des_object_ref(arg, u);
         break;
     case 'a': // sparse array
         // total element count; ignored because we drop sparse entries
@@ -529,10 +596,16 @@ again:
             c = **p;
             if (c == '@')
                 break;
-            if (c == 'I' && !s) {
+            // With pointer compression V8 writes indices >= 2^30 as doubles.
+            // As with small indices, keep the value but compact away the holes.
+            if ((c == 'I' || c == 'N') && !s) {
                 u++, (*p)++;
-                if (r_zigzag(p, pe, &i)) // array index, ignored
-                    goto bad_varint;
+                if (c == 'I') {
+                    if (r_zigzag(p, pe, &i))
+                        goto bad_varint;
+                } else if (des1_num(p, pe, &d)) {
+                    goto too_short;
+                }
                 if (des1(err, p, pe, arg, depth-1))
                     return -1;
             } else {
@@ -559,15 +632,16 @@ again:
     case 'D':
         if (des1_num(p, pe, &d))
             goto too_short;
+        des_ref_next(arg);
         des_date(arg, d);
         break;
-    case 'F': // primitive boolean
-    case 'x': // new Boolean(...)
-        des_bool(arg, 0);
-        break;
+    case 'F':
     case 'T': // primitive boolean
+    case 'x':
     case 'y': // new Boolean(...)
-        des_bool(arg, 1);
+        if (c == 'x' || c == 'y')
+            des_ref_next(arg);
+        des_bool(arg, c == 'T' || c == 'y');
         break;
     case 'I':
         if (r_zigzag(p, pe, &i))
@@ -578,9 +652,12 @@ again:
     case 'n': // new Number(...)
         if (des1_num(p, pe, &d))
             goto too_short;
+        if (c == 'n')
+            des_ref_next(arg);
         des_num(arg, d);
         break;
-    case 'Z':
+    case 'Z': // primitive bigint
+    case 'z': // Object(1n)
         if (r_varint(p, pe, &u))
             goto bad_varint;
         t = u & 1;
@@ -591,67 +668,52 @@ again:
         // its deserializer rejects it with DataCloneError
         if (t && !u)
             return bail(err, "negative zero bigint");
-        if (pe-*p < (int64_t)u)
+        if (u > (uint64_t)(size_t)(pe - *p))
             goto too_short;
-        des_bigint(arg, *p, u, 1-2*t);
-        *p += u;
+        if (c == 'z')
+            des_ref_next(arg);
+        des_bigint(arg, *p, (size_t)u, 1-2*(int)t);
+        *p += (size_t)u;
         break;
     case 'R': // RegExp, deserialized as string
+    case 's': // string object, decoded as primitive string
+        while (*p < pe && **p == '\0') // alignment padding for two-byte strings
+            (*p)++;
         if (*p >= pe)
             goto too_short;
-        switch (**p) {
-        default:
-            return bail(err, "bad regexp");
-        case '"':
-        case 'S':
-        case 'c':
-            break;
-        }
-        if (des1(err, p, pe, arg, depth-1)) // pattern
+        if (!strchr("\"Sc", **p))
+            return bail(err, c == 'R' ? "bad regexp" : "bad string object");
+        des_ref_next(arg);
+        if (des1(err, p, pe, arg, depth-1))
             return -1;
-        if (r_varint(p, pe, &t)) // flags; ignored
+        if (c == 'R' && r_varint(p, pe, &t)) // flags; ignored
             goto bad_varint;
         break;
-    case 's': // string object, decoded as primitive string
-        if (*p >= pe)
-            goto too_short;
-        switch (*(*p)++) {
-        case '"':
-            goto s_string8;
-        case 'S':
-            goto s_string;
-        case 'c':
-            goto s_string16;
-        }
-        return bail(err, "bad string object");
     case '"': // ascii/latin1
-    s_string8:
         if (r_varint(p, pe, &u))
             goto bad_varint;
-        if (pe-*p < (int64_t)u)
+        if (u > (uint64_t)(size_t)(pe - *p))
             goto too_short;
-        des_string8(arg, *p, u);
-        *p += u;
+        des_string8(arg, *p, (size_t)u);
+        *p += (size_t)u;
         break;
     case 'S': // utf8
-    s_string:
         if (r_varint(p, pe, &u))
             goto bad_varint;
-        if (pe-*p < (int64_t)u)
+        if (u > (uint64_t)(size_t)(pe - *p))
             goto too_short;
-        des_string(arg, (void *)*p, u);
-        *p += u;
+        des_string(arg, (const char *)*p, (size_t)u);
+        *p += (size_t)u;
         break;
     case 'c': // utf16-le
-    s_string16:
         if (r_varint(p, pe, &u))
             goto bad_varint;
-        if (pe-*p < (int64_t)u)
+        if (u > (uint64_t)(size_t)(pe - *p))
             goto too_short;
         if (u & 1)
             return bail(err, "bad utf16 string size");
-        des_string16(arg, *p, u);
-        *p += u;
+        des_string16(arg, *p, (size_t)u);
+        *p += (size_t)u;
         break;
     case 'o':
         des_object_begin(arg);
@@ -713,7 +775,6 @@ again:
         // longest error is /r[EFRSTU]m<string>c<any>s<string>[.]/ where
         // EFRSTU is one of {Eval,Reference,Range,Syntax,Type,URI}Error
         des_error_begin(arg);
-        des_object_begin(arg);
         if (*p >= pe)
             goto too_short;
         c = *(*p)++;
@@ -760,7 +821,6 @@ again:
     r_end:
         if (c != '.')
             return bail(err, "bad error object");
-        des_object_end(arg);
         des_error_end(arg);
         break;
     }
@@ -774,13 +834,14 @@ bad_varint:
 int des(char (*err)[64], const void *b, size_t n, void *arg)
 {
     const uint8_t *p, *pe;
+    uint64_t version;
 
     p = b, pe = p + n;
     if (n < 2)
         return bail(err, "input too short");
-    if (*p++ != 255)
+    if (*p++ != MINI_RACER_WIRE_VERSION_TAG)
         return bail(err, "bad header");
-    if (*p++ != 15)
+    if (r_varint(&p, pe, &version) || version != MINI_RACER_WIRE_FORMAT_VERSION)
         return bail(err, "bad version");
     while (p < pe)
         if (des1(err, &p, pe, arg, /*depth*/96))

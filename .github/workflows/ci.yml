@@ -2,11 +2,22 @@ name: Tests
 
 on:
   pull_request:
+  schedule:
+    - cron: '17 4 * * *' # Extended Stable
+    - cron: '23 5 * * 1' # Beta compatibility, never published
+  workflow_dispatch:
+    inputs:
+      operation:
+        type: choice
+        options: [verify, extended, beta, refresh-engines, publish]
+        default: verify
+
   push:
     branches:
       - main
 
-permissions: {}
+permissions:
+  contents: read
 
 jobs:
   lint:
@@ -24,6 +35,8 @@ jobs:
           bundler-cache: true
       - name: Lint
         run: bundle exec rake lint
+      - name: Test resolver and packaging without V8
+        run: bundle exec ruby -e 'Dir["tools/v8/test/*_test.rb"].sort.each { |f| require_relative f }'
 
   test-truffleruby:
     strategy:
@@ -61,98 +74,261 @@ jobs:
       - name: Smoke Test installed gem
         run: ruby test/smoke/minimal.rb
 
-  test-darwin:
-    strategy:
-      fail-fast: false
-      matrix:
-        os:
-          - "macos-15" # arm64
-          - "macos-15-intel"
-          - "macos-26" # arm64
-          - "macos-26-intel"
-        ruby:
-          - "ruby-3.3"
-          - "ruby-3.4"
-          - "ruby-4.0"
-
-    name: ${{ matrix.os }} - ${{ matrix.ruby }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
-
+  plan:
+    permissions:
+      contents: read
+      pull-requests: read
+    runs-on: ubuntu-24.04
+    outputs:
+      builds: ${{ steps.plan.outputs.builds }}
+      tests: ${{ steps.plan.outputs.tests }}
+      operation: ${{ steps.plan.outputs.operation }}
+      run: ${{ steps.plan.outputs.run }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
         with:
           persist-credentials: false
       - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1
         with:
-          ruby-version: ${{ matrix.ruby }}
-          bundler-cache: true
-      - name: Compile
-        run: bundle exec rake compile
-      - name: Test
-        run: bundle exec rake test
-      - name: Build & Install gem
+          ruby-version: '4.0'
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROMOTION: ${{ vars.MINI_RACER_PROMOTION }}
+          OP: ${{ inputs.operation || (github.event.schedule == '23 5 * * 1' && 'beta') || (github.event_name == 'schedule' && 'extended') || 'verify' }}
         run: |
-          bundle exec rake build
-          gem uninstall --all --force mini_racer
-          gem install pkg/*.gem
-      - name: Smoke Test installed gem
-        run: ruby test/smoke/minimal.rb
+          case "$OP" in
+            extended)
+              bin/v8 bump
+              git diff --quiet -- v8.lock && exit 0
+              if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+                pending=$(gh pr list --base main --head automation/v8 --json title --jq '.[0].title')
+                if [ "$pending" = "Update bundled V8 to $(jq -r .version v8.lock)" ]; then
+                  echo "::warning::V8 upgrade is awaiting review"
+                  exit 0
+                fi
+              fi
+              # Don't cold-build the same unpromotable update every day.
+              if [ "$PROMOTION" != enabled ]; then OP=verify; fi ;;
+            beta) bin/v8 beta ;;
+          esac
+          echo "operation=$OP" >> "$GITHUB_OUTPUT"
+          ruby tools/v8/matrix.rb "$OP" >> "$GITHUB_OUTPUT"
+          echo 'run=true' >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.plan.outputs.run == 'true'
+        with:
+          name: pin
+          path: v8.lock
 
-  test-linux:
+  engine:
+    needs: plan
+    if: needs.plan.outputs.run == 'true'
     strategy:
       fail-fast: false
       matrix:
-        ruby:
-          - "3.3"
-          - "3.4"
-          - "4.0"
-        runner:
-          - "ubuntu-24.04"
-          - "ubuntu-24.04-arm"
-        libc:
-          - "gnu"
-          - "musl"
-
-    name: linux-${{ matrix.runner }} - ruby-${{ matrix.ruby }} - ${{ matrix.libc }}
+        include: ${{ fromJSON(needs.plan.outputs.builds) }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 10
-
+    # Let the first cold build finish and populate the cache for later pushes.
+    # Locked downloads and promotion builds never wait on verification jobs.
+    concurrency:
+      group: engine-${{ github.ref }}-${{ matrix.platform }}-${{ matrix.cache_key || github.run_id }}
+      cancel-in-progress: false
+    timeout-minutes: 330
+    env:
+      PLATFORM: ${{ matrix.platform }}
     steps:
-      - name: Start container
-        id: container
-        run: |
-          case ${{ matrix.libc }} in
-            gnu)
-              echo 'ruby:${{ matrix.ruby }}'
-              ;;
-            musl)
-              echo 'ruby:${{ matrix.ruby }}-alpine'
-              ;;
-          esac > container_image
-          echo "image=$(cat container_image)" >> $GITHUB_OUTPUT
-          docker run --rm -d -v "${PWD}":"${PWD}" -w "${PWD}" -e VERBOSE_MINITEST=true $(cat container_image) /bin/sleep 64d | tee container_id
-          docker exec -w "${PWD}" $(cat container_id) uname -a
-          echo "container_id=$(cat container_id)" >> $GITHUB_OUTPUT
-      - name: Install Alpine system dependencies
-        if: ${{ matrix.libc == 'musl' }}
-        run: docker exec -w "${PWD}" ${{ steps.container.outputs.container_id }} apk add --no-cache build-base bash git tzdata
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
         with:
           persist-credentials: false
-      - name: Update Rubygems
-        run: docker exec -w "${PWD}" ${{ steps.container.outputs.container_id }} gem update --system
-      - name: Bundle
-        run: docker exec -w "${PWD}" ${{ steps.container.outputs.container_id }} bundle install
-      - name: Compile
-        run: docker exec -w "${PWD}" ${{ steps.container.outputs.container_id }} bundle exec rake compile
-      - name: Test
-        run: docker exec -w "${PWD}" ${{ steps.container.outputs.container_id }} bundle exec rake test
-      - name: Build & Install gem
+      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1
+        with:
+          ruby-version: '4.0'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: pin
+      - name: Download the checksum-locked release engine
+        if: matrix.locked
+        run: ruby -r ./tools/v8/engine -e 'e = V8Build::Engine.new(ENV.fetch("PLATFORM")); e.fetch(e.output)'
+      - name: Cache unpromoted engines for verification only
+        if: matrix.cache_key != ''
+        id: cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .v8-build/engines/${{ matrix.platform }}/
+          key: ${{ matrix.cache_key }}
+      - name: Verify cached engine identity and file checksums
+        if: steps.cache.outputs.cache-hit == 'true'
+        run: ruby -r ./tools/v8/engine -e 'e = V8Build::Engine.new(ENV.fetch("PLATFORM")); e.verify!(e.output)'
+      - name: Build upstream V8 and bridge in one GN graph
+        if: "!matrix.locked && steps.cache.outputs.cache-hit != 'true'"
+        env:
+          MINI_RACER_MUSL_SYSROOT: ${{ runner.temp }}/sysroot
         run: |
-          docker exec -w "${PWD}" ${{ steps.container.outputs.container_id }} bundle exec rake build
-          docker exec -w "${PWD}" ${{ steps.container.outputs.container_id }} gem uninstall --all --force mini_racer
-          docker exec -w "${PWD}" ${{ steps.container.outputs.container_id }} gem install pkg/*.gem
-      - name: Smoke Test installed gem
-        run: docker exec -w "${PWD}" ${{ steps.container.outputs.container_id }} ruby test/smoke/minimal.rb
+          df -h .
+          if [[ "$PLATFORM" == *-musl ]]; then
+            tools/v8/musl/sysroot "$PLATFORM" "$MINI_RACER_MUSL_SYSROOT"
+          fi
+          time ruby tools/v8/build.rb "$PLATFORM"
+          du -sh .v8-build/*
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: engine-${{ matrix.platform }}
+          path: .v8-build/engines/${{ matrix.platform }}/
+          include-hidden-files: true
+          if-no-files-found: error
+
+  native:
+    needs: [plan, engine]
+    if: "!cancelled() && needs.plan.outputs.run == 'true'"
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.builds) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      RCD_PLATFORM: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          persist-credentials: false
+      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1
+        with:
+          ruby-version: '4.0'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: pin
+      - name: Cross-compile only the Ruby C adapters
+        run: |
+          gem install rake-compiler-dock -v 1.12.0 --no-document
+          rake-compiler-dock bash -ec "RCD_PLATFORM=$RCD_PLATFORM rake -f tools/v8/adapters.rake cross compile"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: engine-${{ matrix.platform }}
+          path: tmp/${{ matrix.platform }}/stage/lib/mini_racer/engine
+      - run: ruby tools/v8/package.rb "$RCD_PLATFORM" "tmp/$RCD_PLATFORM/stage/lib/mini_racer"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: gem-${{ matrix.platform }}
+          path: pkg/*.gem
+          if-no-files-found: error
+          compression-level: 0
+
+  source:
+    needs: [plan, engine]
+    if: needs.plan.outputs.operation != 'beta'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          persist-credentials: false
+      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1
+        with:
+          ruby-version: '4.0'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: pin
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: engine-*
+          path: built
+      - name: Check all six engines and install the source gem offline
+        run: |
+          ruby tools/v8/lock.rb built
+          gem build mini_racer.gemspec
+          MINI_RACER_ENGINE_DIR="$PWD/built/engine-x86_64-linux-gnu" gem install --local --no-document ./*.gem
+          ruby test/smoke/minimal.rb
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: gem-ruby
+          path: '*.gem'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: digests
+          path: engines.lock
+
+  installed:
+    needs: [plan, native]
+    if: "!cancelled() && needs.plan.outputs.run == 'true'"
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.tests) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      EXPECTED_PLATFORM: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: gem-${{ matrix.platform }}
+          path: pkg
+      - if: runner.os == 'macOS'
+        uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1
+        with:
+          ruby-version: ${{ matrix.ruby }}
+      - if: runner.os == 'macOS'
+        run: tools/v8/test-installed
+      - if: runner.os == 'Linux'
+        env:
+          IMAGE: ruby:${{ matrix.ruby }}-${{ endsWith(matrix.platform, '-musl') && 'alpine' || 'slim' }}
+        run: |
+          docker run --rm --network none -e EXPECTED_PLATFORM -v "$PWD:/repo:ro" "$IMAGE" sh -ec 'gem install --no-document --local /repo/pkg/*.gem && ruby /repo/test/smoke/minimal.rb'
+          docker run --rm -e EXPECTED_PLATFORM -v "$PWD:/repo:ro" -w /repo "$IMAGE" tools/v8/test-installed
+
+  update:
+    needs: [plan, lint, test-truffleruby, engine, native, installed, source]
+    if: >-
+      vars.MINI_RACER_PROMOTION == 'enabled' && github.ref == 'refs/heads/main' &&
+      (needs.plan.outputs.operation == 'extended' || needs.plan.outputs.operation == 'refresh-engines')
+    environment: engines
+    concurrency: promote-engines
+    permissions:
+      contents: write
+      pull-requests: write
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1
+        with:
+          ruby-version: '4.0'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: pin
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: engine-*
+          path: built
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: tools/v8/promote-engines
+
+  publish:
+    needs: [plan, lint, test-truffleruby, engine, native, installed, source]
+    if: >-
+      vars.MINI_RACER_PROMOTION == 'enabled' && github.event_name == 'workflow_dispatch' &&
+      startsWith(github.ref, 'refs/tags/v') && needs.plan.outputs.operation == 'publish'
+    environment: rubygems
+    concurrency: publish-gems
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          persist-credentials: false
+      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1
+        with:
+          ruby-version: '4.0'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: gem-*
+          merge-multiple: true
+          path: pkg
+      - uses: rubygems/configure-rubygems-credentials@c6ca7f4bac0e29c9bde8eeae0a0a986b27efa05f # v2.2.0
+      - run: ruby tools/v8/publish.rb

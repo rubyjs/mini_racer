@@ -1,0 +1,4 @@
+{
+  global: mini_racer_v8_get_api;
+  local: *;
+};
