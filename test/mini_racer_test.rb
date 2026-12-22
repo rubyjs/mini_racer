@@ -364,6 +364,38 @@ class MiniRacerTest < Minitest::Test
                     "Timeout.timeout never interrupted a MiniRacer call"
   end
 
+  def test_interrupt_is_raised_while_decoding_the_first_string
+    skip "Interrupt behavior is CRuby-specific" unless RUBY_ENGINE == "ruby"
+
+    # Ruby loads encodings and converters on first use. An interrupt landing in
+    # that load used to get lost or abort the process, so decode each kind of
+    # string for the first time with an interrupt pending.
+    %w[abc é 你].each { |string| assert_ruby_script(<<~RUBY) }
+        class Interrupted < StandardError; end
+
+        context = MiniRacer::Context.new
+        main = Thread.current
+        started = Queue.new
+        Thread.new do
+          started.pop
+          # Hold the GVL until V8 has replied, so that the main thread wakes up
+          # with the reply and the interrupt.
+          deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 0.05
+          nil while Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
+          main.raise(Interrupted)
+        end
+
+        begin
+          started << true
+          context.eval("'#{string}'")
+          sleep 1 # an interrupt that came late is raised here
+          raise "the interrupt was lost"
+        rescue Interrupted
+        end
+        raise "bad string" unless context.eval("'#{string}'") == "#{string}"
+      RUBY
+  end
+
   def test_ruby_timeout_during_nested_callback_does_not_poison_context
     skip "Signal/UBF behavior is CRuby-specific" unless RUBY_ENGINE == "ruby"
 

@@ -191,6 +191,9 @@ static VALUE date_time_class;
 static VALUE binary_class;
 static VALUE js_function_class;
 
+static rb_encoding *latin1_encoding;  // see load_encodings
+static rb_encoding *utf16le_encoding; // see load_encodings
+
 static pthread_mutex_t flags_mtx = PTHREAD_MUTEX_INITIALIZER;
 static Buf flags; // protected by |flags_mtx|
 
@@ -409,9 +412,22 @@ static VALUE str_encode_bang(VALUE v)
     return rb_funcall(v, rb_intern("encode!"), 1, rb_str_new_cstr("UTF-8"));
 }
 
+// Ruby loads encodings and converters on first use, inside whatever call needs
+// them. An interrupt (Timeout, Thread#raise) landing in that load gets lost and
+// can abort the process with a "cfp consistency error". Load the ones needed by
+// des_string8 and des_string16 up front, with interrupts deferred.
+static VALUE load_encodings(RB_BLOCK_CALL_FUNC_ARGLIST(yielded, data))
+{
+    latin1_encoding = rb_enc_find("ISO-8859-1");
+    utf16le_encoding = rb_enc_find("UTF-16LE");
+    // non-ASCII because Ruby skips the converter for plain ASCII strings
+    str_encode_bang(rb_enc_str_new("\xE9", 1, latin1_encoding));
+    str_encode_bang(rb_enc_str_new("\xE9\0", 2, utf16le_encoding));
+    return Qnil;
+}
+
 static void des_string8(void *arg, const uint8_t *s, size_t n)
 {
-    rb_encoding *e;
     DesCtx *c;
     VALUE v;
 
@@ -419,12 +435,7 @@ static void des_string8(void *arg, const uint8_t *s, size_t n)
     if (*c->err)
         return;
     if (c->transcode_latin1) {
-        e = rb_enc_find("ISO-8859-1"); // TODO cache?
-        if (!e) {
-            snprintf(c->err, sizeof(c->err), "no ISO-8859-1 encoding");
-            return;
-        }
-        v = rb_enc_str_new((char *)s, n, e);
+        v = rb_enc_str_new((char *)s, n, latin1_encoding);
         v = str_encode_bang(v); // cannot fail
     } else {
         v = rb_enc_str_new((char *)s, n, rb_ascii8bit_encoding());
@@ -441,7 +452,6 @@ static VALUE keep_utf16(VALUE str, VALUE error)
 // des_string16: |n| is in bytes, not code points
 static void des_string16(void *arg, const void *s, size_t n)
 {
-    rb_encoding *e;
     VALUE v;
     DesCtx *c;
 
@@ -451,12 +461,7 @@ static void des_string16(void *arg, const void *s, size_t n)
     // TODO(bnoordhuis) replace this hack with something more principled
     if (n == sizeof(js_function_marker) && !memcmp(js_function_marker, s, n))
         return put(c, rb_funcall(js_function_class, rb_intern("new"), 0));
-    e = rb_enc_find("UTF-16LE"); // TODO cache?
-    if (!e) {
-        snprintf(c->err, sizeof(c->err), "no UTF16-LE encoding");
-        return;
-    }
-    v = rb_enc_str_new((char *)s, n, e);
+    v = rb_enc_str_new((char *)s, n, utf16le_encoding);
     // JS strings can contain unmatched or illegal surrogate pairs
     // that Ruby won't decode; return the string as-is in that case
     put(c, rb_rescue2(str_encode_bang, v, keep_utf16, v, rb_eEncodingError, (VALUE)0));
@@ -2542,7 +2547,12 @@ void Init_mini_racer_extension(void);
 MINI_RACER_ENGINE_EXPORT
 void Init_mini_racer_extension(void)
 {
-    VALUE c, m;
+    VALUE c, m, mask;
+
+    mask = rb_hash_new();
+    rb_hash_aset(mask, rb_cObject, rb_id2sym(rb_intern("never")));
+    rb_block_call(rb_cThread, rb_intern("handle_interrupt"), 1, &mask,
+                  load_encodings, Qnil);
 
     m = rb_define_module("MiniRacer");
     rb_define_private_method(rb_singleton_class(m), "__load_engine", mini_racer_load_engine, 3);
