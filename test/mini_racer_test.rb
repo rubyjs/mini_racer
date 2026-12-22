@@ -2245,6 +2245,160 @@ class MiniRacerTest < Minitest::Test
     assert_equal 4, stdout.lines.grep(/\Aok 1\n\z/).length
   end
 
+  def test_snapshot_with_throwing_intl_getter_can_be_warmed_up
+    if RUBY_ENGINE == "truffleruby"
+      skip "C extension is not used on TruffleRuby"
+    end
+
+    snapshot = MiniRacer::Snapshot.new(<<~JS)
+      Object.defineProperty(globalThis, "Intl", { get() { throw new Error("boom") } })
+    JS
+    snapshot.warmup!("1")
+    context = MiniRacer::Context.new(snapshot: snapshot)
+    assert_equal 2, context.eval("1 + 1")
+  end
+
+  def test_snapshot_rejects_freezing_objects_that_v8_adds_to
+    if RUBY_ENGINE == "truffleruby"
+      skip "C extension is not used on TruffleRuby"
+    end
+
+    stdout, stderr, status = run_ruby_script(<<~'RUBY', timeout: 20)
+      [
+        "Object.preventExtensions(globalThis)",
+        "Object.freeze(globalThis)",
+        "Object.freeze(Error)",
+        "Object.freeze(Iterator)",
+        "Object.freeze(Iterator.prototype)",
+        "Object.defineProperty(Error, 'stackTraceLimit', { value: 50 })",
+        "Object.defineProperty(globalThis, 'Intl', { configurable: false })"
+      ].each do |source|
+        begin
+          snapshot = MiniRacer::Snapshot.new(source)
+          MiniRacer::Context.new(snapshot: snapshot)
+          puts "#{source}: accepted"
+        rescue MiniRacer::SnapshotError => e
+          puts e.message
+        end
+      end
+    RUBY
+
+    assert status.is_a?(Process::Status) && status.success?, <<~MSG
+      creating a context from a snapshot aborted
+      stdout:
+      #{stdout}
+      stderr:
+      #{stderr}
+    MSG
+    assert_equal <<~TEXT, stdout
+      Making globalThis non-extensible is not supported in Snapshot.new scripts
+      Making globalThis non-extensible is not supported in Snapshot.new scripts
+      Making Error non-extensible is not supported in Snapshot.new scripts
+      Making Iterator non-extensible is not supported in Snapshot.new scripts
+      Making Iterator.prototype non-extensible is not supported in Snapshot.new scripts
+      Making Error.stackTraceLimit non-configurable is not supported in Snapshot.new scripts
+      Making globalThis.Intl non-configurable is not supported in Snapshot.new scripts
+    TEXT
+  end
+
+  def test_snapshot_keeps_properties_that_v8_also_adds
+    if RUBY_ENGINE == "truffleruby"
+      skip "C extension is not used on TruffleRuby"
+    end
+
+    stdout, stderr, status = run_ruby_script(<<~'RUBY', timeout: 20)
+      snapshot = MiniRacer::Snapshot.new(<<~JS)
+        Error.stackTraceLimit = 50;
+        for (const name of ["concat", "zip", "zipKeyed"]) Iterator[name] = () => name;
+        for (const name of ["join", "includes"]) Iterator.prototype[name] = () => name;
+        // putting them back must not be affected by this
+        Object.defineProperty(Object.prototype, "get", { value: () => 1 });
+      JS
+      check = "[Error.stackTraceLimit, Iterator.concat(), Iterator.zip(), Iterator.zipKeyed(), " \
+        "[].values().join(), [].values().includes()].join()"
+      puts MiniRacer::Context.new(snapshot: snapshot).eval(check)
+      loaded = MiniRacer::Snapshot.load(snapshot.dump)
+      puts MiniRacer::Context.new(snapshot: loaded).eval(check)
+      loaded.warmup!("if (#{check} !== '50,concat,zip,zipKeyed,join,includes') throw new Error(#{check})")
+      puts MiniRacer::Context.new(snapshot: loaded).eval(check)
+    RUBY
+
+    assert status.is_a?(Process::Status) && status.success?, <<~MSG
+      creating a context from a snapshot aborted
+      stdout:
+      #{stdout}
+      stderr:
+      #{stderr}
+    MSG
+    assert_equal "50,concat,zip,zipKeyed,join,includes\n" * 3, stdout
+  end
+
+  def test_context_can_release_properties_kept_from_snapshot
+    if RUBY_ENGINE == "truffleruby"
+      skip "C extension is not used on TruffleRuby"
+    end
+
+    snapshot = MiniRacer::Snapshot.new("Iterator.concat = () => 1")
+    context = MiniRacer::Context.new(snapshot: snapshot)
+    context.eval(
+      "var ref = new WeakRef(Iterator.concat); delete Iterator.concat"
+    )
+    context.low_memory_notification
+    assert context.eval("ref.deref() === undefined")
+  end
+
+  # V8 adds some built-ins to each context it creates from a snapshot, and aborts
+  # the process if it can't. If this fails after a V8 upgrade, update the list in
+  # snapshot_guard_source to match.
+  def test_snapshot_guard_covers_what_v8_adds
+    if RUBY_ENGINE == "truffleruby"
+      skip "C extension is not used on TruffleRuby"
+    end
+
+    stdout, stderr, status = run_ruby_script(<<~'RUBY', timeout: 20)
+      snapshot = MiniRacer::Snapshot.new(<<~JS)
+        const guarded = [Error, Iterator, Iterator.prototype];
+        const names = () => guarded.map((object) => Reflect.ownKeys(object).map(String));
+        const before = names();
+        // V8 must not need to add anything to the other built-ins, including the
+        // prototypes that can only be reached from these values
+        const hidden = [
+          [].values(), "".matchAll(/a/g), ""[Symbol.iterator](), new Map().values(), new Set().values(),
+          [].values().map(String), Iterator.from({ next() {} }),
+          async () => {}, (function* () {})(), (async function* () {})()
+        ];
+        const seen = new Set([globalThis, ...guarded]);
+        const freezeAll = (object) => {
+          const found = [Object.getPrototypeOf(object)];
+          for (const key of Reflect.ownKeys(object)) {
+            const { value, get, set } = Object.getOwnPropertyDescriptor(object, key);
+            found.push(value, get, set);
+          }
+          for (const next of found) {
+            if (Object(next) !== next || seen.has(next)) continue;
+            seen.add(next);
+            freezeAll(next);
+            Object.freeze(next);
+          }
+        };
+        [...seen, hidden].forEach(freezeAll);
+      JS
+      context = MiniRacer::Context.new(snapshot: snapshot)
+      added = context.eval("names().map((list, i) => list.filter((name) => !before[i].includes(name)))")
+      p added.map(&:sort)
+    RUBY
+
+    assert status.is_a?(Process::Status) && status.success?, <<~MSG
+      creating a context from a snapshot with frozen built-ins aborted
+      stdout:
+      #{stdout}
+      stderr:
+      #{stderr}
+    MSG
+    expected = [%w[stackTraceLimit], %w[concat zip zipKeyed], %w[includes join]]
+    assert_equal "#{expected.inspect}\n", stdout
+  end
+
   def test_snapshot_intl_descriptor_without_getter_is_snapshot_safe
     if RUBY_ENGINE == "truffleruby"
       skip "C extension is not used on TruffleRuby"

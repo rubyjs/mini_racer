@@ -766,6 +766,28 @@ void v8_gc_callback(v8::Isolate*, v8::GCType, v8::GCCallbackFlags, void *data)
     }
 }
 
+// Context embedder data slot for the function that new_context() calls. Slot 0 has
+// a special meaning for V8's debugger.
+constexpr int kSnapshotRestoreSlot = 1;
+
+// Creates a context. If it comes from a snapshot whose script defined properties
+// that V8 adds itself, puts back the script's version (see snapshot_guard_source).
+v8::Local<v8::Context> new_context(v8::Isolate *isolate)
+{
+    auto context = v8::Context::New(isolate);
+    if (context->GetNumberOfEmbedderDataFields() > kSnapshotRestoreSlot) {
+        // The caller's scope can last as long as the context.
+        v8::HandleScope handle_scope(isolate);
+        auto undefined = v8::Undefined(isolate);
+        auto restore = context->GetEmbedderDataV2(kSnapshotRestoreSlot).As<v8::Function>();
+        // Can't throw: V8 adds these properties as configurable ones.
+        (void)restore->Call(context, undefined, 0, nullptr);
+        // Let go of it, because it keeps the script's versions alive.
+        context->SetEmbedderDataV2(kSnapshotRestoreSlot, undefined);
+    }
+    return context;
+}
+
 extern "C" State *v8_thread_init(Context *c, const uint8_t *snapshot_buf,
                                  size_t snapshot_len, int64_t max_memory,
                                  int verbose_exceptions)
@@ -801,7 +823,7 @@ extern "C" State *v8_thread_init(Context *c, const uint8_t *snapshot_buf,
         v8::Isolate::Scope isolate_scope(st.isolate);
         v8::HandleScope handle_scope(st.isolate);
         st.safe_context = v8::Context::New(st.isolate);
-        st.context = v8::Context::New(st.isolate);
+        st.context = new_context(st.isolate);
         v8::Context::Scope context_scope(st.context);
         {
             v8::Context::Scope safe_context_scope(st.safe_context);
@@ -1461,46 +1483,152 @@ extern "C" int v8_snapshot_validate(const uint8_t *data, size_t n,
 #undef SNAPSHOT_INVALID
 }
 
-// Keep all guard state in a JavaScript closure. The setup script returns a
-// query function to C++; do not install a native callback or External global,
-// because a retained property descriptor would otherwise make CreateBlob fail
-// with "Unknown external reference".
-static const char snapshot_intl_setup_source[] = R"js(
+// Stops Snapshot.new from making a snapshot that aborts the process, either right
+// away or when a context is created from it. Runs before the snapshot script and
+// returns a function to call after it. That function returns a string if the script
+// did something unsupported, or a function for new_context() to call if needed.
+//
+// Keep all guard state in a JavaScript closure. Do not install a native callback
+// or External global, because a retained property descriptor would otherwise make
+// CreateBlob() fail with "Unknown external reference".
+static const char snapshot_guard_source[] = R"js(
 ;(function() {
-    const original = globalThis.Intl
+    // Look these up now, before the snapshot script can replace them. Code that
+    // runs after the script must not call or look up anything else, and must not
+    // read inherited properties: the script may have changed Object.prototype.
+    const global = globalThis
+    const {
+        defineProperty, getOwnPropertyDescriptor, hasOwn, isExtensible, setPrototypeOf
+    } = Object
+    const { deleteProperty } = Reflect
+    const unsupported = " is not supported in Snapshot.new scripts"
+
+    // CreateBlob() aborts if the script created Intl objects, so swap
+    // globalThis.Intl for an accessor that records any use.
+    const original = Intl
     let used = false
-    const getter = function() {
+    const get = function() {
         used = true
         return original
     }
-    const setter = function(value) {
+    const set = function() {
         used = true
     }
-    if (!original) {
-        const query = function() { return used }
-        query.getter = getter
-        return query
+    defineProperty(global, "Intl", { configurable: true, enumerable: false, get, set })
+
+    // V8 adds these properties, and some globals, to each context it creates from
+    // a snapshot. It aborts if one already exists or its object isn't extensible.
+    // So take out the ones the script defined, and let new contexts restore them.
+    const added = [
+        [Error, "Error", "stackTraceLimit"],
+        [Iterator, "Iterator", "concat"],
+        [Iterator, "Iterator", "zip"],
+        [Iterator, "Iterator", "zipKeyed"],
+        [Iterator.prototype, "Iterator.prototype", "join"],
+        [Iterator.prototype, "Iterator.prototype", "includes"]
+    ].map(([object, name, key]) => ({ object, name, key, descriptor: undefined }))
+    const restore = function() {
+        for (let i = 0; i < added.length; i++) {
+            const { object, key, descriptor } = added[i]
+            if (descriptor) defineProperty(object, key, descriptor)
+        }
     }
-    Object.defineProperty(globalThis, "Intl", {
-        configurable: true,
-        enumerable: false,
-        get: getter,
-        set: setter
-    })
-    const query = function() { return used }
-    query.getter = getter
-    return query
+
+    return function() {
+        if (used) return "Intl" + unsupported
+        if (!isExtensible(global)) return "Making globalThis non-extensible" + unsupported
+        let result
+        for (let i = 0; i < added.length; i++) {
+            const entry = added[i]
+            const { object, name, key } = entry
+            if (!isExtensible(object)) return "Making " + name + " non-extensible" + unsupported
+            const descriptor = getOwnPropertyDescriptor(object, key)
+            if (!descriptor) continue
+            if (!deleteProperty(object, key)) {
+                return "Making " + name + "." + key + " non-configurable" + unsupported
+            }
+            entry.descriptor = setPrototypeOf(descriptor, null)
+            result = restore
+        }
+        // Only replace our accessor. If the script deliberately replaced
+        // or deleted Intl, leave that change in the snapshot.
+        const current = getOwnPropertyDescriptor(global, "Intl")
+        if (current && hasOwn(current, "get") && current.get === get) {
+            if (!current.configurable) return "Making globalThis.Intl non-configurable" + unsupported
+            defineProperty(global, "Intl", {
+                __proto__: null,
+                configurable: true,
+                enumerable: false,
+                value: original,
+                writable: true
+            })
+        }
+        return result
+    }
 })()
 )js";
 
-static const char snapshot_intl_error[] =
-    "Intl is not supported in Snapshot.new scripts";
+// returns the function to call after the snapshot script
+v8::MaybeLocal<v8::Function> install_snapshot_guard(v8::Isolate *isolate,
+                                                    v8::Local<v8::Context> context)
+{
+    auto source = v8::String::NewFromUtf8Literal(isolate, snapshot_guard_source);
+    v8::Local<v8::Script> script;
+    v8::Local<v8::Value> finish;
+    if (!v8::Script::Compile(context, source).ToLocal(&script) ||
+        !script->Run(context).ToLocal(&finish) ||
+        !finish->IsFunction()) {
+        return {};
+    }
+    return finish.As<v8::Function>();
+}
+
+// Returns NO_ERROR, or the cause if the script fails. |errbuf| then holds the
+// cause byte and "message\nfile:line:column".
+int run_snapshot_script(v8::Isolate *isolate, v8::Local<v8::Context> context,
+                        v8::TryCatch *try_catch, v8::Local<v8::String> filename,
+                        const v8::String::Utf8Value& code,
+                        std::vector<char> *errbuf)
+{
+    int cause = INTERNAL_ERROR;
+    auto type = v8::NewStringType::kNormal;
+    v8::Local<v8::String> source;
+    if (v8::String::NewFromUtf8(isolate, *code, type, code.length()).ToLocal(&source)) {
+        cause = PARSE_ERROR;
+        v8::ScriptOrigin origin(filename);
+        v8::Local<v8::Script> script;
+        if (v8::Script::Compile(context, source, &origin).ToLocal(&script)) {
+            cause = RUNTIME_ERROR;
+            if (!script->Run(context).IsEmpty()) return NO_ERROR;
+        }
+    }
+    auto message = try_catch->Message();
+    if (!message.IsEmpty()) {
+        v8::String::Utf8Value s(isolate, message->Get());
+        v8::String::Utf8Value name(isolate, message->GetScriptResourceName());
+        if (*s && *name) {
+            set_error_message(*errbuf, cause, s);
+            append_literal(*errbuf, "\n");
+            append_utf8(*errbuf, name);
+            auto line = message->GetLineNumber(context).FromMaybe(0);
+            auto column = message->GetStartColumn(context).FromMaybe(0);
+            append_format(*errbuf, ":%d:%d", line, column);
+            return cause;
+        }
+    }
+    set_error_message(*errbuf, cause, "unexpected failure");
+    return cause;
+}
 
 int snapshot(bool is_warmup, bool verbose_exceptions,
              const v8::String::Utf8Value& code,
              v8::StartupData blob, v8::StartupData *result,
              std::vector<char> *errbuf)
 {
+    auto fail = [errbuf](int cause, const char *message) {
+        set_error_message(*errbuf, cause, message);
+        return cause;
+    };
     std::unique_ptr<v8::ArrayBuffer::Allocator> allocator(
         v8::ArrayBuffer::Allocator::NewDefaultAllocator());
     v8::Isolate::CreateParams params;
@@ -1521,7 +1649,6 @@ int snapshot(bool is_warmup, bool verbose_exceptions,
     auto mode = is_warmup
         ? v8::SnapshotCreator::FunctionCodeHandling::kKeep
         : v8::SnapshotCreator::FunctionCodeHandling::kClear;
-    int cause = INTERNAL_ERROR;
     {
         // Keep script-created values out of the scope that is alive when
         // CreateBlob() runs. V8's own warmup implementation uses separate
@@ -1532,174 +1659,74 @@ int snapshot(bool is_warmup, bool verbose_exceptions,
         auto filename = is_warmup
             ? v8::String::NewFromUtf8Literal(isolate, "<warmup>")
             : v8::String::NewFromUtf8Literal(isolate, "<snapshot>");
-        auto context = v8::Context::New(isolate);
+        auto context = new_context(isolate);
         v8::Context::Scope context_scope(context);
-        auto intl_key = v8::String::NewFromUtf8Literal(isolate, "Intl");
-        v8::Local<v8::Value> intl_original;
-        v8::Local<v8::Function> intl_state_fn;
-        v8::Local<v8::Function> intl_guard_getter;
-        bool intl_guarded = false;
-        if (!context->Global()->Get(context, intl_key).ToLocal(&intl_original)) {
-            set_error_message(*errbuf, INTERNAL_ERROR,
-                              "failed to inspect snapshot Intl");
-            return INTERNAL_ERROR;
+        // Warmup doesn't need the guard because its context isn't kept.
+        v8::Local<v8::Function> finish_guard;
+        if (!is_warmup &&
+            !install_snapshot_guard(isolate, context).ToLocal(&finish_guard)) {
+            return fail(INTERNAL_ERROR, "failed to initialize snapshot guard");
         }
-        if (!is_warmup && intl_original->IsObject()) {
-            auto intl_setup_source = v8::String::NewFromUtf8Literal(
-                isolate, snapshot_intl_setup_source);
-            v8::Local<v8::Script> intl_setup_script;
-            v8::Local<v8::Value> intl_state;
-            if (!v8::Script::Compile(context, intl_setup_source)
-                     .ToLocal(&intl_setup_script) ||
-                !intl_setup_script->Run(context).ToLocal(&intl_state) ||
-                !intl_state->IsFunction()) {
-                set_error_message(*errbuf, INTERNAL_ERROR,
-                                  "failed to initialize snapshot Intl guard");
-                return INTERNAL_ERROR;
-            }
-            intl_state_fn = intl_state.As<v8::Function>();
-            v8::Local<v8::Value> getter;
-            auto getter_key =
-                v8::String::NewFromUtf8Literal(isolate, "getter");
-            if (!intl_state_fn->Get(context, getter_key).ToLocal(&getter) ||
-                !getter->IsFunction()) {
-                set_error_message(*errbuf, INTERNAL_ERROR,
-                                  "failed to initialize snapshot Intl guard");
-                return INTERNAL_ERROR;
-            }
-            intl_guard_getter = getter.As<v8::Function>();
-            intl_guarded = true;
-        }
-        v8::Local<v8::String> source;
-        auto type = v8::NewStringType::kNormal;
-        if (!v8::String::NewFromUtf8(isolate, *code, type, code.length()).ToLocal(&source)) {
-            v8::String::Utf8Value s(isolate, try_catch.Exception());
-            if (!set_error_message(*errbuf, cause, s))
-                set_error_message(*errbuf, cause, "unexpected failure");
-            return cause;
-        }
-        v8::ScriptOrigin origin(filename);
-        v8::Local<v8::Script> script;
-        cause = PARSE_ERROR;
-        if (!v8::Script::Compile(context, source, &origin).ToLocal(&script)) {
-            auto m = try_catch.Message();
-            if (m.IsEmpty()) {
-                set_error_message(*errbuf, cause, "unexpected failure");
-                return cause;
-            }
-            v8::String::Utf8Value s(isolate, m->Get());
-            v8::String::Utf8Value name(isolate, m->GetScriptResourceName());
-            auto line = m->GetLineNumber(context).FromMaybe(0);
-            auto column = m->GetStartColumn(context).FromMaybe(0);
-            if (*s && *name) {
-                errbuf->clear();
-                errbuf->push_back(static_cast<char>(cause));
-                append_utf8(*errbuf, s);
-                append_literal(*errbuf, "\n");
-                append_utf8(*errbuf, name);
-                append_format(*errbuf, ":%d:%d", line, column);
-            } else {
-                set_error_message(*errbuf, cause, "unexpected failure");
-            }
-            return cause;
-        }
-        cause = RUNTIME_ERROR;
-        if (script->Run(context).IsEmpty()) {
-            auto m = try_catch.Message();
-            if (m.IsEmpty()) {
-                set_error_message(*errbuf, cause, "unexpected failure");
-                return cause;
-            }
-            v8::String::Utf8Value s(isolate, m->Get());
-            v8::String::Utf8Value name(isolate, m->GetScriptResourceName());
-            auto line = m->GetLineNumber(context).FromMaybe(0);
-            auto column = m->GetStartColumn(context).FromMaybe(0);
-            if (*s && *name) {
-                errbuf->clear();
-                errbuf->push_back(static_cast<char>(cause));
-                append_utf8(*errbuf, s);
-                append_literal(*errbuf, "\n");
-                append_utf8(*errbuf, name);
-                append_format(*errbuf, ":%d:%d", line, column);
-            } else {
-                set_error_message(*errbuf, cause, "unexpected failure");
-            }
-            return cause;
-        }
-        if (intl_guarded) {
-            v8::Local<v8::Value> used;
+        int cause = run_snapshot_script(isolate, context, &try_catch, filename,
+                                        code, errbuf);
+        if (cause) return cause;
+        if (!is_warmup) {
             auto recv = v8::Undefined(isolate);
-            if (!intl_state_fn->Call(context, recv, 0, nullptr)
-                     .ToLocal(&used)) {
-                set_error_message(*errbuf, INTERNAL_ERROR,
-                                  "failed to inspect snapshot Intl guard");
-                return INTERNAL_ERROR;
-            }
-            if (used->IsTrue()) {
-                set_error_message(*errbuf, RUNTIME_ERROR, snapshot_intl_error);
-                return RUNTIME_ERROR;
-            }
+            v8::Local<v8::Value> outcome;
+            if (!finish_guard->Call(context, recv, 0, nullptr).ToLocal(&outcome))
+                return fail(INTERNAL_ERROR, "failed to finish snapshot guard");
+            if (outcome->IsString())
+                return fail(RUNTIME_ERROR, *v8::String::Utf8Value(isolate, outcome));
+            if (outcome->IsFunction())
+                context->SetEmbedderDataV2(kSnapshotRestoreSlot, outcome);
+            snapshot_creator.SetDefaultContext(context);
         }
-        if (intl_guarded) {
-            // Only replace our accessor. If the script deliberately replaced
-            // or deleted Intl, leave that change in the snapshot.
-            v8::Local<v8::Value> descriptor;
-            if (!context->Global()
-                     ->GetOwnPropertyDescriptor(context, intl_key)
-                     .ToLocal(&descriptor)) {
-                set_error_message(*errbuf, INTERNAL_ERROR,
-                                  "failed to inspect Intl after snapshot script");
-                return INTERNAL_ERROR;
-            }
-            bool restore_intl = false;
-            if (descriptor->IsObject()) {
-                auto get_key =
-                    v8::String::NewFromUtf8Literal(isolate, "get");
-                v8::Local<v8::Value> getter_descriptor;
-                if (!descriptor.As<v8::Object>()
-                         ->GetOwnPropertyDescriptor(context, get_key)
-                         .ToLocal(&getter_descriptor)) {
-                    set_error_message(*errbuf, INTERNAL_ERROR,
-                                      "failed to inspect Intl after snapshot script");
-                    return INTERNAL_ERROR;
-                }
-                if (getter_descriptor->IsObject()) {
-                    v8::Local<v8::Value> getter;
-                    auto value_key =
-                        v8::String::NewFromUtf8Literal(isolate, "value");
-                    if (!getter_descriptor.As<v8::Object>()
-                             ->Get(context, value_key)
-                             .ToLocal(&getter)) {
-                        set_error_message(*errbuf, INTERNAL_ERROR,
-                                          "failed to inspect Intl after snapshot script");
-                        return INTERNAL_ERROR;
-                    }
-                    restore_intl =
-                        getter->IsFunction() &&
-                        getter->SameValue(intl_guard_getter);
-                }
-            }
-            if (restore_intl &&
-                !context->Global()
-                     ->DefineOwnProperty(
-                         context, intl_key, intl_original,
-                         v8::PropertyAttribute::DontEnum)
-                     .FromMaybe(false)) {
-                set_error_message(*errbuf, INTERNAL_ERROR,
-                                  "failed to restore Intl after snapshot script");
-                return INTERNAL_ERROR;
-            }
-        }
-        if (!is_warmup) snapshot_creator.SetDefaultContext(context);
     }
     if (is_warmup) {
         v8::HandleScope handle_scope(isolate);
         isolate->ContextDisposedNotification(v8::ContextDependants::kNoDependants);
+        // Not new_context(): what the guard took out must stay out of the snapshot.
         auto context = v8::Context::New(isolate);
         snapshot_creator.SetDefaultContext(context);
     }
     *result = snapshot_creator.CreateBlob(mode);
     return NO_ERROR;
+}
+
+// Ends v8_snapshot and v8_warmup by sending their [result, err] response, where
+// |result| is the contents of |blob|. Frees |blob|.
+void finish_snapshot(State& st, v8::TryCatch *try_catch, int cause,
+                     v8::StartupData blob, const std::vector<char>& errbuf)
+{
+    v8::Local<v8::Value> result;
+    if (!cause) {
+        auto data = reinterpret_cast<const uint8_t*>(blob.data);
+        auto type = v8::NewStringType::kNormal;
+        if (!data || !v8::String::NewFromOneByte(st.isolate, data, type,
+                                                 blob.raw_size).ToLocal(&result)) {
+            cause = INTERNAL_ERROR;
+        }
+    }
+    delete[] blob.data;
+    for (;;) {
+        if (st.terminate_requested.exchange(0) ||
+            st.isolate->IsExecutionTerminating()) {
+            st.isolate->CancelTerminateExecution();
+            cause = st.err_reason ? st.err_reason : TERMINATED_ERROR;
+            st.err_reason = NO_ERROR;
+        }
+        if (!cause && try_catch->HasCaught()) cause = RUNTIME_ERROR;
+        if (cause) result = v8::Undefined(st.isolate);
+        v8::Local<v8::Value> err;
+        if (!errbuf.empty()) {
+            err = string_from_bytes(st.isolate, errbuf);
+        } else {
+            err = to_error(st, try_catch, cause);
+        }
+        if (reply(st, result, err)) return;
+        assert(try_catch->HasCaught());
+        // retry; can be termination exception
+    }
 }
 
 // response is errback [result, err] array
@@ -1713,7 +1740,6 @@ extern "C" void v8_snapshot(State *pst, const uint8_t *p, size_t n)
     v8::HandleScope handle_scope(st.isolate);
     v8::ValueDeserializer des(st.isolate, p, n);
     des.ReadHeader(st.context).Check();
-    v8::Local<v8::Value> result;
     v8::StartupData blob{nullptr, 0};
     int cause = INTERNAL_ERROR;
     std::vector<char> errbuf;
@@ -1724,37 +1750,9 @@ extern "C" void v8_snapshot(State *pst, const uint8_t *p, size_t n)
         if (!*code) goto fail;
         v8::StartupData init{nullptr, 0};
         cause = snapshot(/*is_warmup*/false, st.verbose_exceptions, code, init, &blob, &errbuf);
-        if (cause) goto fail;
     }
-    if (blob.data) {
-        auto data = reinterpret_cast<const uint8_t*>(blob.data);
-        auto type = v8::NewStringType::kNormal;
-        bool ok = v8::String::NewFromOneByte(st.isolate, data, type,
-                                             blob.raw_size).ToLocal(&result);
-        delete[] blob.data;
-        blob = v8::StartupData{nullptr, 0};
-        if (!ok) goto fail;
-    }
-    cause = NO_ERROR;
 fail:
-    if (st.terminate_requested.exchange(0) ||
-        st.isolate->IsExecutionTerminating()) {
-        st.isolate->CancelTerminateExecution();
-        cause = st.err_reason ? st.err_reason : TERMINATED_ERROR;
-        st.err_reason = NO_ERROR;
-    }
-    if (!cause && try_catch.HasCaught()) cause = RUNTIME_ERROR;
-    if (cause) result = v8::Undefined(st.isolate);
-    v8::Local<v8::Value> err;
-    if (!errbuf.empty()) {
-        err = string_from_bytes(st.isolate, errbuf);
-    } else {
-        err = to_error(st, &try_catch, cause);
-    }
-    if (!reply(st, result, err)) {
-        assert(try_catch.HasCaught());
-        goto fail; // retry; can be termination exception
-    }
+    finish_snapshot(st, &try_catch, cause, blob, errbuf);
 }
 
 extern "C" void v8_warmup(State *pst, const uint8_t *p, size_t n)
@@ -1766,7 +1764,6 @@ extern "C" void v8_warmup(State *pst, const uint8_t *p, size_t n)
     std::vector<uint8_t> storage;
     v8::ValueDeserializer des(st.isolate, p, n);
     des.ReadHeader(st.context).Check();
-    v8::Local<v8::Value> result;
     v8::StartupData blob{nullptr, 0};
     int cause = INTERNAL_ERROR;
     std::vector<char> errbuf;
@@ -1793,37 +1790,9 @@ extern "C" void v8_warmup(State *pst, const uint8_t *p, size_t n)
         auto size = static_cast<int>(storage.size());
         v8::StartupData init{data, size};
         cause = snapshot(/*is_warmup*/true, st.verbose_exceptions, code, init, &blob, &errbuf);
-        if (cause) goto fail;
     }
-    if (blob.data) {
-        auto data = reinterpret_cast<const uint8_t*>(blob.data);
-        auto type = v8::NewStringType::kNormal;
-        bool ok = v8::String::NewFromOneByte(st.isolate, data, type,
-                                             blob.raw_size).ToLocal(&result);
-        delete[] blob.data;
-        blob = v8::StartupData{nullptr, 0};
-        if (!ok) goto fail;
-    }
-    cause = NO_ERROR;
 fail:
-    if (st.terminate_requested.exchange(0) ||
-        st.isolate->IsExecutionTerminating()) {
-        st.isolate->CancelTerminateExecution();
-        cause = st.err_reason ? st.err_reason : TERMINATED_ERROR;
-        st.err_reason = NO_ERROR;
-    }
-    if (!cause && try_catch.HasCaught()) cause = RUNTIME_ERROR;
-    if (cause) result = v8::Undefined(st.isolate);
-    v8::Local<v8::Value> err;
-    if (!errbuf.empty()) {
-        err = string_from_bytes(st.isolate, errbuf);
-    } else {
-        err = to_error(st, &try_catch, cause);
-    }
-    if (!reply(st, result, err)) {
-        assert(try_catch.HasCaught());
-        goto fail; // retry; can be termination exception
-    }
+    finish_snapshot(st, &try_catch, cause, blob, errbuf);
 }
 
 extern "C" void v8_low_memory_notification(State *pst)
