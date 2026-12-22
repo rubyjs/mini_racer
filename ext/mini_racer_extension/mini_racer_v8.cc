@@ -618,6 +618,12 @@ v8::Local<v8::Value> to_error(State& st, v8::TryCatch *try_catch, int cause)
 extern "C" void v8_global_init(const char *flags, size_t len, int is_single_threaded)
 {
     single_threaded = is_single_threaded ? 1 : 0;
+    // This phase can remove the interrupt check from the wrong loop, such as one
+    // that creates a new Array(1000) each time around. Nothing can stop that loop
+    // then: not a timeout, Context#stop or max_memory. Set before the caller's
+    // flags so that they can turn it back on.
+    // TODO: drop once V8 fixes LoopStackCheckElisionReducer
+    v8::V8::SetFlagsFromString("--no-turboshaft-loop-unrolling");
     if (flags && len > 0) {
         const char *s = flags;
         const char *end = flags + len;
@@ -1078,6 +1084,51 @@ void handle_external_allocation_oom(State& st, bool nested, int& cause,
     }
 }
 
+// Ends a call or eval by sending its [result, err] response, or the marker that
+// makes Ruby reraise its own exception. |result| only matters if |cause| is
+// NO_ERROR.
+void finish_evaluation(State& st, v8::TryCatch *try_catch, bool nested,
+                       int cause, v8::Local<v8::Value> result)
+{
+    for (;;) {
+        bool preserve_termination = suspend_termination(st, nested, cause);
+        if (bubble_up_ruby_exception(st, try_catch)) {
+            restore_termination(st, preserve_termination);
+            return;
+        }
+        handle_external_allocation_oom(st, nested, cause, preserve_termination);
+        if (!cause && try_catch->HasCaught()) cause = RUNTIME_ERROR;
+        if (cause) result = v8::Undefined(st.isolate);
+        auto err = to_error(st, try_catch, cause);
+        // Error formatting can run user JS (for example Error.prepareStackTrace)
+        // which may call Context#stop. Do not let that termination leak into the
+        // reply or the next evaluation.
+        if (st.terminate_requested.load() || st.isolate->IsExecutionTerminating()) {
+            preserve_termination =
+                suspend_termination(st, nested, cause) || preserve_termination;
+            result = v8::Undefined(st.isolate);
+            err = to_error(st, try_catch, cause);
+        }
+        bool check_memory = (cause == NO_ERROR || cause == RUNTIME_ERROR);
+        if (!reply(st, result, err, check_memory)) {
+            assert(try_catch->HasCaught() || st.terminate_requested.load() ||
+                   st.isolate->IsExecutionTerminating());
+            continue; // retry; can be termination exception or OOM
+        }
+        if (!nested &&
+            (st.terminate_requested.load() || st.isolate->IsExecutionTerminating())) {
+            // A callback invoked by the serializer (for example a getter) can
+            // request termination after the last suspend_termination check. Do not
+            // leak that request into the next outermost evaluation.
+            st.terminate_requested.store(0);
+            st.isolate->CancelTerminateExecution();
+            st.err_reason = NO_ERROR;
+        }
+        restore_termination(st, preserve_termination);
+        return;
+    }
+}
+
 // response is errback [result, err] array
 void v8_call_impl(State *pst, const uint8_t *data, size_t size, bool await)
 {
@@ -1090,7 +1141,6 @@ void v8_call_impl(State *pst, const uint8_t *data, size_t size, bool await)
     des.ReadHeader(st.context).Check();
     v8::Local<v8::Value> result;
     int cause = INTERNAL_ERROR;
-    bool preserve_termination = false;
     bool nested = st.javascript_call_depth > 0;
     JavascriptCallScope call_scope(st.javascript_call_depth);
     OutermostEvalMemoryScope eval_memory_scope(st, !nested);
@@ -1153,44 +1203,7 @@ void v8_call_impl(State *pst, const uint8_t *data, size_t size, bool await)
     }
     cause = NO_ERROR;
 fail:
-    preserve_termination = suspend_termination(st, nested, cause);
-    if (bubble_up_ruby_exception(st, &try_catch)) {
-        restore_termination(st, preserve_termination);
-        return;
-    }
-    handle_external_allocation_oom(st, nested, cause, preserve_termination);
-    if (!cause && try_catch.HasCaught()) cause = RUNTIME_ERROR;
-    if (cause) result = v8::Undefined(st.isolate);
-    auto err = to_error(st, &try_catch, cause);
-    // Error formatting can run user JS (for example Error.prepareStackTrace)
-    // which may call Context#stop. Do not let that termination leak into the
-    // reply or the next evaluation.
-    bool terminated_during_error = false;
-    if (st.terminate_requested.load() || st.isolate->IsExecutionTerminating()) {
-        terminated_during_error = true;
-        preserve_termination =
-            suspend_termination(st, nested, cause) || preserve_termination;
-    }
-    if (terminated_during_error) {
-        result = v8::Undefined(st.isolate);
-        err = to_error(st, &try_catch, cause);
-    }
-    bool check_memory = (cause == NO_ERROR || cause == RUNTIME_ERROR);
-    if (!reply(st, result, err, check_memory)) {
-        assert(try_catch.HasCaught() || st.terminate_requested.load() ||
-               st.isolate->IsExecutionTerminating());
-        goto fail; // retry; can be termination exception or OOM
-    }
-    if (!nested &&
-        (st.terminate_requested.load() || st.isolate->IsExecutionTerminating())) {
-        // A callback invoked by the serializer (for example a getter) can
-        // request termination after the last suspend_termination check. Do not
-        // leak that request into the next outermost evaluation.
-        st.terminate_requested.store(0);
-        st.isolate->CancelTerminateExecution();
-        st.err_reason = NO_ERROR;
-    }
-    restore_termination(st, preserve_termination);
+    finish_evaluation(st, &try_catch, nested, cause, result);
 }
 
 extern "C" void v8_call(State *pst, const uint8_t *p, size_t n)
@@ -1214,7 +1227,6 @@ void v8_eval_impl(State *pst, const uint8_t *p, size_t n, bool await)
     des.ReadHeader(st.context).Check();
     v8::Local<v8::Value> result;
     int cause = INTERNAL_ERROR;
-    bool preserve_termination = false;
     bool nested = st.javascript_call_depth > 0;
     JavascriptCallScope call_scope(st.javascript_call_depth);
     OutermostEvalMemoryScope eval_memory_scope(st, !nested);
@@ -1249,44 +1261,7 @@ void v8_eval_impl(State *pst, const uint8_t *p, size_t n, bool await)
     }
     cause = NO_ERROR;
 fail:
-    preserve_termination = suspend_termination(st, nested, cause);
-    if (bubble_up_ruby_exception(st, &try_catch)) {
-        restore_termination(st, preserve_termination);
-        return;
-    }
-    handle_external_allocation_oom(st, nested, cause, preserve_termination);
-    if (!cause && try_catch.HasCaught()) cause = RUNTIME_ERROR;
-    if (cause) result = v8::Undefined(st.isolate);
-    auto err = to_error(st, &try_catch, cause);
-    // Error formatting can run user JS (for example Error.prepareStackTrace)
-    // which may call Context#stop. Do not let that termination leak into the
-    // reply or the next evaluation.
-    bool terminated_during_error = false;
-    if (st.terminate_requested.load() || st.isolate->IsExecutionTerminating()) {
-        terminated_during_error = true;
-        preserve_termination =
-            suspend_termination(st, nested, cause) || preserve_termination;
-    }
-    if (terminated_during_error) {
-        result = v8::Undefined(st.isolate);
-        err = to_error(st, &try_catch, cause);
-    }
-    bool check_memory = (cause == NO_ERROR || cause == RUNTIME_ERROR);
-    if (!reply(st, result, err, check_memory)) {
-        assert(try_catch.HasCaught() || st.terminate_requested.load() ||
-               st.isolate->IsExecutionTerminating());
-        goto fail; // retry; can be termination exception or OOM
-    }
-    if (!nested &&
-        (st.terminate_requested.load() || st.isolate->IsExecutionTerminating())) {
-        // A callback invoked by the serializer (for example a getter) can
-        // request termination after the last suspend_termination check. Do not
-        // leak that request into the next outermost evaluation.
-        st.terminate_requested.store(0);
-        st.isolate->CancelTerminateExecution();
-        st.err_reason = NO_ERROR;
-    }
-    restore_termination(st, preserve_termination);
+    finish_evaluation(st, &try_catch, nested, cause, result);
 }
 
 extern "C" void v8_eval(State *pst, const uint8_t *p, size_t n)

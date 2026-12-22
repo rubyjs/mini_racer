@@ -8,6 +8,7 @@
   - Bound the rest of a CRuby `pump_message_loop` turn after a nested eval or call times out, allowing the callback to recover without hanging on queued Promise jobs
   - Release a CRuby context's queued V8 tasks when it is freed. A new context could inherit them, delaying its own timers and tasks in `pump_message_loop`
   - Fix `Timeout` and `Thread#raise` getting lost, or aborting the process, when they interrupted a CRuby process's first `eval` or `call`, or the first one returning a non-Latin-1 string
+  - Turn off V8's loop unrolling on CRuby until V8 fixes a bug in it that lets some loops, such as one creating a `new Array(1000)` each time around, ignore `timeout`, `Context#stop` and `max_memory`. Tight numeric loops can run about 10% slower. `MiniRacer::Platform.set_flags!(:turboshaft_loop_unrolling)` turns it back on
   - Preserve multiline JavaScript runtime error messages separately from backtraces (#262)
   - Convert Ruby Date values, including nested values and callback results, to JavaScript Date using to_time (#136)
   - Discard Context#load's completion value to avoid invoking getters during result conversion; load now returns nil (#197)

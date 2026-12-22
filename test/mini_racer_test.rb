@@ -2657,6 +2657,33 @@ class MiniRacerTest < Minitest::Test
     RUBY
   end
 
+  def test_optimized_loop_creating_arrays_can_be_stopped
+    skip "CRuby V8 termination regression" unless RUBY_ENGINE == "ruby"
+
+    # A V8 bug removes the interrupt check when it optimizes these loops. See
+    # v8_global_init for the flag that avoids it.
+    assert_ruby_script(<<~'RUBY', timeout: 20)
+      # Keeps the second loop small if max_memory fails to stop it.
+      MiniRacer::Platform.set_flags!(max_old_space_size: 100)
+
+      begin
+        MiniRacer::Context.new(timeout: 500).eval(<<~JS)
+          (() => { while (true) new Array(1000).fill(1) })()
+        JS
+        raise "expected termination"
+      rescue MiniRacer::ScriptTerminatedError
+      end
+
+      begin
+        MiniRacer::Context.new(max_memory: 20_000_000).eval(<<~JS)
+          (() => { let a = []; while (true) a.push(new Array(1000).fill(1)) })()
+        JS
+        raise "expected an out of memory error"
+      rescue MiniRacer::V8OutOfMemoryError
+      end
+    RUBY
+  end
+
   def test_stop_with_queued_microtask_preserves_ruby_exception
     skip "CRuby V8 termination regression" unless RUBY_ENGINE == "ruby"
 
