@@ -1,3 +1,12 @@
+- 0.23.0.pre2 - 23-12-2026
+  - Fix crashes and hangs on CRuby when `Context#dispose` runs at the same time as another `dispose`, `Context#stop`, `Timeout`, `Thread#raise` or `Thread#kill`
+  - Fix `throw` or `return` out of an attached Ruby callback crashing CRuby. They and `Thread#kill` now stop the JavaScript that called the callback, even if it catches exceptions
+  - Fix CRuby snapshot scripts that change built-ins, such as `Map` or `Array.prototype`, aborting the process or corrupting results in contexts created from the snapshot. Data in a snapshot no longer counts twice toward `max_memory`. Snapshots are about 50 KB larger. Rebuild persisted snapshots to get this fix
+  - Fix `Snapshot.new` aborting the process if the script leaves `FinalizationRegistry` callbacks to run, which now run before the snapshot is made, or creates an `ArrayBuffer` with a size or `maxByteLength` of 4 GiB or more, which now raises `MiniRacer::SnapshotError`
+  - Fix `Context#heap_stats` aborting the process if JavaScript defined setters on `Object.prototype`
+  - Fix getters of returned objects running twice on CRuby if they throw, which made nested ones that call back into Ruby exponentially slow. Errors that contain "could not be cloned" are no longer returned as a `Hash` unless they come from V8
+  - Fix crashes on CRuby when `String#to_s` or `String#encode!` is redefined to return something else, or when `Context.new` gets a keyword that isn't a Symbol
+
 - 0.23.0.pre1 - 22-12-2026
   - Package upstream V8 15.6.75.113 (Chrome's Extended Stable branch) in a private, Ruby-independent shared library with precompiled CRuby adapters instead of depending on libv8-node. TruffleRuby continues to use GraalJS.
   - Installing no longer needs a compiler for CRuby 3.3, 3.4 and 4.0 on x86-64 and ARM64 Linux (glibc 2.27+ or musl 1.2.5+) and on macOS 13+. For other CRuby versions, the source gem needs `MINI_RACER_DOWNLOAD_ENGINE=1` to download V8, or a build of it in `MINI_RACER_ENGINE_DIR`

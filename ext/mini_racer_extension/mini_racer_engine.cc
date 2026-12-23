@@ -112,9 +112,10 @@ MINI_RACER_ENGINE_EXPORT int mini_racer_v8_get_api(uint32_t abi_version,
     engine_api->v8_snapshot_validate = v8_snapshot_validate;
     engine_api->v8_low_memory_notification = v8_low_memory_notification;
     engine_api->v8_terminate_execution = v8_terminate_execution;
+    engine_api->v8_terminate_interrupt = v8_terminate_interrupt;
     engine_api->v8_terminate_watchdog = v8_terminate_watchdog;
     engine_api->v8_cancel_watchdog_termination = v8_cancel_watchdog_termination;
-    engine_api->v8_cancel_terminate_execution = v8_cancel_terminate_execution;
+    engine_api->v8_cancel_interrupt_termination = v8_cancel_interrupt_termination;
     engine_api->v8_single_threaded_enter = v8_single_threaded_enter;
     engine_api->v8_single_threaded_dispose = v8_single_threaded_dispose;
 

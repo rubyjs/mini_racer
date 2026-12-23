@@ -1243,7 +1243,7 @@ class MiniRacerTest < Minitest::Test
     assert_raises(MiniRacer::V8OutOfMemoryError) { context.eval("big.length") }
 
     heap_snapshot =
-      MiniRacer::Snapshot.new("var bigHeap = new Array(2_000_000).fill(1)")
+      MiniRacer::Snapshot.new("var bigHeap = new Array(4_000_000).fill(1)")
     heap_ctx =
       MiniRacer::Context.new(snapshot: heap_snapshot, max_memory: 10_000_000)
     heap_ctx.low_memory_notification
@@ -1253,6 +1253,16 @@ class MiniRacerTest < Minitest::Test
   ensure
     context&.dispose
     heap_ctx&.dispose
+  end
+
+  def test_max_memory_counts_snapshot_data_once
+    if RUBY_ENGINE == "truffleruby"
+      skip "TruffleRuby does not yet implement max_memory"
+    end
+
+    snapshot = MiniRacer::Snapshot.new("var big = new Uint8Array(8_000_000)")
+    context = MiniRacer::Context.new(snapshot: snapshot, max_memory: 10_000_000)
+    assert_equal 8_000_000, context.eval("big.length")
   end
 
   def test_max_memory_counts_resizable_array_buffers
@@ -1862,6 +1872,40 @@ class MiniRacerTest < Minitest::Test
     assert_raises { MiniRacer::Context.new(random: :thing) }
   end
 
+  def test_non_symbol_keywords_raise
+    if RUBY_ENGINE == "truffleruby"
+      skip "C extension is not used on TruffleRuby"
+    end
+
+    assert_ruby_script <<~'RUBY'
+      begin
+        MiniRacer::Context.new(**{ "timeout" => 100 })
+        abort "expected TypeError"
+      rescue TypeError
+      end
+    RUBY
+  end
+
+  def test_heap_stats_ignores_setters_on_object_prototype
+    if RUBY_ENGINE == "truffleruby"
+      skip "C extension is not used on TruffleRuby"
+    end
+
+    assert_ruby_script <<~'RUBY'
+      ['throw new Error("boom")', 'this.boom = Symbol("unserializable")'].each do |body|
+        context = MiniRacer::Context.new
+        context.eval(<<~JS)
+          Object.defineProperty(Object.prototype, "total_heap_size", {
+            configurable: true,
+            set(_value) { #{body} }
+          })
+          null
+        JS
+        abort "bad heap_stats" unless context.heap_stats[:total_heap_size] > 0
+      end
+    RUBY
+  end
+
   def test_ensure_gc
     context = MiniRacer::Context.new(ensure_gc_after_idle: 1)
     context.low_memory_notification
@@ -2030,6 +2074,53 @@ class MiniRacerTest < Minitest::Test
     error = assert_raises(MiniRacer::RuntimeError) { ctx.call("f", deep) }
     assert_match(/max depth exceeded/, error.message)
     assert_equal 2, ctx.eval("1 + 1")
+  end
+
+  # Each level used to run its getter twice, so this took 2**depth steps.
+  def test_getter_recursing_through_callback_does_not_hang
+    if RUBY_ENGINE == "truffleruby"
+      skip "C extension is not used on TruffleRuby"
+    end
+
+    assert_ruby_script <<~'RUBY'
+      context = MiniRacer::Context.new
+      context.attach("f", proc { context.eval("({ get x() { return f() }, a: 1 })") })
+      begin
+        context.eval("f()")
+        abort "expected an error"
+      rescue SystemStackError, MiniRacer::RuntimeError
+      end
+      abort "context unusable" unless context.eval("1 + 1") == 2
+    RUBY
+  end
+
+  def test_values_that_v8_cannot_clone
+    if RUBY_ENGINE == "truffleruby"
+      skip "C extension is not used on TruffleRuby"
+    end
+
+    context = MiniRacer::Context.new
+    wasm =
+      "new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))"
+    assert_equal [{}, 1], context.eval("[#{wasm}, 1]")
+    assert_equal [{}, 1], context.eval("[new SharedArrayBuffer(8), 1]")
+    assert_equal({ "a" => 1 }, context.eval("({ a: 1, f() { return '\0' } })"))
+    expected = { "error" => "Error: Symbol(x) could not be cloned." }
+    assert_equal expected, context.eval("[Symbol('x')]")
+
+    # Errors from JavaScript are not mistaken for V8's, whatever they say.
+    [
+      "new Error('could not be cloned')",
+      "{ toString() { return 'could not be cloned' } }"
+    ].each do |error|
+      context.eval("var calls = 0")
+      e =
+        assert_raises(MiniRacer::RuntimeError) do
+          context.eval("({ get x() { calls++; throw #{error} } })")
+        end
+      assert_includes e.message, "could not be cloned"
+      assert_equal 1, context.eval("calls")
+    end
   end
 
   def test_attached_callback_result_serialization_failure_does_not_hang
@@ -2499,6 +2590,110 @@ class MiniRacerTest < Minitest::Test
       #{stderr}
     MSG
     assert_equal 3, stdout.lines.grep(/\Aok\n\z/).length
+  end
+
+  def test_snapshot_script_does_not_affect_replies
+    if RUBY_ENGINE == "truffleruby"
+      skip "C extension is not used on TruffleRuby"
+    end
+
+    assert_ruby_script <<~'RUBY'
+      [
+        'Object.defineProperty(globalThis, "Map", { get() { throw new Error("boom") } })',
+        'Object.defineProperty(Array.prototype, "0", { set(_value) { throw new Error("boom") } })',
+        'Object.defineProperty(Array.prototype, "1", { get() { return undefined } })',
+        'Object.defineProperty(Object.prototype, "error", { set(_value) { throw new Error("boom") } })',
+        'Array.isArray = () => false; Object.entries = () => []'
+      ].each do |source|
+        snapshot = MiniRacer::Snapshot.new(<<~JS)
+          var collections = [new Map([[1, 2], [3, () => {}]]), new Set([4, () => {}])]
+          #{source}
+        JS
+        warmed_up = MiniRacer::Snapshot.load(snapshot.dump).warmup!("1")
+        [snapshot, warmed_up].each do |s|
+          context = MiniRacer::Context.new(snapshot: s)
+          context.attach("cb", proc { |x| x })
+          results = [
+            context.eval('["P", 123]'),
+            context.eval("cb(42)"),
+            context.eval("[1, () => {}, { a: 2, f() {} }]"),
+            context.eval("collections"),
+            context.eval("[Symbol('x')]")["error"].include?("could not be cloned")
+          ]
+          expected = [["P", 123], 42, [1, { "a" => 2 }], [{ 1 => 2 }, [4]], true]
+          abort "#{source}: #{results}" unless results == expected
+        end
+      end
+    RUBY
+  end
+
+  def test_snapshot_runs_pending_finalizers
+    if RUBY_ENGINE == "truffleruby"
+      skip "C extension is not used on TruffleRuby"
+    end
+
+    assert_ruby_script <<~'RUBY'
+      snapshot = MiniRacer::Snapshot.new(<<~JS)
+        globalThis.sum = 0
+        globalThis.registry = new FinalizationRegistry((n) => { sum += n })
+        registry.register({}, 40)
+        registry.register({}, 2)
+      JS
+      sum = MiniRacer::Context.new(snapshot: snapshot).eval("sum")
+      abort "bad sum: #{sum}" unless sum == 42
+
+      # Snapshot.new replaces this accessor after running the callbacks.
+      snapshot = MiniRacer::Snapshot.new(<<~JS)
+        globalThis.registry = new FinalizationRegistry(() => {})
+        const { get, set } = Object.getOwnPropertyDescriptor(globalThis, "Intl")
+        registry.register(get, 1)
+        registry.register(set, 1)
+      JS
+      MiniRacer::Context.new(snapshot: snapshot.warmup!("1")).eval("1")
+
+      # But not if the script changed it.
+      snapshot = MiniRacer::Snapshot.new(<<~JS)
+        globalThis.registry = new FinalizationRegistry(() => {})
+        Object.defineProperty(globalThis, "Intl", { set(value) { globalThis.result = value } })
+        registry.register(Object.getOwnPropertyDescriptor(globalThis, "Intl").set, 1)
+      JS
+      result = MiniRacer::Context.new(snapshot: snapshot).eval("Intl = 42; result")
+      abort "lost setter: #{result}" unless result == 42
+
+      ["", "for (let i = 0; i < 20; i++) new ArrayBuffer(60_000_000)"].each do |allocate|
+        MiniRacer::Snapshot.new(<<~JS)
+          globalThis.registry = new FinalizationRegistry(() => {
+            registry.register({}, 1)
+            #{allocate}
+          })
+          registry.register({}, 1)
+        JS
+        abort "expected SnapshotError"
+      rescue MiniRacer::SnapshotError => e
+        abort e.message unless e.message.include?("FinalizationRegistry")
+      end
+    RUBY
+  end
+
+  def test_snapshot_rejects_buffers_that_v8_cannot_serialize
+    if RUBY_ENGINE == "truffleruby"
+      skip "C extension is not used on TruffleRuby"
+    end
+
+    assert_ruby_script <<~'RUBY'
+      [
+        "new ArrayBuffer(2 ** 32)",
+        "new ArrayBuffer(0, { maxByteLength: 2 ** 32 })",
+        "new Uint8Array(new ArrayBuffer(0, { maxByteLength: 2 ** 32 }))"
+      ].each do |expression|
+        begin
+          MiniRacer::Snapshot.new("globalThis.x = #{expression}")
+          abort "#{expression}: expected SnapshotError"
+        rescue MiniRacer::SnapshotError => e
+          abort e.message unless e.message.include?("RangeError")
+        end
+      end
+    RUBY
   end
 
   def test_empty_loaded_snapshot_can_be_warmed_up
@@ -3127,6 +3322,219 @@ class MiniRacerTest < Minitest::Test
     end
   end
 
+  def test_interrupt_and_dispose_during_eval
+    if RUBY_ENGINE == "truffleruby"
+      skip "C extension is not used on TruffleRuby"
+    end
+
+    assert_ruby_script <<~'RUBY'
+      Thread.report_on_exception = false
+      50.times do |i|
+        context = MiniRacer::Context.new
+        ready = Queue.new
+        context.attach("ready", proc { ready << true; nil })
+        eval_thread = Thread.new { context.eval("ready(); while (true) {}") rescue nil }
+        ready.pop
+        sleep 0.0001 * (i % 10)
+        eval_thread.raise("interrupt")
+        disposers = 8.times.map { Thread.new { context.dispose } }
+        [eval_thread, *disposers].each { |t| t.join(5) or abort "stuck" }
+      end
+    RUBY
+  end
+
+  def test_interrupt_and_dispose_while_v8_reads_callback_result
+    if RUBY_ENGINE == "truffleruby"
+      skip "C extension is not used on TruffleRuby"
+    end
+
+    assert_ruby_script <<~'RUBY'
+      Thread.report_on_exception = false
+      result = "x" * 20_000_000
+      20.times do |i|
+        context = MiniRacer::Context.new
+        requested = Queue.new
+        context.attach("cb", proc { requested << true; result })
+        eval_thread = Thread.new { context.eval("cb(); 1") rescue nil }
+        requested.pop
+        sleep 0.0005 * (i % 10)
+        eval_thread.raise("interrupt") rescue nil
+        context.dispose
+        (eval_thread.join(5) rescue true) or abort "stuck"
+      end
+    RUBY
+  end
+
+  def test_interrupt_while_disposing_again
+    if RUBY_ENGINE == "truffleruby"
+      skip "C extension is not used on TruffleRuby"
+    end
+
+    assert_ruby_script <<~'RUBY'
+      Thread.report_on_exception = false
+      interrupt = Class.new(StandardError)
+      context = MiniRacer::Context.new
+      context.dispose
+      sleep 0.05
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 2
+      while Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
+        thread = Thread.new { context.dispose }
+        sleep 0.00001
+        thread.raise(interrupt)
+        begin
+          thread.join
+        rescue interrupt
+        end
+      end
+    RUBY
+  end
+
+  def test_throw_and_return_from_callback
+    if RUBY_ENGINE == "truffleruby"
+      skip "C extension is not used on TruffleRuby"
+    end
+
+    assert_ruby_script <<~'RUBY'
+      def return_from_callback(context)
+        context.attach("leave", proc { return :returned })
+        context.eval("leave()")
+      end
+
+      context = MiniRacer::Context.new
+      context.attach("leave", proc { throw :done, :thrown })
+      context.attach("nested", proc { context.eval("leave()") })
+      [
+        "leave()",
+        "nested()",
+        "try { leave() } catch (e) { while (true) {} }"
+      ].each do |source|
+        result = catch(:done) { context.eval(source) }
+        abort "#{source}: #{result.inspect}" unless result == :thrown
+        abort "context unusable" unless context.eval("1 + 1") == 2
+      end
+      result = return_from_callback(context)
+      abort result.inspect unless result == :returned
+      abort "context unusable" unless context.eval("1 + 1") == 2
+
+      # The other thread runs, and interrupts this one, when the callback ends.
+      Thread.report_on_exception = false
+      ready = Queue.new
+      context.attach("leave", proc { ready << true; throw :done })
+      100.times do
+        thread = Thread.new { catch(:done) { context.eval("leave()") } }
+        ready.pop
+        thread.raise("interrupted")
+        thread.join rescue nil
+        thread = Thread.new { context.eval("1 + 1") }
+        abort "context still locked" unless thread.join(5) && thread.value == 2
+      end
+    RUBY
+  end
+
+  def test_throw_in_nested_call_does_not_undo_timeout_or_stop
+    if RUBY_ENGINE == "truffleruby"
+      skip "C extension is not used on TruffleRuby"
+    end
+
+    assert_ruby_script <<~'RUBY'
+      [{ timeout: 50 }, {}].each do |options|
+        context = MiniRacer::Context.new(**options)
+        context.attach("leave", proc do
+          options.empty? ? context.stop : sleep(0.2)
+          throw :done
+        end)
+        context.attach("nested", proc { catch(:done) { context.eval("leave()") }; nil })
+        begin
+          context.eval("nested(); while (true) {}")
+          abort "expected ScriptTerminatedError"
+        rescue MiniRacer::ScriptTerminatedError
+        end
+        abort "context unusable" unless context.eval("1 + 1") == 2
+      end
+
+      # But without an enclosing call, the stop doesn't end the next one.
+      context = MiniRacer::Context.new
+      context.attach("leave", proc { context.stop; throw :done, :thrown })
+      context.eval(<<~JS)
+        Object.defineProperty(globalThis, "hook", { set(value) { leave() } })
+        null
+      JS
+      result = catch(:done) { context.attach("hook", proc {}) }
+      abort result.inspect unless result == :thrown
+      abort "context unusable" unless context.eval("1 + 1") == 2
+    RUBY
+  end
+
+  def test_kill_in_callback_during_dispose
+    if RUBY_ENGINE == "truffleruby"
+      skip "C extension is not used on TruffleRuby"
+    end
+
+    context = MiniRacer::Context.new
+    ready = Queue.new
+    killed = Queue.new
+    disposed = Queue.new
+    survived = false
+    context.attach(
+      "wait",
+      proc do
+        ready << true
+        sleep
+      ensure
+        killed << true
+        disposed.pop
+      end
+    )
+    thread =
+      Thread.new do
+        begin
+          context.eval("wait()")
+        rescue StandardError
+          nil
+        end
+        survived = true
+      end
+    ready.pop
+    thread.kill
+    killed.pop
+    context.dispose
+    disposed << true
+    assert thread.join(5)
+    refute survived
+  end
+
+  def test_dispose_during_nested_eval
+    if RUBY_ENGINE == "truffleruby"
+      skip "C extension is not used on TruffleRuby"
+    end
+
+    assert_ruby_script <<~'RUBY'
+      500.times do
+        context = MiniRacer::Context.new
+        ready = Queue.new
+        nested_error = nil
+        context.attach("nest", proc do
+          ready << true
+          loop { context.eval("1 + 1") }
+        rescue MiniRacer::Error => e
+          nested_error = e
+          nil
+        end)
+        thread = Thread.new do
+          context.eval("nest()")
+        rescue MiniRacer::Error => e
+          e
+        end
+        ready.pop
+        sleep rand * 0.0005
+        context.dispose
+        [thread.value, nested_error].each do |e|
+          abort e.inspect unless MiniRacer::ContextDisposedError === e
+        end
+      end
+    RUBY
+  end
+
   def test_forking
     if RUBY_ENGINE == "truffleruby"
       skip "TruffleRuby forking is not supported"
@@ -3250,18 +3658,60 @@ class MiniRacerTest < Minitest::Test
       context = MiniRacer::Context.new
       result = catch(:decoded) { context.eval("new Error('boom')") }
       abort "lost throw" unless result == :interrupted
-
-      # Only encoding failures should trigger the unpaired-surrogate fallback.
-      String.prepend(Module.new do
-        def encode!(*)
-          throw :decoded, :interrupted if encoding == Encoding::UTF_16LE
-          super
-        end
-      end)
-      result = catch(:decoded) { context.eval('"語"') }
-      abort "swallowed throw during transcoding" unless result == :interrupted
       abort "context unusable" unless context.eval("6 * 7") == 42
       context.dispose
+    RUBY
+  end
+
+  def test_result_decoding_does_not_trust_redefined_string_methods
+    if RUBY_ENGINE == "truffleruby"
+      skip "C extension is not used on TruffleRuby"
+    end
+
+    [nil, ["P", 123]].each { |value| assert_ruby_script <<~RUBY }
+        def assert_snapshot_error
+          yield
+          abort "expected SnapshotError"
+        rescue MiniRacer::SnapshotError => e
+          abort "bad message" unless e.message.include?("\u{1F600}")
+        end
+
+        context = MiniRacer::Context.new
+        snapshot = MiniRacer::Snapshot.new("1 + 1")
+        size = snapshot.size
+
+        class String
+          def to_s(*) = #{value.inspect}
+          def encode!(*) = #{value.inspect}
+          def encode(*) = #{value.inspect}
+        end
+
+        abort "bad result" unless context.eval("1 + 1") == 2
+        abort "bad strings" unless context.eval("({a: '\u00E9', b: '\u8A9E'})") == {"a" => "\u00E9", "b" => "\u8A9E"}
+        abort "bad heap_stats" unless context.heap_stats[:used_heap_size] > 0
+        assert_snapshot_error { MiniRacer::Snapshot.new("throw new Error('\u{1F600}')") }
+        assert_snapshot_error { snapshot.warmup!("throw new Error('\u{1F600}')") }
+        abort "failed warmup changed the snapshot" unless snapshot.size == size
+      RUBY
+  end
+
+  def test_removed_constants_are_not_used_after_gc
+    if RUBY_ENGINE == "truffleruby"
+      skip "C extension is not used on TruffleRuby"
+    end
+
+    assert_ruby_script <<~'RUBY'
+      context = MiniRacer::Context.new
+      context.attach("f", proc { Object.new })
+      MiniRacer.send(:remove_const, :Binary)
+      GC.start
+      100_000.times { Object.new }
+      begin
+        context.eval("f()")
+        abort "expected InternalError"
+      rescue MiniRacer::InternalError => e
+        abort e.message unless e.message == "unsupported type Object"
+      end
     RUBY
   end
 

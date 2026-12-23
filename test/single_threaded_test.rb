@@ -278,6 +278,35 @@ class MiniRacerSingleThreadedTest < Minitest::Test
     RUBY
   end
 
+  def test_concurrent_dispose
+    assert_single_threaded_script <<~'RUBY'
+      10.times do
+        context = MiniRacer::Context.new
+        context.eval("1 + 1")
+        threads = 8.times.map { Thread.new { context.dispose } }
+        threads.each { |thread| thread.join(5) or exit!(1) }
+      end
+    RUBY
+  end
+
+  def test_interrupt_and_dispose_during_eval
+    assert_single_threaded_script <<~'RUBY'
+      Thread.report_on_exception = false
+      20.times do
+        context = MiniRacer::Context.new
+        thread = Thread.new { context.eval("while (true) {}") }
+        sleep 0.001
+        thread.raise("interrupt")
+        disposer = Thread.new { context.dispose }
+        disposer.join(5) or exit!(1)
+        begin
+          thread.join(5) or exit!(1)
+        rescue MiniRacer::ContextDisposedError, RuntimeError
+        end
+      end
+    RUBY
+  end
+
   def test_fork_after_runner_started_and_idle
     assert_single_threaded_script <<~'RUBY'
       exit 0 unless Process.respond_to?(:fork)

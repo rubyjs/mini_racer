@@ -40,7 +40,7 @@ struct State;
 
 #define MINI_RACER_ENGINE_ABI_MAGIC      0x4D525638u /* "MRV8" */
 // The table layout and the serialized message format must both match.
-#define MINI_RACER_ENGINE_ABI_VERSION    ((1u << 16) | MINI_RACER_WIRE_FORMAT_VERSION)
+#define MINI_RACER_ENGINE_ABI_VERSION    ((2u << 16) | MINI_RACER_WIRE_FORMAT_VERSION)
 #define MINI_RACER_ENGINE_GET_API_SYMBOL "mini_racer_v8_get_api"
 
 typedef enum MiniRacerEngineStatus
@@ -89,9 +89,10 @@ typedef struct MiniRacerEngineApi
     int (*v8_snapshot_validate)(const uint8_t *data, size_t n, char *err, size_t errlen);
     void (*v8_low_memory_notification)(struct State *pst);
     void (*v8_terminate_execution)(struct State *pst);
+    void (*v8_terminate_interrupt)(struct State *pst);
     void (*v8_terminate_watchdog)(struct State *pst);
     void (*v8_cancel_watchdog_termination)(struct State *pst);
-    void (*v8_cancel_terminate_execution)(struct State *pst);
+    void (*v8_cancel_interrupt_termination)(struct State *pst);
     void (*v8_single_threaded_enter)(struct State *pst, struct Context *c,
                                      void (*f)(struct Context *c));
     void (*v8_single_threaded_dispose)(struct State *pst);

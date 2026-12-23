@@ -28,18 +28,17 @@ static_assert(kCallbackExternalTag < v8::kFirstInternalExternalPointerTypeTag,
 
 // note: the filter function gets called inside the safe context,
 // i.e., the context that has not been tampered with by user JS
-// convention: $-prefixed identifiers signify objects from the
-// user JS context and should be handled with special care
+// isMap and isSet are native functions that also work on objects from the
+// user JS context, without looking at anything that user JS can change
 static const char safe_context_script_source[] = R"js(
-;(function($globalThis) {
-    const {Map: $Map, Set: $Set} = $globalThis
+;(function(isMap, isSet) {
     const sentinel = {}
     return function filter(v) {
         if (typeof v === "function")
             return sentinel
         if (typeof v !== "object" || v === null)
             return v
-        if (v instanceof $Map) {
+        if (isMap(v)) {
             const m = new Map()
             for (let [k, t] of Map.prototype.entries.call(v)) {
                 t = filter(t)
@@ -47,7 +46,7 @@ static const char safe_context_script_source[] = R"js(
                     m.set(k, t)
             }
             return m
-        } else if (v instanceof $Set) {
+        } else if (isSet(v)) {
             const s = new Set()
             for (let t of Set.prototype.values.call(v)) {
                 t = filter(t)
@@ -86,6 +85,7 @@ enum : unsigned
 {
     NON_WATCHDOG_TERMINATION = 1,
     WATCHDOG_TERMINATION = 2,
+    INTERRUPT_TERMINATION = 4, // only ends the innermost call, not enclosing ones
 };
 
 // NOTE: do *not* use thread_locals to store state. In single-threaded
@@ -152,16 +152,39 @@ void request_external_memory_check(State& st)
         st.isolate->RequestInterrupt(v8_check_external_memory, &st);
 }
 
-class BoundedArrayBufferAllocator final : public v8::ArrayBuffer::Allocator
+// Makes JS throw a RangeError if it asks for a buffer that is too large.
+class CappedArrayBufferAllocator : public v8::ArrayBuffer::Allocator
+{
+public:
+    explicit CappedArrayBufferAllocator(size_t max_allocation_size)
+        : inner_(v8::ArrayBuffer::Allocator::NewDefaultAllocator()),
+          max_allocation_size_(
+              max_allocation_size < inner_->MaxAllocationSize()
+                  ? max_allocation_size : inner_->MaxAllocationSize())
+    {
+    }
+
+    void *Allocate(size_t length) override { return inner_->Allocate(length); }
+    void *AllocateUninitialized(size_t length) override { return inner_->AllocateUninitialized(length); }
+    void Free(void *data, size_t length) override { inner_->Free(data, length); }
+    size_t MaxAllocationSize() const override { return max_allocation_size_; }
+    v8::PageAllocator *GetPageAllocator() override { return inner_->GetPageAllocator(); }
+
+protected:
+    std::unique_ptr<v8::ArrayBuffer::Allocator> inner_;
+
+private:
+    size_t max_allocation_size_;
+};
+
+// Also counts all buffers together toward max_memory.
+class BoundedArrayBufferAllocator final : public CappedArrayBufferAllocator
 {
 public:
     BoundedArrayBufferAllocator(size_t max_allocation_size,
                                 size_t memory_limit,
                                 State *st)
-        : inner_(v8::ArrayBuffer::Allocator::NewDefaultAllocator()),
-          max_allocation_size_(
-              max_allocation_size < inner_->MaxAllocationSize()
-                  ? max_allocation_size : inner_->MaxAllocationSize()),
+        : CappedArrayBufferAllocator(max_allocation_size),
           memory_limit_(memory_limit),
           st_(st)
     {
@@ -176,9 +199,6 @@ public:
             st_->allocated_external_bytes.fetch_sub(length, std::memory_order_relaxed);
         inner_->Free(data, length);
     }
-
-    size_t MaxAllocationSize() const override { return max_allocation_size_; }
-    v8::PageAllocator *GetPageAllocator() override { return inner_->GetPageAllocator(); }
 
 private:
     // Never reject small allocations (V8's JSTypedArray::GetBuffer aborts on
@@ -237,8 +257,6 @@ private:
         }
     }
 
-    std::unique_ptr<v8::ArrayBuffer::Allocator> inner_;
-    size_t max_allocation_size_;
     size_t memory_limit_;
     State *st_;
 };
@@ -258,10 +276,55 @@ void dispose_isolate(v8::Isolate *isolate)
     v8::Isolate::Free(isolate);
 }
 
+// Tells values that V8 can't clone from exceptions that user JS throws.
+class SerializerDelegate final : public v8::ValueSerializer::Delegate
+{
+public:
+    explicit SerializerDelegate(v8::Isolate *isolate) : isolate_(isolate) {}
+
+    bool uncloneable() const { return uncloneable_; }
+
+    void ThrowDataCloneError(v8::Local<v8::String> message) override
+    {
+        uncloneable_ = !out_of_memory_; // V8 reports both this way
+        isolate_->ThrowException(v8::Exception::Error(message));
+    }
+
+    v8::Maybe<uint32_t> GetSharedArrayBufferId(v8::Isolate *isolate,
+                                               v8::Local<v8::SharedArrayBuffer>) override
+    {
+        ThrowDataCloneError(v8::String::NewFromUtf8Literal(
+            isolate, "#<SharedArrayBuffer> could not be cloned."));
+        return v8::Nothing<uint32_t>();
+    }
+
+    // V8 writes a corrupt message if this returns nothing without throwing.
+    v8::Maybe<uint32_t> GetWasmModuleTransferId(v8::Isolate *isolate,
+                                                v8::Local<v8::WasmModuleObject>) override
+    {
+        ThrowDataCloneError(v8::String::NewFromUtf8Literal(
+            isolate, "#<Module> could not be cloned."));
+        return v8::Nothing<uint32_t>();
+    }
+
+    void *ReallocateBufferMemory(void *old_buffer, size_t size, size_t *actual_size) override
+    {
+        void *p = Delegate::ReallocateBufferMemory(old_buffer, size, actual_size);
+        out_of_memory_ = !p;
+        return p;
+    }
+
+private:
+    v8::Isolate *isolate_;
+    bool out_of_memory_ = false;
+    bool uncloneable_ = false;
+};
+
 struct Serialized
 {
     uint8_t *data = nullptr;
     size_t   size = 0;
+    bool     uncloneable = false; // why there is no |data|
 
     Serialized() = default;
     Serialized(const Serialized&) = delete;
@@ -272,6 +335,7 @@ struct Serialized
             free(data);
             data = other.data;
             size = other.size;
+            uncloneable = other.uncloneable;
             other.data = nullptr;
             other.size = 0;
         }
@@ -280,9 +344,13 @@ struct Serialized
 
     Serialized(State& st, v8::Local<v8::Value> v)
     {
-        v8::ValueSerializer ser(st.isolate);
+        SerializerDelegate delegate(st.isolate);
+        v8::ValueSerializer ser(st.isolate, &delegate);
         ser.WriteHeader();
-        if (!ser.WriteValue(st.context, v).FromMaybe(false)) return; // exception pending
+        if (!ser.WriteValue(st.context, v).FromMaybe(false)) {
+            uncloneable = delegate.uncloneable();
+            return; // exception pending
+        }
         auto pair = ser.Release();
         data = pair.first;
         size = pair.second;
@@ -409,36 +477,29 @@ void trigger_memory_error(State& st);
 bool serialize_reply(State& st, v8::Local<v8::Value> v, Serialized *out)
 {
     v8::TryCatch try_catch(st.isolate);
-    {
-        Serialized serialized(st, v);
-        if (serialized.data) {
-            *out = std::move(serialized);
-            return true;
-        }
+    *out = Serialized(st, v);
+    // Only filter what V8 can't clone. If a getter threw, calling it again doubles
+    // the work, for each level when it's nested (getter->ruby->eval->getter).
+    if (out->uncloneable) {
+        *out = Serialized();
+        auto recv = v8::Undefined(st.isolate);
+        if (st.safe_context_function->Call(st.safe_context, recv, 1, &v).ToLocal(&v))
+            *out = Serialized(st, v);
     }
-    if (!try_catch.CanContinue()) {
-        try_catch.ReThrow();
-        return false;
-    }
-    auto recv = v8::Undefined(st.isolate);
-    if (!st.safe_context_function->Call(st.safe_context, recv, 1, &v).ToLocal(&v)) {
-        try_catch.ReThrow();
-        return false;
-    }
-    Serialized serialized(st, v);
-    if (serialized.data) {
-        *out = std::move(serialized);
-        return true;
-    }
+    if (out->data) return true;
     try_catch.ReThrow();
     return false;
 }
 
 // throws JS exception on serialization error
-bool reply(State& st, v8::Local<v8::Value> v, bool check_memory = false)
+bool reply(State& st, v8::Local<v8::Value> v, bool check_memory = false,
+           bool *uncloneable = nullptr)
 {
     Serialized serialized;
-    if (!serialize_reply(st, v, &serialized)) return false;
+    if (!serialize_reply(st, v, &serialized)) {
+        if (uncloneable) *uncloneable = serialized.uncloneable;
+        return false;
+    }
     if (check_memory &&
         confirm_external_memory_exceeded(st, /*require_external_growth=*/true)) {
         trigger_memory_error(st);
@@ -458,22 +519,22 @@ bool reply(State& st, v8::Local<v8::Value> result, v8::Local<v8::Value> err,
         v8::Context::Scope context_scope(st.safe_context);
         response = v8::Array::New(st.isolate, 2);
     }
-    response->Set(st.context, 0, result).Check();
-    response->Set(st.context, 1, err).Check();
-    if (reply(st, response, check_memory)) return true;
+    // Not Set(), that can call setters on Array.prototype or Object.prototype.
+    response->CreateDataProperty(st.context, 0, result).Check();
+    response->CreateDataProperty(st.context, 1, err).Check();
+    bool uncloneable = false;
+    if (reply(st, response, check_memory, &uncloneable)) return true;
     if (st.terminate_requested.load() || !try_catch.CanContinue()) {
         if (try_catch.HasCaught())
             try_catch.ReThrow();
         return false;
     }
-    v8::String::Utf8Value s(st.isolate, try_catch.Exception());
-    const char *message = *s ? *s : "unexpected failure";
-    // most serialization errors will be DataCloneErrors but not always
-    // DataCloneErrors are not directly detectable so use a heuristic
-    if (!strstr(message, "could not be cloned")) {
+    if (!uncloneable) {
         try_catch.ReThrow();
         return false;
     }
+    v8::String::Utf8Value s(st.isolate, try_catch.Exception());
+    const char *message = *s ? *s : "unexpected failure";
     // return an {"error": "foo could not be cloned"} object
     v8::Local<v8::Object> error;
     {
@@ -485,8 +546,8 @@ bool reply(State& st, v8::Local<v8::Value> result, v8::Local<v8::Value> err,
     if (!v8::String::NewFromUtf8(st.isolate, message).ToLocal(&val)) {
         val = v8::String::NewFromUtf8Literal(st.isolate, "unexpected error");
     }
-    error->Set(st.context, key, val).Check();
-    response->Set(st.context, 0, error).Check();
+    error->CreateDataProperty(st.context, key, val).Check();
+    response->CreateDataProperty(st.context, 0, error).Check();
     if (!reply(st, response, check_memory)) {
         if (!st.terminate_requested.load() && try_catch.HasCaught())
             try_catch.ReThrow();
@@ -788,6 +849,28 @@ v8::Local<v8::Context> new_context(v8::Isolate *isolate)
     return context;
 }
 
+// Where a snapshot keeps the context for new_safe_context().
+constexpr size_t kSafeContextIndex = 0;
+
+// Creates a context that no snapshot script has run in, unlike Context::New().
+v8::Local<v8::Context> new_safe_context(v8::Isolate *isolate)
+{
+    v8::Local<v8::Context> context;
+    if (v8::Context::FromSnapshot(isolate, kSafeContextIndex).ToLocal(&context)) return context;
+    // Not using a snapshot, or one from a version that didn't add this context.
+    return v8::Context::New(isolate);
+}
+
+void is_map(const v8::FunctionCallbackInfo<v8::Value>& info)
+{
+    info.GetReturnValue().Set(info[0]->IsMap());
+}
+
+void is_set(const v8::FunctionCallbackInfo<v8::Value>& info)
+{
+    info.GetReturnValue().Set(info[0]->IsSet());
+}
+
 extern "C" State *v8_thread_init(Context *c, const uint8_t *snapshot_buf,
                                  size_t snapshot_len, int64_t max_memory,
                                  int verbose_exceptions)
@@ -822,7 +905,7 @@ extern "C" State *v8_thread_init(Context *c, const uint8_t *snapshot_buf,
         v8::Locker locker(st.isolate);
         v8::Isolate::Scope isolate_scope(st.isolate);
         v8::HandleScope handle_scope(st.isolate);
-        st.safe_context = v8::Context::New(st.isolate);
+        st.safe_context = new_safe_context(st.isolate);
         st.context = new_context(st.isolate);
         v8::Context::Scope context_scope(st.context);
         {
@@ -836,14 +919,13 @@ extern "C" State *v8_thread_init(Context *c, const uint8_t *snapshot_buf,
             auto function_v = script->Run(st.safe_context).ToLocalChecked();
             auto function = v8::Function::Cast(*function_v);
             auto recv = v8::Undefined(st.isolate);
-            v8::Local<v8::Value> arg = st.context->Global();
-            // grant the safe context access to the user context's globalThis
-            st.safe_context->SetSecurityToken(st.context->GetSecurityToken());
+            v8::Local<v8::Value> args[] = {
+                v8::Function::New(st.safe_context, is_map).ToLocalChecked(),
+                v8::Function::New(st.safe_context, is_set).ToLocalChecked(),
+            };
             function_v =
-                function->Call(st.safe_context, recv, 1, &arg)
+                function->Call(st.safe_context, recv, 2, args)
                 .ToLocalChecked();
-            // revoke access again now that the script did its one-time setup
-            st.safe_context->UseDefaultSecurityToken();
             st.safe_context_function = v8::Local<v8::Function>::Cast(function_v);
         }
         // Enable GC and allocator enforcement only after internal setup
@@ -875,10 +957,10 @@ void v8_api_callback(const v8::FunctionCallbackInfo<v8::Value>& info)
         request = v8::Array::New(st.isolate, 1 + info.Length());
     }
     for (int i = 0, n = info.Length(); i < n; i++) {
-        request->Set(st.context, i, sanitize(st, info[i])).Check();
+        request->CreateDataProperty(st.context, i, sanitize(st, info[i])).Check();
     }
     auto id = v8::Int32::New(st.isolate, cb->id);
-    request->Set(st.context, info.Length(), id).Check(); // callback id
+    request->CreateDataProperty(st.context, info.Length(), id).Check(); // callback id
     {
         Serialized serialized(st, request);
         if (!serialized.data) return; // exception pending
@@ -1307,7 +1389,7 @@ extern "C" void v8_heap_stats(State *pst)
     do {                                                                \
         auto key = v8::String::NewFromUtf8Literal(st.isolate, #name);   \
         auto val = v8::Number::New(st.isolate, s.name());               \
-        response->Set(st.context, key, val).Check();                    \
+        response->CreateDataProperty(st.context, key, val).Check();     \
     } while (0)
     PROP(total_heap_size);
     PROP(total_heap_size);
@@ -1486,7 +1568,7 @@ extern "C" int v8_snapshot_validate(const uint8_t *data, size_t n,
 // Stops Snapshot.new from making a snapshot that aborts the process, either right
 // away or when a context is created from it. Runs before the snapshot script and
 // returns a function to call after it. That function returns a string if the script
-// did something unsupported, or a function for new_context() to call if needed.
+// did something unsupported, or else a function for new_context() to call.
 //
 // Keep all guard state in a JavaScript closure. Do not install a native callback
 // or External global, because a retained property descriptor would otherwise make
@@ -1507,14 +1589,18 @@ static const char snapshot_guard_source[] = R"js(
     // globalThis.Intl for an accessor that records any use.
     const original = Intl
     let used = false
-    const get = function() {
-        used = true
-        return original
+    const accessor = {
+        configurable: true,
+        enumerable: false,
+        get() {
+            used = true
+            return original
+        },
+        set() {
+            used = true
+        }
     }
-    const set = function() {
-        used = true
-    }
-    defineProperty(global, "Intl", { configurable: true, enumerable: false, get, set })
+    defineProperty(global, "Intl", accessor)
 
     // V8 adds these properties, and some globals, to each context it creates from
     // a snapshot. It aborts if one already exists or its object isn't extensible.
@@ -1528,6 +1614,9 @@ static const char snapshot_guard_source[] = R"js(
         [Iterator.prototype, "Iterator.prototype", "includes"]
     ].map(([object, name, key]) => ({ object, name, key, descriptor: undefined }))
     const restore = function() {
+        // Keep this alive until now, even if there is nothing to restore. The script
+        // can have a FinalizationRegistry waiting for its functions to go away.
+        void accessor
         for (let i = 0; i < added.length; i++) {
             const { object, key, descriptor } = added[i]
             if (descriptor) defineProperty(object, key, descriptor)
@@ -1537,7 +1626,6 @@ static const char snapshot_guard_source[] = R"js(
     return function() {
         if (used) return "Intl" + unsupported
         if (!isExtensible(global)) return "Making globalThis non-extensible" + unsupported
-        let result
         for (let i = 0; i < added.length; i++) {
             const entry = added[i]
             const { object, name, key } = entry
@@ -1548,12 +1636,12 @@ static const char snapshot_guard_source[] = R"js(
                 return "Making " + name + "." + key + " non-configurable" + unsupported
             }
             entry.descriptor = setPrototypeOf(descriptor, null)
-            result = restore
         }
         // Only replace our accessor. If the script deliberately replaced
         // or deleted Intl, leave that change in the snapshot.
         const current = getOwnPropertyDescriptor(global, "Intl")
-        if (current && hasOwn(current, "get") && current.get === get) {
+        if (current && hasOwn(current, "get") &&
+            current.get === accessor.get && current.set === accessor.set) {
             if (!current.configurable) return "Making globalThis.Intl non-configurable" + unsupported
             defineProperty(global, "Intl", {
                 __proto__: null,
@@ -1563,7 +1651,7 @@ static const char snapshot_guard_source[] = R"js(
                 writable: true
             })
         }
-        return result
+        return restore
     }
 })()
 )js";
@@ -1591,6 +1679,8 @@ int run_snapshot_script(v8::Isolate *isolate, v8::Local<v8::Context> context,
                         std::vector<char> *errbuf)
 {
     int cause = INTERNAL_ERROR;
+    // Don't keep the script's result alive, see run_finalizers().
+    v8::HandleScope handle_scope(isolate);
     auto type = v8::NewStringType::kNormal;
     v8::Local<v8::String> source;
     if (v8::String::NewFromUtf8(isolate, *code, type, code.length()).ToLocal(&source)) {
@@ -1620,6 +1710,22 @@ int run_snapshot_script(v8::Isolate *isolate, v8::Local<v8::Context> context,
     return cause;
 }
 
+// V8 aborts if a FinalizationRegistry still has callbacks to run when it makes
+// the snapshot. So run them now, until there are no more. Returns false if that
+// doesn't end because the callbacks keep registering objects that are garbage.
+bool run_finalizers(v8::Isolate *isolate)
+{
+    int tasks = 0;
+    for (int i = 0; i < 10; i++) {
+        isolate->LowMemoryNotification();
+        if (!v8::platform::PumpMessageLoop(platform, isolate)) return true;
+        // Callbacks can also trigger a gc, which queues the next callback.
+        while (v8::platform::PumpMessageLoop(platform, isolate))
+            if (++tasks == 1000) return false;
+    }
+    return false;
+}
+
 int snapshot(bool is_warmup, bool verbose_exceptions,
              const v8::String::Utf8Value& code,
              v8::StartupData blob, v8::StartupData *result,
@@ -1629,10 +1735,11 @@ int snapshot(bool is_warmup, bool verbose_exceptions,
         set_error_message(*errbuf, cause, message);
         return cause;
     };
-    std::unique_ptr<v8::ArrayBuffer::Allocator> allocator(
-        v8::ArrayBuffer::Allocator::NewDefaultAllocator());
+    // V8 aborts if the size or maxByteLength of a buffer in the snapshot doesn't
+    // fit in 32 bits.
+    CappedArrayBufferAllocator allocator(std::numeric_limits<uint32_t>::max());
     v8::Isolate::CreateParams params;
-    params.array_buffer_allocator = allocator.get();
+    params.array_buffer_allocator = &allocator;
     // An empty loaded snapshot means "start from V8's built-in snapshot", just
     // like Context.new. Passing a non-null StartupData with raw_size == 0 to
     // SnapshotCreator trips CHECK(!artifacts) during warmup.
@@ -1649,6 +1756,12 @@ int snapshot(bool is_warmup, bool verbose_exceptions,
     auto mode = is_warmup
         ? v8::SnapshotCreator::FunctionCodeHandling::kKeep
         : v8::SnapshotCreator::FunctionCodeHandling::kClear;
+    {
+        v8::HandleScope handle_scope(isolate);
+        size_t index = snapshot_creator.AddContext(new_safe_context(isolate));
+        assert(index == kSafeContextIndex);
+        (void)index;
+    }
     {
         // Keep script-created values out of the scope that is alive when
         // CreateBlob() runs. V8's own warmup implementation uses separate
@@ -1671,14 +1784,18 @@ int snapshot(bool is_warmup, bool verbose_exceptions,
                                         code, errbuf);
         if (cause) return cause;
         if (!is_warmup) {
+            // Before finish_guard, which has to see what the callbacks did.
+            if (!run_finalizers(isolate)) {
+                return fail(RUNTIME_ERROR, "Registering garbage from every FinalizationRegistry "
+                                           "callback is not supported in Snapshot.new scripts");
+            }
             auto recv = v8::Undefined(isolate);
             v8::Local<v8::Value> outcome;
             if (!finish_guard->Call(context, recv, 0, nullptr).ToLocal(&outcome))
                 return fail(INTERNAL_ERROR, "failed to finish snapshot guard");
             if (outcome->IsString())
                 return fail(RUNTIME_ERROR, *v8::String::Utf8Value(isolate, outcome));
-            if (outcome->IsFunction())
-                context->SetEmbedderDataV2(kSnapshotRestoreSlot, outcome);
+            context->SetEmbedderDataV2(kSnapshotRestoreSlot, outcome);
             snapshot_creator.SetDefaultContext(context);
         }
     }
@@ -1823,6 +1940,11 @@ extern "C" void v8_terminate_execution(State *pst)
     request_termination(pst, NON_WATCHDOG_TERMINATION);
 }
 
+extern "C" void v8_terminate_interrupt(State *pst)
+{
+    request_termination(pst, INTERRUPT_TERMINATION);
+}
+
 extern "C" void v8_terminate_watchdog(State *pst)
 {
     request_termination(pst, WATCHDOG_TERMINATION);
@@ -1839,12 +1961,21 @@ extern "C" void v8_cancel_watchdog_termination(State *pst)
 }
 
 // called from ruby thread
-extern "C" void v8_cancel_terminate_execution(State *pst)
+extern "C" void v8_cancel_interrupt_termination(State *pst)
 {
+    State& st = *pst;
+    if (st.javascript_call_depth > 0) {
+        // The enclosing call still has to end if it timed out or was stopped.
+        st.terminate_requested.fetch_and(~INTERRUPT_TERMINATION);
+    } else {
+        st.terminate_requested.store(0);
+        st.err_reason = NO_ERROR;
+    }
     // TerminateExecution can race with V8 completing and queue a termination
     // for the next entry without IsExecutionTerminating() becoming true.
-    pst->terminate_requested.store(0);
-    pst->isolate->CancelTerminateExecution();
+    st.isolate->CancelTerminateExecution();
+    if (st.terminate_requested.load())
+        st.isolate->TerminateExecution();
 }
 
 extern "C" void v8_single_threaded_enter(State *pst, Context *c, void (*f)(Context *c))

@@ -105,8 +105,7 @@ typedef struct Context
     int depth;     // call depth, protected by |rr_mtx|
     int initialized;
     // protected by |mtx|; RW for ruby threads, RO for v8 thread;
-    // atomic because context_stop (which can be called from other ruby
-    // threads) writes it without holding |mtx|, to avoid deadlocking
+    // atomic because ruby threads also read it without holding |mtx|
     // 1=shut down v8, 2=free memory; note that only the v8 thread
     // frees the memory and it intentionally stays around until
     // the ruby object is gc'd, otherwise lifecycle management
@@ -114,17 +113,18 @@ typedef struct Context
     atomic_int quit;
     int verbose_exceptions;
     int64_t idle_gc, max_memory, timeout;
-    struct State *pst; // used by v8 thread
+    // the v8 thread frees it when it exits, so in ruby threads hold |mtx| and
+    // check for NULL; in single-threaded mode it lasts as long as the ruby object
+    struct State *pst;
     VALUE procs;       // array of js -> ruby callbacks
     VALUE exception;   // pending exception or Qnil
-    int pending_jump_tag; // non-exception jump to replay after the roundtrip
     Buf req, res;      // ruby->v8 request/response, mediated by |mtx| and |cv|
     Buf v8_req;        // stable v8-side copy of a request returned by v8_roundtrip
     int res_ready;     // protected by |mtx|; response may be filled before ready
     Buf snapshot;
     pthread_t single_threaded_thr;
-    pid_t single_threaded_pid;
-    int single_threaded_thr_started;
+    pid_t single_threaded_pid; // to detect forks; protected by the GVL
+    int single_threaded_thr_started; // protected by |mtx|
     // |rr_mtx| stands for "recursive ruby mutex"; it's used to exclude
     // other ruby threads but allow reentrancy from the same ruby thread
     // (think ruby->js->ruby->js calls)
@@ -236,6 +236,7 @@ struct rendezvous_nogvl
     atomic_int active;
     atomic_int interrupted;
     int started, finished, has_rr_mtx;
+    int jump_tag; // set if a callback ended with Thread#kill, throw, etc.
 };
 
 struct rendezvous_des
@@ -281,7 +282,7 @@ static void put(DesCtx *c, VALUE v)
             *b = v;
         } else {
             if (!c->tos->verbatim_keys)
-                *b = rb_funcall(*b, rb_intern("to_s"), 0);
+                *b = rb_obj_as_string(*b); // always a string, unlike calling to_s
             rb_hash_aset(*a, *b, v);
             *b = Qundef;
         }
@@ -406,10 +407,10 @@ static void des_string(void *arg, const char *s, size_t n)
     put(arg, rb_utf8_str_new(s, n));
 }
 
-static VALUE str_encode_bang(VALUE v)
+// Don't call String#encode, ruby code can redefine it to return anything.
+static VALUE str_to_utf8(VALUE v)
 {
-    // TODO cache these? this function can get called often
-    return rb_funcall(v, rb_intern("encode!"), 1, rb_str_new_cstr("UTF-8"));
+    return rb_str_encode(v, rb_enc_from_encoding(rb_utf8_encoding()), 0, Qnil);
 }
 
 // Ruby loads encodings and converters on first use, inside whatever call needs
@@ -421,8 +422,8 @@ static VALUE load_encodings(RB_BLOCK_CALL_FUNC_ARGLIST(yielded, data))
     latin1_encoding = rb_enc_find("ISO-8859-1");
     utf16le_encoding = rb_enc_find("UTF-16LE");
     // non-ASCII because Ruby skips the converter for plain ASCII strings
-    str_encode_bang(rb_enc_str_new("\xE9", 1, latin1_encoding));
-    str_encode_bang(rb_enc_str_new("\xE9\0", 2, utf16le_encoding));
+    str_to_utf8(rb_enc_str_new("\xE9", 1, latin1_encoding));
+    str_to_utf8(rb_enc_str_new("\xE9\0", 2, utf16le_encoding));
     return Qnil;
 }
 
@@ -436,7 +437,7 @@ static void des_string8(void *arg, const uint8_t *s, size_t n)
         return;
     if (c->transcode_latin1) {
         v = rb_enc_str_new((char *)s, n, latin1_encoding);
-        v = str_encode_bang(v); // cannot fail
+        v = str_to_utf8(v); // cannot fail
     } else {
         v = rb_enc_str_new((char *)s, n, rb_ascii8bit_encoding());
     }
@@ -464,7 +465,7 @@ static void des_string16(void *arg, const void *s, size_t n)
     v = rb_enc_str_new((char *)s, n, utf16le_encoding);
     // JS strings can contain unmatched or illegal surrogate pairs
     // that Ruby won't decode; return the string as-is in that case
-    put(c, rb_rescue2(str_encode_bang, v, keep_utf16, v, rb_eEncodingError, (VALUE)0));
+    put(c, rb_rescue2(str_to_utf8, v, keep_utf16, v, rb_eEncodingError, (VALUE)0));
 }
 
 // ruby doesn't really have a concept of a byte array so store it as
@@ -953,20 +954,24 @@ static void host_v8_thread_main(Context *c, struct State *pst)
             if (c->idle_gc > 0) {
                 deadline = deadline_ms(c->idle_gc);
                 pthread_cond_timedwait(&c->cv, &c->mtx, &deadline);
-                if (deadline_exceeded(deadline) && !issued_idle_gc) {
+                // |res_ready| means that a ruby thread can still access |pst|
+                if (deadline_exceeded(deadline) && !issued_idle_gc && !c->res_ready) {
+                    pthread_mutex_unlock(&c->mtx); // can take long
                     engine_api.v8_low_memory_notification(c->pst);
+                    pthread_mutex_lock(&c->mtx);
                     issued_idle_gc = true;
                 }
             } else {
                 pthread_cond_wait(&c->cv, &c->mtx);
             }
+            continue; // new request, spurious wakeup or quit signal
         }
-        if (!c->req.len)
-            continue; // spurious wakeup or quit signal from other thread
         dispatch(c);
         issued_idle_gc = false;
         pthread_cond_signal(&c->cv);
     }
+    c->pst = NULL; // the caller frees it next
+    pthread_mutex_unlock(&c->mtx);
 }
 
 // called from engine via host callback table
@@ -1050,6 +1055,7 @@ static void *v8_thread_start(void *arg)
     barrier_wait(&c->early_init);
     v8_once_init();
     engine_api.v8_thread_init(c, c->snapshot.buf, c->snapshot.len, c->max_memory, c->verbose_exceptions);
+    pthread_mutex_lock(&c->mtx);
     while (c->quit < 2)
         pthread_cond_wait(&c->cv, &c->mtx);
     context_destroy(c);
@@ -1127,19 +1133,19 @@ static VALUE callback_exception_to_s(VALUE exception)
     return message;
 }
 
-static VALUE callback_exception_from_state(int state, int *pending_jump_tag)
+// called after rb_protect caught something
+static VALUE callback_exception(struct rendezvous_nogvl *a, int state)
 {
     VALUE exception = rb_errinfo();
-    rb_set_errinfo(Qnil);
     if (RB_TYPE_P(exception, T_OBJECT) &&
         rb_obj_is_kind_of(exception, rb_eException)) {
+        rb_set_errinfo(Qnil);
         return exception;
     }
-    // Thread#kill and other non-exception jumps leave a sentinel or internal
-    // throw data in errinfo; do not hand that to rb_funcall/rb_exc_raise.
-    // Replay the jump once the V8 roundtrip has fully unwound.
-    if (state && pending_jump_tag && !*pending_jump_tag)
-        *pending_jump_tag = state;
+    // JS must not go on after Thread#kill, throw, etc., like it can after an
+    // exception. rendezvous_no_des_body stops it and continues the jump. That
+    // needs errinfo as it is now, so don't touch it, or run ruby code, until then.
+    a->jump_tag = state;
     return Qnil;
 }
 
@@ -1164,7 +1170,7 @@ static void *rendezvous_callback(void *arg)
     c = a->context;
     r = rb_protect(rendezvous_callback_do, (VALUE)a, &exc);
     if (exc) {
-        c->exception = callback_exception_from_state(exc, &c->pending_jump_tag);
+        c->exception = callback_exception(a, exc);
         goto fail;
     }
     ser_init1(&s, 'c'); // callback reply
@@ -1175,7 +1181,7 @@ static void *rendezvous_callback(void *arg)
         // A Ruby conversion hook, Check_Type(), or stack overflow escaped
         // serialize().  Keep the V8 thread waiting for a reply and turn it
         // into a normal callback exception instead.
-        c->exception = callback_exception_from_state(exc, &c->pending_jump_tag);
+        c->exception = callback_exception(a, exc);
         ser_reset(&s);
         goto fail;
     }
@@ -1183,7 +1189,7 @@ static void *rendezvous_callback(void *arg)
         VALUE exception = rb_protect(callback_internal_error,
                                      (VALUE)s.err, &exc);
         if (exc) {
-            c->exception = callback_exception_from_state(exc, &c->pending_jump_tag);
+            c->exception = callback_exception(a, exc);
         } else {
             c->exception = exception;
         }
@@ -1201,7 +1207,7 @@ fail:
         VALUE original_exception = c->exception;
         r = rb_protect(callback_exception_to_s, c->exception, &exc);
         if (exc) {
-            callback_exception_from_state(exc, &c->pending_jump_tag);
+            callback_exception(a, exc);
             r = Qnil;
         }
         // to_s can re-enter the context and consume c->exception. Keep the
@@ -1236,6 +1242,7 @@ static void *single_threaded_runner(void *arg)
     return NULL;
 }
 
+// called with GVL held, so that only one thread does this
 static int single_threaded_recover_after_fork(Context *c)
 {
     pthread_condattr_t cattr;
@@ -1243,8 +1250,10 @@ static int single_threaded_recover_after_fork(Context *c)
     int r;
 
     pid = getpid();
-    if (!c->single_threaded_thr_started || c->single_threaded_pid == pid)
+    if (c->single_threaded_pid == pid)
         return 0;
+    if (!c->single_threaded_thr_started)
+        goto out;
     if (c->depth || c->req.len || c->res.len)
         return EBUSY;
 
@@ -1259,20 +1268,18 @@ static int single_threaded_recover_after_fork(Context *c)
         return r;
 
     c->single_threaded_thr_started = 0;
+out:
     c->single_threaded_pid = pid;
     return 0;
 }
 
+// called with |mtx| held
 static int single_threaded_runner_start(Context *c)
 {
-    pid_t pid;
     int r;
 
-    pid = getpid();
-    if (c->single_threaded_thr_started && c->single_threaded_pid == pid)
+    if (c->single_threaded_thr_started)
         return 0;
-    c->single_threaded_thr_started = 0;
-    c->single_threaded_pid = pid;
     r = pthread_create(&c->single_threaded_thr, NULL, single_threaded_runner, c);
     if (!r)
         c->single_threaded_thr_started = 1;
@@ -1301,8 +1308,6 @@ static inline void *rendezvous_nogvl(void *arg)
     a = arg;
     c = a->context;
     if (!a->started) {
-        if (single_threaded && (r = single_threaded_recover_after_fork(c)))
-            return (void *)(intptr_t)r;
         pthread_mutex_lock(&c->rr_mtx);
         a->has_rr_mtx = 1;
         if (c->depth > 0 && c->depth%50 == 0) { // TODO stop steep recursion
@@ -1346,7 +1351,7 @@ next:
         pthread_mutex_unlock(&c->mtx);
         return (void *)(intptr_t)EINTR;
     }
-    if (!c->res_ready && atomic_load(&c->quit)) {
+    if (atomic_load(&c->quit)) { // the response can be from interrupted JS
         buf_reset(a->req);
         pthread_mutex_unlock(&c->mtx);
         a->finished = 1;
@@ -1361,6 +1366,8 @@ next:
     if (*a->res->buf == 'c') { // js -> ruby callback?
         rb_thread_call_with_gvl(rendezvous_callback, a);
         buf_reset(a->res);
+        if (a->jump_tag)
+            return (void *)(intptr_t)EINTR;
         if (atomic_load(&c->quit)) {
             buf_reset(a->req);
             a->finished = 1;
@@ -1382,19 +1389,12 @@ static void rendezvous_ubf(void *arg)
     a = arg;
     if (!atomic_load(&a->active))
         return;
-    atomic_store(&a->interrupted, 1);
     c = a->context;
+    // without the lock, the wakeup gets lost if the thread is about to wait
+    pthread_mutex_lock(&c->mtx);
+    atomic_store(&a->interrupted, 1);
     pthread_cond_broadcast(&c->cv);
-}
-
-static void terminate_ubf(void *arg)
-{
-    Context *c;
-
-    c = arg;
-    if (c->pst)
-        engine_api.v8_terminate_execution(c->pst);
-    pthread_cond_broadcast(&c->cv);
+    pthread_mutex_unlock(&c->mtx);
 }
 
 static void *rendezvous_cancel_nogvl(void *arg)
@@ -1408,9 +1408,11 @@ static void *rendezvous_cancel_nogvl(void *arg)
     a = arg;
     c = a->context;
     atomic_store(&a->active, 0);
-    if (c->pst)
-        engine_api.v8_terminate_execution(c->pst);
     pthread_mutex_lock(&c->mtx);
+    if (c->pst)
+        engine_api.v8_terminate_interrupt(c->pst);
+    if (a->req->len) // v8 still waits for the callback that set |jump_tag|
+        buf_move(a->req, &c->req);
     pthread_cond_broadcast(&c->cv);
     while (!atomic_load(&c->quit)) {
         while (!c->res_ready && !atomic_load(&c->quit))
@@ -1425,14 +1427,15 @@ static void *rendezvous_cancel_nogvl(void *arg)
         buf_put(&c->req, terminated, sizeof(terminated) - 1);
         pthread_cond_signal(&c->cv);
     }
+    // Leave |v8_req| alone. If another thread disposed the context, v8 can still
+    // be reading it, and has to stay terminated so that the v8 thread exits.
     buf_reset(&c->req);
     buf_reset(&c->res);
-    buf_reset(&c->v8_req);
     c->res_ready = 0;
+    if (!atomic_load(&c->quit))
+        engine_api.v8_cancel_interrupt_termination(c->pst);
     pthread_cond_broadcast(&c->cv);
     pthread_mutex_unlock(&c->mtx);
-    if (c->pst)
-        engine_api.v8_cancel_terminate_execution(c->pst);
     a->finished = 1;
     rendezvous_release(a);
     return NULL;
@@ -1452,26 +1455,43 @@ static VALUE rendezvous_no_des_body(VALUE arg)
         atomic_store(&a->active, 1);
         r = rb_nogvl(rendezvous_nogvl, a, rendezvous_ubf, a, RB_NOGVL_INTR_FAIL);
         atomic_store(&a->active, 0);
+        if (a->jump_tag)
+            rb_jump_tag(a->jump_tag); // rendezvous_no_des_ensure stops v8
         if (a->finished || (r && (int)(intptr_t)r != EINTR))
             return LONG2NUM((long)(intptr_t)r);
         rb_thread_check_ints();
     }
 }
 
+static VALUE rendezvous_cancel(VALUE arg)
+{
+    rb_nogvl(rendezvous_cancel_nogvl, (void *)arg, NULL, NULL, 0);
+    return Qnil;
+}
+
 static VALUE rendezvous_no_des_ensure(VALUE arg)
 {
     struct rendezvous_nogvl *a;
+    int state, jump_tag;
 
     a = (void *)arg;
-    if (a->started && !a->finished)
-        rb_nogvl(rendezvous_cancel_nogvl, a, NULL, NULL, 0);
+    jump_tag = 0;
+    // rb_nogvl raises pending interrupts before it calls the function. Retry
+    // until it did, or |rr_mtx| stays locked, and then continue the last one.
+    while (a->started && !a->finished) {
+        rb_protect(rendezvous_cancel, arg, &state);
+        if (state)
+            jump_tag = state;
+    }
     buf_reset(a->req);
+    if (jump_tag)
+        rb_jump_tag(jump_tag);
     return Qnil;
 }
 
 static void rendezvous_no_des(Context *c, Buf *req, Buf *res)
 {
-    void *r;
+    int r;
     VALUE rv;
     struct rendezvous_nogvl a;
 
@@ -1483,6 +1503,10 @@ static void rendezvous_no_des(Context *c, Buf *req, Buf *res)
         buf_reset(req);
         rb_raise(context_disposed_error, "disposed context");
     }
+    if (single_threaded && (r = single_threaded_recover_after_fork(c))) {
+        buf_reset(req);
+        goto fail;
+    }
     a.context = c;
     a.req = req;
     a.res = res;
@@ -1491,13 +1515,16 @@ static void rendezvous_no_des(Context *c, Buf *req, Buf *res)
     a.started = 0;
     a.finished = 0;
     a.has_rr_mtx = 0;
+    a.jump_tag = 0;
     rv = rb_ensure(rendezvous_no_des_body, (VALUE)&a,
                    rendezvous_no_des_ensure, (VALUE)&a);
-    r = (void *)(intptr_t)NUM2LONG(rv);
-    if ((int)(intptr_t)r == ECANCELED)
+    r = NUM2INT(rv);
+    if (r == ECANCELED)
         rb_raise(context_disposed_error, "disposed context");
-    if (r)
-        rb_raise(runtime_error, "single-threaded runner: %s", strerror((int)(intptr_t)r));
+    if (!r)
+        return;
+fail:
+    rb_raise(runtime_error, "single-threaded runner: %s", strerror(r));
 }
 
 // send request to & receive reply from v8 thread; takes ownership of |req|
@@ -1509,12 +1536,6 @@ static VALUE rendezvous1(Context *c, Buf *req, DesCtx *d)
     int exc;
 
     rendezvous_no_des(c, req, &res); // takes ownership of |req|
-    int jump_tag = c->pending_jump_tag;
-    c->pending_jump_tag = 0;
-    if (jump_tag) {
-        buf_reset(&res);
-        rb_jump_tag(jump_tag);
-    }
     r = c->exception;
     c->exception = Qnil;
     // if js land didn't handle exception from ruby callback, re-raise it now
@@ -1705,7 +1726,7 @@ static void *context_free_do(void *arg)
         context_abandon(c);
         return NULL;
     }
-    if (single_threaded && c->single_threaded_thr_started && c->single_threaded_pid == getpid()) {
+    if (c->single_threaded_thr_started) {
         pthread_mutex_lock(&c->mtx);
         atomic_store(&c->quit, 2);
         pthread_cond_signal(&c->cv);
@@ -1812,79 +1833,75 @@ static VALUE context_attach(VALUE self, VALUE name, VALUE proc)
 static void *context_dispose_do(void *arg)
 {
     Context *c;
-    int r;
+    int busy;
 
     c = arg;
-    if (single_threaded) {
-        if ((r = single_threaded_recover_after_fork(c)))
-            return (void *)(intptr_t)r;
-    }
-    if (c->depth > 0) {
-        r = pthread_mutex_trylock(&c->rr_mtx);
-        if (!r) {
-            pthread_mutex_unlock(&c->rr_mtx);
+    // |rr_mtx| is recursive. If we get it while |depth| > 0, then we're inside a
+    // callback of this context, and v8 can't stop before that callback returns.
+    if (!pthread_mutex_trylock(&c->rr_mtx)) {
+        busy = c->depth > 0;
+        pthread_mutex_unlock(&c->rr_mtx);
+        if (busy)
             return (void *)(intptr_t)EBUSY;
-        }
-        if (r != EBUSY)
-            return (void *)(intptr_t)r;
+    }
+    pthread_mutex_lock(&c->mtx);
+    if (!atomic_load(&c->quit)) { // else another thread got here first
+        atomic_store(&c->quit, 1);
         if (c->pst)
             engine_api.v8_terminate_execution(c->pst);
-        pthread_cond_broadcast(&c->cv);
-    }
-    if (single_threaded) {
-        pthread_mutex_lock(&c->mtx);
-        while (c->req.len || c->res.len)
-            pthread_cond_wait(&c->cv, &c->mtx);
-        atomic_store(&c->quit, 1);   // disposed
-        if (c->single_threaded_thr_started && c->single_threaded_pid == getpid()) {
-            pthread_cond_signal(&c->cv);
+        pthread_cond_broadcast(&c->cv); // both sides can be waiting
+        if (c->single_threaded_thr_started) {
             pthread_mutex_unlock(&c->mtx);
             pthread_join(c->single_threaded_thr, NULL);
             pthread_mutex_lock(&c->mtx);
             c->single_threaded_thr_started = 0;
+            pthread_cond_broadcast(&c->cv);
         }
-        pthread_mutex_unlock(&c->mtx);
-    } else {
-        pthread_mutex_lock(&c->mtx);
-        while (c->req.len || c->res.len)
-            pthread_cond_wait(&c->cv, &c->mtx);
-        atomic_store(&c->quit, 1);   // disposed
-        pthread_cond_signal(&c->cv); // wake up v8 thread
-        pthread_mutex_unlock(&c->mtx);
     }
+    // no thread may be left when this returns, or it's not safe to fork
+    while (c->single_threaded_thr_started)
+        pthread_cond_wait(&c->cv, &c->mtx);
+    pthread_mutex_unlock(&c->mtx);
     return NULL;
 }
 
 static VALUE context_dispose(VALUE self)
 {
     Context *c;
-    void *r;
+    void *p;
+    int r;
 
     TypedData_Get_Struct(self, Context, &context_type, c);
     if (!c->initialized) {
         atomic_store(&c->quit, 1);
         return Qnil;
     }
-    r = rb_thread_call_without_gvl(context_dispose_do, c, terminate_ubf, c);
-    if (r)
-        rb_raise(runtime_error, "context dispose: %s", strerror((int)(intptr_t)r));
-    return Qnil;
+    if (single_threaded && (r = single_threaded_recover_after_fork(c)))
+        goto fail;
+    // no unblock function: it already stops v8, so it doesn't wait for long
+    p = rb_thread_call_without_gvl(context_dispose_do, c, NULL, NULL);
+    r = (int)(intptr_t)p;
+    if (!r)
+        return Qnil;
+fail:
+    rb_raise(runtime_error, "context dispose: %s", strerror(r));
+    return Qnil; // pacify compiler
 }
 
 static VALUE context_stop(VALUE self)
 {
     Context *c;
 
-    // does not grab |mtx| because Context.stop can be called from another
-    // thread and then we deadlock if e.g. the V8 thread busy-loops in JS
     TypedData_Get_Struct(self, Context, &context_type, c);
     if (!c->initialized)
         rb_raise(mini_racer_error, "uninitialized context");
     if (atomic_load(&c->quit))
         rb_raise(context_disposed_error, "disposed context");
-    if (!c->pst)
-        rb_raise(mini_racer_error, "uninitialized context");
-    engine_api.v8_terminate_execution(c->pst);
+    // can't deadlock: the v8 thread doesn't hold |mtx| while it runs JS
+    pthread_mutex_lock(&c->mtx);
+    if (c->pst)
+        engine_api.v8_terminate_execution(c->pst);
+    pthread_mutex_unlock(&c->mtx);
     return Qnil;
 }
 
@@ -2174,6 +2191,7 @@ static VALUE context_initialize(int argc, VALUE *argv, VALUE self)
     while (RARRAY_LENINT(a)) {
         v = rb_ary_pop(a);
         k = rb_ary_pop(a);
+        Check_Type(k, T_SYMBOL); // Context.new(**{"timeout" => 1}) is valid ruby
         k = rb_sym2str(k);
         s = RSTRING_PTR(k);
         if (!strcmp(s, "ensure_gc_after_idle")) {
@@ -2212,6 +2230,7 @@ init:
                                            c->max_memory, c->verbose_exceptions);
         if (!c->pst)
             rb_raise(runtime_error, "Context.initialize: failed to initialize V8 state");
+        c->single_threaded_pid = getpid();
         c->initialized = 1;
     } else {
         cause = "pthread_attr_init";
@@ -2391,9 +2410,10 @@ static const char *engine_api_missing_field(const MiniRacerEngineApi *api)
     if (!api->v8_snapshot_validate) return "v8_snapshot_validate";
     if (!api->v8_low_memory_notification) return "v8_low_memory_notification";
     if (!api->v8_terminate_execution) return "v8_terminate_execution";
+    if (!api->v8_terminate_interrupt) return "v8_terminate_interrupt";
     if (!api->v8_terminate_watchdog) return "v8_terminate_watchdog";
     if (!api->v8_cancel_watchdog_termination) return "v8_cancel_watchdog_termination";
-    if (!api->v8_cancel_terminate_execution) return "v8_cancel_terminate_execution";
+    if (!api->v8_cancel_interrupt_termination) return "v8_cancel_interrupt_termination";
     if (!api->v8_single_threaded_enter) return "v8_single_threaded_enter";
     if (!api->v8_single_threaded_dispose) return "v8_single_threaded_dispose";
     return NULL;
@@ -2614,5 +2634,10 @@ void Init_mini_racer_extension(void)
     date_class = Qnil; // lazy init
     date_time_class = Qnil; // lazy init
     binary_class = Qnil; // lazy init
+    // they aren't defined here, so nothing else keeps them alive if ruby code
+    // removes the constants
+    rb_gc_register_address(&date_class);
+    rb_gc_register_address(&date_time_class);
+    rb_gc_register_address(&binary_class);
     js_function_class = rb_define_class_under(m, "JavaScriptFunction", rb_cObject);
 }

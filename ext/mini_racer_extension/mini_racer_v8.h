@@ -37,9 +37,10 @@ MINI_RACER_ENGINE_HIDDEN void v8_warmup(struct State *pst, const uint8_t *p, siz
 MINI_RACER_ENGINE_HIDDEN int v8_snapshot_validate(const uint8_t *data, size_t n, char *err, size_t errlen);
 MINI_RACER_ENGINE_HIDDEN void v8_low_memory_notification(struct State *pst);
 MINI_RACER_ENGINE_HIDDEN void v8_terminate_execution(struct State *pst); // called from ruby thread
+MINI_RACER_ENGINE_HIDDEN void v8_terminate_interrupt(struct State *pst); // called from ruby thread
 MINI_RACER_ENGINE_HIDDEN void v8_terminate_watchdog(struct State *pst); // called from watchdog thread
 MINI_RACER_ENGINE_HIDDEN void v8_cancel_watchdog_termination(struct State *pst); // called from v8 thread
-MINI_RACER_ENGINE_HIDDEN void v8_cancel_terminate_execution(struct State *pst); // called from ruby thread
+MINI_RACER_ENGINE_HIDDEN void v8_cancel_interrupt_termination(struct State *pst); // called from ruby thread while v8 is idle or in v8_roundtrip
 MINI_RACER_ENGINE_HIDDEN void v8_single_threaded_enter(struct State *pst, struct Context *c, void (*f)(struct Context *c));
 MINI_RACER_ENGINE_HIDDEN void v8_single_threaded_dispose(struct State *pst);
 

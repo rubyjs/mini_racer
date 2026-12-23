@@ -416,6 +416,11 @@ time it creates a context from a snapshot, and aborts the process if it can't.
   as non-configurable, which is the default for `Object.defineProperty`. Pass
   `configurable: true`, or assign them normally.
 
+V8 also can't store pending `FinalizationRegistry` callbacks, so `Snapshot.new`
+runs them after the script. It rejects scripts whose callbacks keep registering
+objects that are already garbage. An `ArrayBuffer` with a size or `maxByteLength`
+of 4 GiB or more throws a `RangeError` in the script.
+
 Also note that snapshots can be warmed up, using the `warmup!` method, which allows you to call functions which are otherwise lazily compiled to get them to compile right away; any side effect of your warm up code being then dismissed. [More details on warming up here](https://github.com/electron/electron/issues/169#issuecomment-76783481), and a small example:
 
 ```ruby
