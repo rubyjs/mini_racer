@@ -17,59 +17,41 @@ Each `MiniRacer::Context` is paired with a native system thread that runs V8.
 Multiple Ruby threads can concurrently access the `MiniRacer::Context`.
 MiniRacer ensures mutual exclusion. Ruby threads won't trample each other.
 
-Ruby threads communicate with the V8 thread through a mutex-and-condition-variable
-protected request/response memory buffer.
+The extension is written in Rust on the `v8` crate. `src/engine` runs JavaScript
+on the V8 threads and knows nothing about Ruby. The other modules run on Ruby
+threads and never touch V8. The two sides exchange owned messages
+(`engine/message.rs`) through a mailbox (`engine/link.rs`), so no V8 handle or
+Ruby object crosses over.
 
-The wire format is V8's native (de)serialization format. An encoder/decoder
-has been added to MiniRacer.
-
-Requests and (some) responses are prefixed with a single character
-that indicates the desired action: `'C'` is `context.call(...)`,
-`'E'` is `context.eval(...)`, and so on.
-
-A response from the V8 thread either starts with:
-
-- `'\xff'`, indicating a normal response that should be deserialized as-is
-
-- `'v'`, for a runtime error with `capture_error_values: true` and a successful
-  copy. A native-endian `uint32_t` gives the byte length of the normal response
-  that follows. The remaining bytes are a separate V8 serialization of the
-  thrown value. Decoding the two independently keeps a conversion failure in
-  the extra data from replacing the original exception, and distinguishes a
-  captured `null` or `undefined` from no capture.
-
-- `'c'`, signaling an in-band request (not a response!) to call a Ruby function
-  registered with `context.attach(...)`. In turn, the Ruby thread replies with
-  a `'c'` response containing the return value from the Ruby function.
-
-- `'w'`, an internal warning with a one-byte kind and a native `int` argument.
-  The calling Ruby thread formats and logs it with the GVL. The reply is just
-  a `'c'` acknowledgement or an `'e'` on cancellation, not the logger's return
-  value.
+Values travel in V8's native (de)serialization format. `convert.rs` is an
+encoder and decoder for Ruby objects.
 
 Special care has been taken to ensure Ruby and JS functions can call each other
-recursively without deadlocking. The Ruby thread uses a recursive mutex that
-excludes other Ruby threads but still allows reentrancy from the same thread.
+recursively without deadlocking. Each request has a ticket, so nested requests
+can't take each other's messages, and a context belongs to one Ruby thread until
+its outermost request ends.
 
-The exact request and response payloads are documented in the source code but
-they are almost universally:
+Structured clone rejects functions. A marker object takes their place, and Ruby
+turns each reference to it into a `MiniRacer::JavaScriptFunction`.
 
-- either a single value (e.g. `true` or `false`), or
+With `capture_error_values: true`, the thrown value is copied in a context that
+no script has touched, without running getters or proxy traps. It travels
+separately from the message and stack, so a failed copy never replaces the
+original exception.
 
-- a two or three element array (ex. `[filename, source, is_module]` for `context.eval(...)`), or
+`MiniRacer.pause` closes a gate that every operation using V8 passes, and waits
+for the operations that are already through.
 
-- for responses, an errback-style `[response, error]` array. Most errors are
-  strings containing a cause byte followed by the error text. Runtime errors
-  with a stack use `[cause_and_message, stack]` instead, so newlines in the
-  message cannot be mistaken for stack frames. A non-empty error is turned
-  into a Ruby exception and raised. Custom stack headers that do not match
-  V8's captured message retain their legacy first-line message formatting.
+V8 in the crate's build doesn't survive a fork by itself. On Linux,
+`engine/fork.rs` wraps two libc functions at link time: `madvise`, because V8
+otherwise leaves its heap out of the child, and `pthread_create`, because V8's
+platform always starts one pool thread.
 
 deliberate changes & known bugs
 ===============================
 
-- `MiniRacer::Platform.set_flags! :single_threaded` runs V8 dispatches on a
-  reusable mini_racer-owned native thread. Pre-fork contexts may be used in the
+- `MiniRacer::Platform.set_flags! :single_threaded` keeps V8 from using
+  background threads. Each context still has its own native thread. Pre-fork contexts may be used in the
   child only if the process forks while MiniRacer is quiescent; applications that
   fork from a multi-threaded process should guard all MiniRacer context
   operations and `fork` with the same lock.
@@ -81,8 +63,6 @@ deliberate changes & known bugs
 
 - The `marshal_stack_depth` argument is still accepted but ignored; it's no
   longer necessary.
-
-- The `ensure_gc_after_idle` argument is a no-op in `:single_threaded` mode.
 
 - The `timeout` argument no longer interrupts long-running Ruby code. Killing
   or interrupting a Ruby thread executing arbitrary code is fraught with peril.
