@@ -1758,6 +1758,37 @@ class MiniRacerTest < Minitest::Test
     assert_equal("foo", context.eval("echo('foo')"))
   end
 
+  def test_timeout_thread_reports_failures_without_masking_the_original_error
+    # Load TruffleRuby's timeout implementation in isolation: it reopens Context.
+    stdout, stderr, status = run_ruby_script <<~'RUBY'
+      require "mini_racer/shared"
+      context = MiniRacer::Context.allocate
+      context.instance_variable_set(:@timeout, 1)
+      stopped = Queue.new
+      context.define_singleton_method(:stop) { stopped << true; raise "stop failed" }
+      MiniRacer.logger = Object.new
+      MiniRacer.logger.define_singleton_method(:warn) do |message|
+        puts message
+        raise "logger failed"
+      end
+
+      begin
+        context.__send__(:timeout) do
+          abort "no timeout" unless stopped.pop(timeout: 5)
+          raise ArgumentError, "original"
+        end
+        abort "missing original error"
+      rescue ArgumentError => error
+        raise unless error.message == "original"
+      end
+    RUBY
+    assert status.is_a?(Process::Status) && status.success?,
+           "#{status}: #{stderr}"
+    assert_equal 1, stdout.lines.size
+    assert_includes stdout, "stop failed"
+    assert_equal stdout, stderr # Kernel.warn fallback
+  end
+
   def test_timeout_in_ruby_land
     skip "TODO(bnoordhuis) need to think on how to interrupt ruby code"
     context = MiniRacer::Context.new(timeout: 50)
@@ -1980,6 +2011,35 @@ class MiniRacerTest < Minitest::Test
     context.attach("b", proc { |a| a })
 
     context.eval("const obj = {get r(){ b() }}; a(obj);")
+  end
+
+  def test_native_warnings_use_the_calling_ruby_thread
+    skip "CRuby native diagnostics" unless RUBY_ENGINE == "ruby"
+
+    [false, true].each do |single_threaded|
+      _, stderr, status = run_ruby_script <<~RUBY
+        MiniRacer::Platform.set_flags!(:single_threaded) if #{single_threaded}
+        context = MiniRacer::Context.new
+        context.attach("recurse", ->(n) { n.zero? ? 42 : context.call("recurse", n - 1) })
+
+        warnings = []
+        MiniRacer.logger = Object.new
+        MiniRacer.logger.define_singleton_method(:warn) do |message|
+          warnings << [message, Thread.current, context.eval("6 * 7")]
+        end
+        raise unless context.call("recurse", 50) == 42
+        expected = "mini_racer: deep js->ruby->js recursion, depth=50"
+        raise warnings.inspect unless warnings == [[expected, Thread.current, 42]]
+
+        MiniRacer.logger.define_singleton_method(:warn) { |_| throw :done, :caught }
+        raise unless catch(:done) { context.call("recurse", 50) } == :caught
+        MiniRacer.logger = nil
+        raise unless context.call("recurse", 50) == 42
+      RUBY
+      assert status.is_a?(Process::Status) && status.success?,
+             "#{status}: #{stderr}"
+      assert_empty stderr
+    end
   end
 
   def test_heap_dump
@@ -3703,6 +3763,41 @@ class MiniRacerTest < Minitest::Test
       result = catch(:decoded) { context.eval("new Error('boom')") }
       abort "lost throw" unless result == :interrupted
       abort "context unusable" unless context.eval("6 * 7") == 42
+      context.dispose
+    RUBY
+  end
+
+  def test_error_value_decoding_preserves_the_exception_and_ruby_interrupts
+    skip "V8 only" unless RUBY_ENGINE == "ruby"
+
+    assert_ruby_script <<~'RUBY'
+      context = MiniRacer::Context.new(capture_error_values: true)
+      js = 'throw Object.assign(new Error("original"), {fn: () => 1})'
+      marker = MiniRacer::JavaScriptFunction
+      marker.define_singleton_method(:new) { raise ArgumentError, "conversion failed" }
+      begin
+        context.eval(js)
+        abort "lost JS error"
+      rescue MiniRacer::RuntimeError => e
+        raise unless e.message == "Error: original" && e.cause.nil?
+        raise if e.error_value_captured?
+      end
+
+      marker.define_singleton_method(:new) { throw :done, :interrupted }
+      raise unless catch(:done) { context.eval(js) } == :interrupted
+
+      started, release = Queue.new, Queue.new
+      marker.define_singleton_method(:new) { started << true; release.pop }
+      worker = Thread.new do
+        context.eval(js)
+      rescue ArgumentError => e
+        e.message
+      end
+      started.pop
+      worker.raise(ArgumentError, "interrupted")
+      release << true
+      raise unless worker.value == "interrupted"
+      raise unless context.eval("6 * 7") == 42
       context.dispose
     RUBY
   end

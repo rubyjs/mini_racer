@@ -1,4 +1,7 @@
 - Unreleased
+  - Set `MiniRacer.logger` to redirect MiniRacer's warnings, or `nil` to silence them. The default is `Kernel.warn` (#81)
+  - Add `Context.new(raise_on_unhandled_rejection: true)` on CRuby to raise `MiniRacer::RuntimeError` for promises still unhandled after microtasks run (#82)
+  - On CRuby, pass `capture_error_values: true` to `Context.new` to read a copy of the thrown JavaScript value or promise rejection reason via `MiniRacer::RuntimeError#error_value` (#129)
   - Add `MiniRacer.install_fork_hooks!`, which makes `fork` wait until no other thread is using MiniRacer, and `MiniRacer.pause` to do the same by hand
   - Raise `MiniRacer::ForkError` when a forked child uses V8's default platform after its parent did, instead of crashing or hanging. Use `:single_threaded` in the parent to make this work. A `:single_threaded` context that was in use during the fork now raises this too, instead of `MiniRacer::RuntimeError`
 

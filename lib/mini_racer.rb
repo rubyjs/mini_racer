@@ -71,6 +71,13 @@ module MiniRacer
   end
 
   class EvalError < Error
+    # A copy of the thrown value, see Context.new(capture_error_values: true)
+    attr_reader :error_value
+
+    # Tells a captured null or undefined from no capture
+    def error_value_captured?
+      instance_variable_defined?(:@error_value)
+    end
   end
   class ParseError < EvalError
   end
@@ -91,6 +98,22 @@ module MiniRacer
     end
   end
 
+  singleton_class.attr_accessor :logger
+  self.logger = Kernel
+
+  def self.log_warning(message)
+    target = logger
+    begin
+      target&.warn(message)
+    rescue StandardError
+      # A broken logger must not replace the error we're reporting.
+      return if Kernel.equal?(target)
+      target = Kernel
+      retry
+    end
+  end
+  private_class_method :log_warning
+
   # Keeps the other threads out of V8 while the process forks.
   module ForkHooks
     singleton_class.attr_accessor :timeout
@@ -110,9 +133,11 @@ module MiniRacer
       raise ArgumentError, "timeout must be nil or a non-negative number"
     end
     unless Platform.__send__(:single_threaded?)
-      warn "mini_racer: fork hooks can't make contexts usable in a forked child " \
-             "unless MiniRacer::Platform.set_flags!(:single_threaded) was called " \
-             "before creating any Context or Snapshot"
+      log_warning(
+        "mini_racer: fork hooks can't make contexts usable in a forked child " \
+          "unless MiniRacer::Platform.set_flags!(:single_threaded) was called " \
+          "before creating any Context or Snapshot"
+      )
     end
 
     ForkHooks.timeout = timeout

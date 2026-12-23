@@ -57,6 +57,151 @@ class MiniRacerAsyncTest < Minitest::Test
     assert_raises(MiniRacer::RuntimeError) { context.call_await("nope") }
   end
 
+  def test_unhandled_rejections_are_silent_by_default
+    context = MiniRacer::Context.new
+    assert_equal 42, context.eval("Promise.reject('ignored'); 42")
+  end
+
+  def test_eval_and_call_raise_on_unhandled_rejection
+    context = MiniRacer::Context.new(raise_on_unhandled_rejection: true)
+    err =
+      assert_raises(MiniRacer::RuntimeError) do
+        context.eval("Promise.reject('from eval'); 42")
+      end
+    assert_includes err.message, "from eval"
+
+    context.eval(
+      "function fail() { return Promise.reject(new Error('from call')) }",
+      filename: "failure.js"
+    )
+    err = assert_raises(MiniRacer::RuntimeError) { context.call("fail") }
+    assert_includes err.message, "from call"
+    assert_includes err.backtrace.first, "failure.js"
+  end
+
+  def test_await_raises_on_detached_rejection_even_when_outer_promise_fulfills
+    context = MiniRacer::Context.new(raise_on_unhandled_rejection: true)
+    context.eval(<<~JS)
+      async function inner() { await null; throw new Error('detached') }
+      async function outer() { inner(); return 42 }
+    JS
+    err =
+      assert_raises(MiniRacer::RuntimeError) { context.eval_await("outer()") }
+    assert_includes err.message, "detached"
+    err = assert_raises(MiniRacer::RuntimeError) { context.call_await("outer") }
+    assert_includes err.message, "detached"
+  end
+
+  def test_rejections_handled_in_the_same_turn_do_not_raise
+    context = MiniRacer::Context.new(raise_on_unhandled_rejection: true)
+    result = context.eval(<<~JS)
+      Promise.reject('immediate').catch(() => {});
+      const p = Promise.reject('later');
+      Promise.resolve().then(() => p.catch(() => {}));
+      42
+    JS
+    assert_equal 42, result
+  end
+
+  def test_first_still_unhandled_rejection_wins
+    context = MiniRacer::Context.new(raise_on_unhandled_rejection: true)
+    err = assert_raises(MiniRacer::RuntimeError) { context.eval(<<~JS) }
+        const handled = Promise.reject('handled');
+        Promise.reject('first');
+        Promise.reject('second');
+        handled.catch(() => {});
+      JS
+    assert_equal "first", err.message
+    assert_equal 42, context.eval("42")
+  end
+
+  def test_outer_eval_can_handle_rejection_from_nested_eval
+    context = MiniRacer::Context.new(raise_on_unhandled_rejection: true)
+    context.attach(
+      "rubyReject",
+      proc do
+        context.eval("globalThis.p = Promise.reject('nested'); void 0")
+        context.perform_microtask_checkpoint
+      end
+    )
+    assert_equal 42, context.eval("rubyReject(); p.catch(() => {}); 42")
+    assert_raises(MiniRacer::RuntimeError) { context.eval("rubyReject()") }
+  end
+
+  def test_awaited_rejection_is_reported_only_once
+    context = MiniRacer::Context.new(raise_on_unhandled_rejection: true)
+    err =
+      assert_raises(MiniRacer::RuntimeError) do
+        context.eval_await(
+          "Promise.reject('detached'); Promise.reject('awaited')"
+        )
+      end
+    assert_equal "awaited", err.message
+    assert_equal 2, context.eval("1 + 1")
+  end
+
+  def test_exception_does_not_leave_a_stale_rejection
+    context = MiniRacer::Context.new(raise_on_unhandled_rejection: true)
+    err =
+      assert_raises(MiniRacer::RuntimeError) do
+        context.eval("Promise.reject('stale'); throw new Error('primary')")
+      end
+    assert_includes err.message, "primary"
+    assert_equal 2, context.eval("1 + 1")
+  end
+
+  def test_unhandled_rejection_while_awaiting_a_pending_promise
+    context =
+      MiniRacer::Context.new(raise_on_unhandled_rejection: true, timeout: 1_000)
+    err =
+      assert_raises(MiniRacer::RuntimeError) do
+        context.eval_await("Promise.reject('detached'); new Promise(() => {})")
+      end
+    assert_equal "detached", err.message
+  end
+
+  def test_unhandled_rejection_from_pumped_task
+    context = MiniRacer::Context.new(raise_on_unhandled_rejection: true)
+    context.eval(<<~JS)
+      const cell = new Int32Array(new SharedArrayBuffer(4));
+      Atomics.waitAsync(cell, 0, 0).value.then(() => { throw 'pumped' });
+      Atomics.notify(cell, 0);
+    JS
+    err =
+      assert_raises(MiniRacer::RuntimeError) do
+        nil while context.pump_message_loop
+      end
+    assert_equal "pumped", err.message
+    assert_equal 42, context.eval("42")
+  end
+
+  def test_rejection_with_a_ruby_callback_error
+    context = MiniRacer::Context.new(raise_on_unhandled_rejection: true)
+    context.attach("fail", proc { raise ArgumentError, "callback failed" })
+    assert_raises(ArgumentError) do
+      context.eval("Promise.resolve().then(fail)")
+    end
+
+    # A caught callback exception is just a JavaScript Error on a later turn.
+    context.eval("try { fail() } catch (e) { globalThis.saved = e }; void 0")
+    err =
+      assert_raises(MiniRacer::RuntimeError) do
+        context.eval("Promise.reject(saved)")
+      end
+    assert_includes err.message, "callback failed"
+  end
+
+  def test_unhandled_rejection_from_result_getter
+    context = MiniRacer::Context.new(raise_on_unhandled_rejection: true)
+    err =
+      assert_raises(MiniRacer::RuntimeError) do
+        context.eval(
+          "({ get field() { Promise.reject('getter'); return 42 } })"
+        )
+      end
+    assert_equal "getter", err.message
+  end
+
   def test_call_await_non_existing_function
     context = MiniRacer::Context.new
     assert_raises(MiniRacer::RuntimeError) { context.call_await("missing") }

@@ -135,6 +135,28 @@ class MiniRacerForkSafetyTest < Minitest::Test
     assert_includes stderr, "set_flags!(:single_threaded)"
   end
 
+  def test_fork_hooks_warning_uses_logger
+    stderr = assert_fork_script <<~'RUBY'
+      require "stringio"
+      assert_equal Kernel, MiniRacer.logger
+      captured = StringIO.new
+      $stderr = captured
+      MiniRacer.install_fork_hooks!
+      warning = captured.string.chomp
+      $stderr = STDERR
+      raise "missing warning" unless warning.include?("set_flags!(:single_threaded)")
+
+      warnings = []
+      MiniRacer.logger = Object.new
+      MiniRacer.logger.define_singleton_method(:warn) { |message| warnings << message }
+      MiniRacer.install_fork_hooks!
+      MiniRacer.logger = nil
+      MiniRacer.install_fork_hooks!
+      assert_equal [warning], warnings
+    RUBY
+    assert_empty stderr
+  end
+
   def test_fork_hooks_make_single_threaded_contexts_usable
     stderr = assert_fork_script <<~'RUBY', single_threaded: true
       MiniRacer.install_fork_hooks!

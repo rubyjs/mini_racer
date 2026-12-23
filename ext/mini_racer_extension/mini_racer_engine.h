@@ -40,7 +40,7 @@ struct State;
 
 #define MINI_RACER_ENGINE_ABI_MAGIC      0x4D525638u /* "MRV8" */
 // The table layout and the serialized message format must both match.
-#define MINI_RACER_ENGINE_ABI_VERSION    ((3u << 16) | MINI_RACER_WIRE_FORMAT_VERSION)
+#define MINI_RACER_ENGINE_ABI_VERSION    ((4u << 16) | MINI_RACER_WIRE_FORMAT_VERSION)
 #define MINI_RACER_ENGINE_GET_API_SYMBOL "mini_racer_v8_get_api"
 
 typedef enum MiniRacerEngineStatus
@@ -64,6 +64,14 @@ typedef struct MiniRacerHostApi
     void (*v8_roundtrip)(struct Context *c, const uint8_t **p, size_t *n);
 } MiniRacerHostApi;
 
+// Per-context options passed to v8_thread_init.
+enum
+{
+    MINI_RACER_VERBOSE_EXCEPTIONS = 1,
+    MINI_RACER_RAISE_ON_UNHANDLED_REJECTION = 2,
+    MINI_RACER_CAPTURE_ERROR_VALUES = 4,
+};
+
 typedef struct MiniRacerEngineApi
 {
     uint32_t magic;
@@ -74,7 +82,7 @@ typedef struct MiniRacerEngineApi
     void (*v8_global_init)(const char *flags, size_t len, int is_single_threaded);
     struct State *(*v8_thread_init)(struct Context *c, const uint8_t *snapshot_buf,
                                     size_t snapshot_len, int64_t max_memory,
-                                    int verbose_exceptions);
+                                    int options);
     void (*v8_attach)(struct State *pst, const uint8_t *p, size_t n);
     void (*v8_call)(struct State *pst, const uint8_t *p, size_t n);
     void (*v8_call_await)(struct State *pst, const uint8_t *p, size_t n);

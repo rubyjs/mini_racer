@@ -119,8 +119,7 @@ context.eval_await("new Promise((resolve) => setTimeout(resolve, 100, 'done'))")
 
 After a plain `eval` or `call`, nothing runs the timers until you do. To run
 those that are due, use `nil while context.pump_message_loop`. Catch errors
-inside the callback. Like any unhandled promise rejection, they are lost
-otherwise.
+inside the callback or enable [unhandled promise rejection reporting](#unhandled-promise-rejections).
 
 ### Modules and npm packages
 
@@ -328,6 +327,21 @@ On CRuby, `max_memory` also counts external memory for fixed and resizable `Arra
 
 This is a soft limit. V8 may round the size of a grown WebAssembly memory up to the next power of two. Overlapping counters mean that mixing fixed `SharedArrayBuffer` and resizable `ArrayBuffer` can use up to roughly twice the limit. Growable `SharedArrayBuffer` allocations are not tracked cumulatively.
 
+### Logging
+
+MiniRacer sends its own warnings, such as deep recursion between Ruby and
+JavaScript, to `Kernel.warn` by default. To redirect them for all contexts,
+set `MiniRacer.logger` to any object that responds to `warn(message)`:
+
+```ruby
+MiniRacer.logger = Rails.logger  # Use your application's logger
+MiniRacer.logger = nil           # Silence MiniRacer warnings
+MiniRacer.logger = Kernel        # Restore the default (current $stderr)
+```
+
+If a custom logger raises `StandardError`, MiniRacer falls back to `Kernel.warn`.
+This setting doesn't affect JavaScript exceptions, `console.log`, or V8's own output.
+
 ### Rich Debugging with File Name in Stack Trace Support
 
 You can provide `filename:` to `#eval` which will be used in stack traces produced by V8:
@@ -340,6 +354,49 @@ context.eval("bar()", filename: "a/bar.js")
 # JavaScript at a/bar.js:1:1: ReferenceError: bar is not defined (MiniRacer::RuntimeError)
 # …
 ```
+
+### Capturing JavaScript error values
+
+On CRuby, pass `capture_error_values: true` to `Context.new` to keep a Ruby
+copy of the value JavaScript threw. This lets you read custom error fields
+without wrapping your script in `try`/`catch` or shifting its line numbers:
+
+```ruby
+context = MiniRacer::Context.new(capture_error_values: true)
+begin
+  context.eval(<<~JS, filename: "form.js")
+    const error = new TypeError("Invalid email");
+    error.details = { field: "email" };
+    throw error;
+  JS
+rescue MiniRacer::RuntimeError => e
+  e.message                             # => "TypeError: Invalid email"
+  e.backtrace.first                     # => "JavaScript at form.js:1:15"
+  e.error_value_captured?               # => true
+  e.error_value.dig("details", "field") # => "email"
+end
+```
+
+This applies to `eval`, `call`, `load`, and to exceptions and promise
+rejections in `eval_await` and `call_await`. The copy is independent of the
+context and still works after `dispose`.
+
+A thrown `Error` becomes a hash with string keys. It includes `name`,
+`message`, `stack`, `cause` and `errors` when available, plus its own
+enumerable data properties. Nested errors are hashes too. Capture skips
+getters, symbol keys and proxy properties. It reuses the stack already
+formatted for the exception rather than formatting nested stacks. Returning
+an `Error` instead of throwing it still gives you a `MiniRacer::ScriptError`.
+
+JavaScript can also throw other values: `throw 42` gives you `42`, and
+`throw null` or `throw undefined` gives you `nil` with `error_value_captured?`
+true. Both readers are available on `MiniRacer::EvalError`.
+
+Capture is off by default and is best effort. Large or deeply nested values,
+`Map` objects with object keys, and values such as `SharedArrayBuffer` can't
+be copied. If nothing was captured, `error_value` is `nil` and
+`error_value_captured?` is false. A failed copy doesn't replace the original
+exception. Enabling capture on TruffleRuby raises `MiniRacer::Error`.
 
 ### Fork Safety
 
@@ -597,6 +654,29 @@ V8 cannot run the nested microtask checkpoint needed to settle such a call.
 Synchronous nested `call` and `eval` remain supported.
 
 `call_await` and `eval_await` are not currently supported on TruffleRuby.
+
+### Unhandled promise rejections
+
+By default, `call_await` and `eval_await` report a rejection of the promise
+**returned** to them, but not of a promise the script forgot to await. On
+CRuby, pass `raise_on_unhandled_rejection: true` to catch those mistakes too:
+
+```ruby
+context = MiniRacer::Context.new(raise_on_unhandled_rejection: true)
+context.eval(<<~JS)
+  async function save() { throw new Error("save failed") }
+  async function run() { save(); return 42 }
+JS
+context.call_await("run")
+# raises MiniRacer::RuntimeError (Error: save failed) instead of returning 42
+```
+
+This also works with `eval`, `call`, `load` and `pump_message_loop`. MiniRacer
+checks after microtasks run, before returning to Ruby or waiting for another
+task. A `.catch()` added in the same turn, even by a microtask, counts. Adding
+one in a later `eval` is too late. If several promises are still unhandled,
+MiniRacer raises the first rejection. A synchronous exception or a rejection
+of the awaited promise takes precedence.
 
 ### Microtask checkpoints
 

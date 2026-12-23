@@ -106,7 +106,9 @@ static inline int barrier_wait(Barrier *b)
 
 typedef struct Context
 {
-    int depth;     // call depth, protected by |rr_mtx|
+    int depth;          // call depth, protected by |rr_mtx|
+    int dispatch_depth; // dispatch thread only
+    bool warning_active; // dispatch thread only
     int initialized;
     // protected by |mtx|; RW for ruby threads, RO for v8 thread;
     // atomic because ruby threads also read it without holding |mtx|
@@ -115,7 +117,7 @@ typedef struct Context
     // the ruby object is gc'd, otherwise lifecycle management
     // gets too complicated
     atomic_int quit;
-    int verbose_exceptions;
+    int options;
     int64_t idle_gc, max_memory, timeout;
     // the v8 thread frees it when it exits, so in ruby threads hold |mtx| and
     // check for NULL; in single-threaded mode it lasts as long as the ruby object
@@ -974,7 +976,10 @@ static int deadline_exceeded(struct timespec deadline)
     return timespec_le(deadline, deadline_ms(0));
 }
 
+enum Warning { WARN_WATCHDOG, WARN_BAD_REQUEST, WARN_RECURSION };
+
 static void host_v8_reply(Context *c, const uint8_t *p, size_t n);
+static void v8_warn(Context *c, enum Warning kind, int value);
 
 static void *v8_watchdog(void *arg)
 {
@@ -1007,8 +1012,7 @@ static bool v8_start_watchdog(Context *c)
     if (c->timeout <= 0 || c->wd.active) return false;
     r = pthread_create(&c->wd.thread, NULL, v8_watchdog, c);
     if (r) {
-        fprintf(stderr, "mini_racer: watchdog: pthread_create: %s\n", strerror(r));
-        fflush(stderr);
+        v8_warn(c, WARN_WATCHDOG, r);
         return false;
     }
     c->wd.active = true;
@@ -1076,13 +1080,15 @@ static void dispatch1(Context *c, const uint8_t *p, size_t n)
         host_v8_reply(c, &b, 1); // doesn't matter what as long as it's not empty
         return engine_api.v8_low_memory_notification(c->pst);
     }
-    fprintf(stderr, "mini_racer: bad request %02x\n", *p);
-    fflush(stderr);
+    v8_warn(c, WARN_BAD_REQUEST, *p);
+    b = 0;
+    host_v8_reply(c, &b, 1); // invalid response, not another callback
 }
 
 static void dispatch_buf(Context *c, Buf *req)
 {
     Buf local_req;
+    int depth;
 
     // Called with Context.mtx held. Release it while V8 runs so an rb_nogvl
     // UBF can wake the Ruby thread to process interrupts with
@@ -1092,7 +1098,11 @@ static void dispatch_buf(Context *c, Buf *req)
     buf_reset(&c->res);
     c->res_ready = 0;
     pthread_mutex_unlock(&c->mtx);
+    depth = c->dispatch_depth++;
+    if (depth > 0 && depth%50 == 0)
+        v8_warn(c, WARN_RECURSION, depth);
     dispatch1(c, local_req.buf, local_req.len);
+    c->dispatch_depth--;
     pthread_mutex_lock(&c->mtx);
     buf_reset(&local_req);
     c->res_ready = 1;
@@ -1146,8 +1156,7 @@ static void host_v8_dispatch(Context *c)
     pthread_mutex_unlock(&c->mtx);
 }
 
-// only called when inside v8_call, v8_eval (and their await variants),
-// or v8_pump_message_loop
+// Called for a JS -> Ruby callback or a native diagnostic.
 static void host_v8_roundtrip(Context *c, const uint8_t **p, size_t *n)
 {
     pthread_mutex_lock(&c->mtx);
@@ -1170,6 +1179,38 @@ static void host_v8_roundtrip(Context *c, const uint8_t **p, size_t *n)
     *p = c->v8_req.buf;
     *n = c->v8_req.len;
     pthread_mutex_unlock(&c->mtx);
+}
+
+// Dispatch threads can't call Ruby. Use the existing callback path so even a
+// failed watchdog is reported before running JS, and a logger can re-enter.
+static void v8_warn(Context *c, enum Warning kind, int value)
+{
+    const uint8_t *p;
+    size_t n;
+    Buf saved;
+
+    // Re-entering this context from the logger can hit the same failure.
+    if (c->warning_active) return;
+    c->warning_active = true;
+
+    // Restarting the watchdog during pump recovery may already have a reply.
+    pthread_mutex_lock(&c->mtx);
+    buf_move(&c->res, &saved);
+    buf_putc(&c->res, 'w');
+    buf_putc(&c->res, kind);
+    buf_put(&c->res, &value, sizeof(value));
+    pthread_mutex_unlock(&c->mtx);
+    for (;;) {
+        host_v8_roundtrip(c, &p, &n);
+        if (*p == 'c' || *p == 'e')
+            break;
+        host_v8_dispatch(c);
+    }
+    pthread_mutex_lock(&c->mtx);
+    buf_reset(&c->res);
+    buf_move(&saved, &c->res);
+    pthread_mutex_unlock(&c->mtx);
+    c->warning_active = false;
 }
 
 static void host_v8_reply(Context *c, const uint8_t *p, size_t n)
@@ -1218,7 +1259,7 @@ static void *v8_thread_start(void *arg)
     c = arg;
     barrier_wait(&c->early_init);
     v8_once_init();
-    engine_api.v8_thread_init(c, c->snapshot.buf, c->snapshot.len, c->max_memory, c->verbose_exceptions);
+    engine_api.v8_thread_init(c, c->snapshot.buf, c->snapshot.len, c->max_memory, c->options);
     pthread_mutex_lock(&c->mtx);
     while (c->quit < 2)
         pthread_cond_wait(&c->cv, &c->mtx);
@@ -1239,14 +1280,67 @@ static VALUE deserialize1(DesCtx *d, const uint8_t *p, size_t n)
     return d->tos->a;
 }
 
+// Box even a captured nil, so nil itself can signal a failed conversion.
+static VALUE decode_error_value(VALUE bytes)
+{
+    DesCtx d;
+    VALUE value;
+
+    DesCtx_init(&d);
+    value = deserialize1(&d, (const uint8_t *)RSTRING_PTR(bytes), RSTRING_LEN(bytes));
+    RB_GC_GUARD(bytes);
+    return rb_ary_new_from_args(1, value);
+}
+
+static VALUE omit_error_value(VALUE unused, VALUE error)
+{
+    return Qnil;
+}
+
+static VALUE try_decode_error_value(RB_BLOCK_CALL_FUNC_ARGLIST(unused, bytes))
+{
+    return rb_rescue(decode_error_value, bytes, omit_error_value, Qnil);
+}
+
+// A Ruby conversion hook (e.g. JavaScriptFunction.new) can raise. Rescue it
+// without hiding the original JS error or swallowing an asynchronous exception
+// from Timeout or Thread#raise. Non-local jumps still unwind through rendezvous1.
+static void add_error_value(VALUE response, const uint8_t *p, size_t n)
+{
+    VALUE e, value, mask = rb_hash_new();
+
+    rb_hash_aset(mask, rb_cObject, rb_id2sym(rb_intern("never")));
+    value = rb_block_call(rb_cThread, rb_intern("handle_interrupt"), 1, &mask,
+                          try_decode_error_value, rb_str_new((const char *)p, n));
+    if (!RB_TYPE_P(value, T_ARRAY)) return;
+    e = rb_ary_pop(response);
+    if (!RB_TYPE_P(e, T_ARRAY))
+        e = rb_ary_new_from_args(2, e, Qnil); // has no stack
+    rb_ary_push(e, rb_ary_entry(value, 0));
+    rb_ary_push(response, e);
+}
+
 static VALUE deserialize(VALUE arg)
 {
     struct rendezvous_des *a;
-    Buf *b;
+    const uint8_t *p;
+    uint32_t size;
+    size_t n;
+    VALUE r;
 
     a = (void *)arg;
-    b = a->res;
-    return deserialize1(a->d, b->buf, b->len);
+    p = a->res->buf;
+    n = a->res->len;
+    if (n <= 1 + sizeof(size) || *p != 'v') // value marker
+        return deserialize1(a->d, p, n);
+    memcpy(&size, p + 1, sizeof(size));
+    p += 1 + sizeof(size);
+    n -= 1 + sizeof(size);
+    if (size > n)
+        rb_raise(runtime_error, "input too short");
+    r = deserialize1(a->d, p, size);
+    add_error_value(r, p + size, n - size);
+    return r;
 }
 
 // called with |rr_mtx| and GVL held; can raise exception
@@ -1318,6 +1412,36 @@ static VALUE callback_internal_error(VALUE message)
     return rb_exc_new_cstr(internal_error, (const char *)message);
 }
 
+static bool is_callback(const Buf *b)
+{
+    return b->len && (*b->buf == 'c' || *b->buf == 'w');
+}
+
+static VALUE log_warning(VALUE arg)
+{
+    Buf *b = (Buf *)arg;
+    VALUE m = rb_const_get(rb_cObject, rb_intern("MiniRacer"));
+    VALUE message;
+    int value;
+
+    assert(b->len == 2 + sizeof(value));
+    memcpy(&value, b->buf+2, sizeof(value));
+    switch (b->buf[1]) {
+    case WARN_WATCHDOG:
+        message = rb_sprintf("mini_racer: watchdog: pthread_create: %s", strerror(value));
+        break;
+    case WARN_BAD_REQUEST:
+        message = rb_sprintf("mini_racer: bad request %02x", value);
+        break;
+    case WARN_RECURSION:
+        message = rb_sprintf("mini_racer: deep js->ruby->js recursion, depth=%d", value);
+        break;
+    default:
+        rb_raise(internal_error, "bad warning type");
+    }
+    return rb_funcall(m, rb_intern("log_warning"), 1, message);
+}
+
 // called with |rr_mtx| and GVL held; |mtx| is unlocked
 // callback data is in |a->res|, serialized result goes in |a->req|
 static void *rendezvous_callback(void *arg)
@@ -1332,6 +1456,14 @@ static void *rendezvous_callback(void *arg)
 
     a = arg;
     c = a->context;
+    if (*a->res->buf == 'w') {
+        // A warning is not a JS call. Just acknowledge it, or unwind on a jump.
+        VALUE saved = c->exception;
+        rb_protect(log_warning, (VALUE)a->res, &a->jump_tag);
+        c->exception = saved;
+        buf_putc(a->req, a->jump_tag ? 'e' : 'c');
+        return NULL;
+    }
     r = rb_protect(rendezvous_callback_do, (VALUE)a, &exc);
     if (exc) {
         c->exception = callback_exception(a, exc);
@@ -1503,10 +1635,6 @@ static inline void *rendezvous_nogvl(void *arg)
     if (!a->started) {
         pthread_mutex_lock(&c->rr_mtx);
         a->has_rr_mtx = 1;
-        if (c->depth > 0 && c->depth%50 == 0) { // TODO stop steep recursion
-            fprintf(stderr, "mini_racer: deep js->ruby->js recursion, depth=%d\n", c->depth);
-            fflush(stderr);
-        }
         c->depth++;
         a->started = 1;
     }
@@ -1556,7 +1684,7 @@ next:
     pthread_cond_broadcast(&c->cv);
     pthread_mutex_unlock(&c->mtx);
     atomic_store(&a->active, 0);
-    if (*a->res->buf == 'c') { // js -> ruby callback?
+    if (is_callback(a->res)) {
         rb_thread_call_with_gvl(rendezvous_callback, a);
         buf_reset(a->res);
         if (a->jump_tag)
@@ -1612,7 +1740,7 @@ static void *rendezvous_cancel_nogvl(void *arg)
             pthread_cond_wait(&c->cv, &c->mtx);
         if (!c->res_ready)
             break;
-        if (c->res.len && *c->res.buf != 'c')
+        if (c->res.len && !is_callback(&c->res))
             break;
         buf_reset(&c->res);
         c->res_ready = 0;
@@ -1758,9 +1886,11 @@ static VALUE rendezvous(Context *c, Buf *req)
 static void raise_exception_with_message(VALUE klass, VALUE e)
 {
     long n;
-    VALUE message, stack = Qnil;
+    VALUE exc, message, stack = Qnil, value = Qundef;
 
     if (RB_TYPE_P(e, T_ARRAY)) {
+        if (RARRAY_LEN(e) > 2) // see add_error_value
+            value = rb_ary_entry(e, 2);
         stack = rb_ary_entry(e, 1);
         e = rb_ary_entry(e, 0);
     }
@@ -1771,18 +1901,20 @@ static void raise_exception_with_message(VALUE klass, VALUE e)
     if (n == 0 || RSTRING_PTR(e)[0] == NO_ERROR)
         return;
     message = rb_str_subseq(e, 1, n - 1);
-    if (!NIL_P(stack)) {
-        if (klass == runtime_error) {
-            VALUE args[] = {message, stack};
-            rb_exc_raise(rb_class_new_instance(2, args, klass));
-        }
+    if (klass == runtime_error && !NIL_P(stack)) {
+        VALUE args[] = {message, stack};
+        exc = rb_class_new_instance(2, args, klass);
+    } else {
         // SnapshotError retains its existing combined message/stack format.
-        if (RSTRING_LEN(stack)) {
+        if (!NIL_P(stack) && RSTRING_LEN(stack)) {
             rb_str_cat_cstr(message, "\n");
             rb_str_append(message, stack);
         }
+        exc = rb_exc_new_str(klass, message);
     }
-    rb_exc_raise(rb_exc_new_str(klass, message));
+    if (value != Qundef)
+        rb_iv_set(exc, "@error_value", value);
+    rb_exc_raise(exc);
 }
 
 static void handle_exception(VALUE e)
@@ -2240,26 +2372,29 @@ static VALUE context_heap_snapshot(VALUE self)
                      buf_reset_ensure, (VALUE)&res);
 }
 
-static VALUE context_perform_microtask_checkpoint(VALUE self)
+static VALUE context_run_jobs(VALUE self, char op)
 {
     Context *c;
     Buf b;
+    VALUE result;
 
     TypedData_Get_Struct(self, Context, &context_type, c);
     buf_init(&b);
-    buf_putc(&b, 'M');        // (M)icrotask checkpoint, returns nil
-    return rendezvous(c, &b); // takes ownership of |b|
+    buf_putc(&b, op);
+    result = rendezvous(c, &b); // nil or bool, [result, err] on rejection
+    if (RB_TYPE_P(result, T_ARRAY))
+        handle_exception(rb_ary_pop(result));
+    return result;
+}
+
+static VALUE context_perform_microtask_checkpoint(VALUE self)
+{
+    return context_run_jobs(self, 'M');
 }
 
 static VALUE context_pump_message_loop(VALUE self)
 {
-    Context *c;
-    Buf b;
-
-    TypedData_Get_Struct(self, Context, &context_type, c);
-    buf_init(&b);
-    buf_putc(&b, 'P');        // (P)ump, returns bool
-    return rendezvous(c, &b); // takes ownership of |b|
+    return context_run_jobs(self, 'P');
 }
 
 static VALUE context_low_memory_notification(VALUE self)
@@ -2438,7 +2573,13 @@ static VALUE context_initialize(int argc, VALUE *argv, VALUE self)
             if (buf_put(&c->snapshot, RSTRING_PTR(ss->blob), RSTRING_LENINT(ss->blob)))
                 rb_raise(runtime_error, "out of memory");
         } else if (!strcmp(s, "verbose_exceptions")) {
-            c->verbose_exceptions = !(v == Qfalse || v == Qnil);
+            if (RTEST(v)) c->options |= MINI_RACER_VERBOSE_EXCEPTIONS;
+        } else if (!strcmp(s, "raise_on_unhandled_rejection")) {
+            if (RTEST(v)) c->options |= MINI_RACER_RAISE_ON_UNHANDLED_REJECTION;
+        } else if (!strcmp(s, "capture_error_values")) {
+            if (v != Qtrue && v != Qfalse)
+                rb_raise(rb_eArgError, "capture_error_values must be true or false");
+            if (v == Qtrue) c->options |= MINI_RACER_CAPTURE_ERROR_VALUES;
         } else {
             rb_raise(runtime_error, "bad keyword: %s", s);
         }
@@ -2449,7 +2590,7 @@ init:
     if (single_threaded) {
         v8_once_init();
         c->pst = engine_api.v8_thread_init(c, c->snapshot.buf, c->snapshot.len,
-                                           c->max_memory, c->verbose_exceptions);
+                                           c->max_memory, c->options);
         if (!c->pst)
             rb_raise(runtime_error, "Context.initialize: failed to initialize V8 state");
         c->initialized = 1;

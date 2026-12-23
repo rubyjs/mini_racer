@@ -19,7 +19,7 @@ MINI_RACER_ENGINE_HIDDEN void v8_roundtrip(struct Context *c, const uint8_t **p,
 MINI_RACER_ENGINE_HIDDEN void v8_global_init(const char *flags, size_t len, int is_single_threaded);
 MINI_RACER_ENGINE_HIDDEN struct State *v8_thread_init(struct Context *c, const uint8_t *snapshot_buf,
                                                       size_t snapshot_len, int64_t max_memory,
-                                                      int verbose_exceptions); // calls v8_thread_main
+                                                      int options); // calls v8_thread_main
 MINI_RACER_ENGINE_HIDDEN void v8_attach(struct State *pst, const uint8_t *p, size_t n);
 MINI_RACER_ENGINE_HIDDEN void v8_call(struct State *pst, const uint8_t *p, size_t n);
 MINI_RACER_ENGINE_HIDDEN void v8_call_await(struct State *pst, const uint8_t *p, size_t n);

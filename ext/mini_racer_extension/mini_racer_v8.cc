@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 #include <cassert>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdint>
@@ -109,6 +110,7 @@ struct State
     v8::Persistent<v8::Context> persistent_safe_context;    // single-thread mode only
     v8::Persistent<v8::Function> persistent_safe_context_function;  // single-thread mode only
     v8::Persistent<v8::Value> ruby_exception;
+    std::vector<v8::Global<v8::Promise>> rejected_promises;
     Context *ruby_context;
     int64_t max_memory;
     int err_reason;
@@ -123,6 +125,7 @@ struct State
     // Attach getters/setters can reenter JS, but attach does not own termination.
     int attach_depth;
     bool verbose_exceptions;
+    bool capture_error_values;
     bool in_external_memory_check;
     uint64_t external_memory_check_gen;
     uint64_t pending_external_memory_check_gen;
@@ -297,7 +300,8 @@ void dispose_isolate(v8::Isolate *isolate)
 class SerializerDelegate final : public v8::ValueSerializer::Delegate
 {
 public:
-    explicit SerializerDelegate(v8::Isolate *isolate) : isolate_(isolate) {}
+    SerializerDelegate(v8::Isolate *isolate, size_t max_size)
+        : isolate_(isolate), max_size_(max_size) {}
 
     bool uncloneable() const { return uncloneable_; }
 
@@ -326,13 +330,16 @@ public:
 
     void *ReallocateBufferMemory(void *old_buffer, size_t size, size_t *actual_size) override
     {
-        void *p = Delegate::ReallocateBufferMemory(old_buffer, size, actual_size);
+        void *p = nullptr;
+        if (size <= max_size_)
+            p = Delegate::ReallocateBufferMemory(old_buffer, size, actual_size);
         out_of_memory_ = !p;
         return p;
     }
 
 private:
     v8::Isolate *isolate_;
+    size_t max_size_;
     bool out_of_memory_ = false;
     bool uncloneable_ = false;
 };
@@ -359,9 +366,10 @@ struct Serialized
         return *this;
     }
 
-    Serialized(State& st, v8::Local<v8::Value> v)
+    Serialized(State& st, v8::Local<v8::Value> v,
+               size_t max_size = std::numeric_limits<size_t>::max())
     {
-        SerializerDelegate delegate(st.isolate);
+        SerializerDelegate delegate(st.isolate, max_size);
         v8::ValueSerializer ser(st.isolate, &delegate);
         ser.WriteHeader();
         if (!ser.WriteValue(st.context, v).FromMaybe(false)) {
@@ -490,6 +498,7 @@ bool bubble_up_ruby_exception(State& st, v8::TryCatch *try_catch)
 
 bool confirm_external_memory_exceeded(State& st, bool require_external_growth);
 void trigger_memory_error(State& st);
+bool throw_unhandled_rejection(State& st);
 
 bool serialize_reply(State& st, v8::Local<v8::Value> v, Serialized *out)
 {
@@ -508,26 +517,45 @@ bool serialize_reply(State& st, v8::Local<v8::Value> v, Serialized *out)
     return false;
 }
 
+struct ReplyChecks
+{
+    bool memory;
+    bool rejections;
+};
+
 // throws JS exception on serialization error
-bool reply(State& st, v8::Local<v8::Value> v, bool check_memory = false,
-           bool *uncloneable = nullptr)
+bool reply(State& st, v8::Local<v8::Value> v, ReplyChecks checks = {},
+           bool *uncloneable = nullptr, const Serialized *error_value = nullptr)
 {
     Serialized serialized;
     if (!serialize_reply(st, v, &serialized)) {
         if (uncloneable) *uncloneable = serialized.uncloneable;
         return false;
     }
-    if (check_memory &&
+    if (checks.memory &&
         confirm_external_memory_exceeded(st, /*require_external_growth=*/true)) {
         trigger_memory_error(st);
         return false;
     }
+    // Serializing the result can run getters and their microtasks.
+    if (checks.rejections && throw_unhandled_rejection(st)) return false;
+    // Follows the response instead of being a part of it, so that Ruby still gets
+    // the error if it can't decode the value. See deserialize() on the Ruby side.
+    bool has_error_value = error_value && error_value->data;
+    if (has_error_value) {
+        uint32_t size = static_cast<uint32_t>(serialized.size);
+        uint8_t header[1 + sizeof(size)] = {'v'}; // value marker
+        memcpy(&header[1], &size, sizeof(size));
+        v8_reply(st.ruby_context, header, sizeof(header));
+    }
     v8_reply(st.ruby_context, serialized.data, serialized.size);
+    if (has_error_value)
+        v8_reply(st.ruby_context, error_value->data, error_value->size);
     return true;
 }
 
 bool reply(State& st, v8::Local<v8::Value> result, v8::Local<v8::Value> err,
-           bool check_memory = false)
+           ReplyChecks checks = {}, const Serialized *error_value = nullptr)
 {
     v8::TryCatch try_catch(st.isolate);
     try_catch.SetVerbose(st.verbose_exceptions);
@@ -540,7 +568,7 @@ bool reply(State& st, v8::Local<v8::Value> result, v8::Local<v8::Value> err,
     response->CreateDataProperty(st.context, 0, result).Check();
     response->CreateDataProperty(st.context, 1, err).Check();
     bool uncloneable = false;
-    if (reply(st, response, check_memory, &uncloneable)) return true;
+    if (reply(st, response, checks, &uncloneable, error_value)) return true;
     if (st.terminate_requested.load() || !try_catch.CanContinue()) {
         if (try_catch.HasCaught())
             try_catch.ReThrow();
@@ -565,7 +593,7 @@ bool reply(State& st, v8::Local<v8::Value> result, v8::Local<v8::Value> err,
     }
     error->CreateDataProperty(st.context, key, val).Check();
     response->CreateDataProperty(st.context, 0, error).Check();
-    if (!reply(st, response, check_memory)) {
+    if (!reply(st, response, checks)) {
         if (!st.terminate_requested.load() && try_catch.HasCaught())
             try_catch.ReThrow();
         return false;
@@ -613,7 +641,10 @@ v8::Local<v8::Value> sanitize(State& st, v8::Local<v8::Value> v)
     return v;
 }
 
-v8::Local<v8::Value> to_error(State& st, v8::TryCatch *try_catch, int cause)
+// Reading the exception's stack property can run user JS. |stack_property| is for
+// callers that need it too.
+v8::Local<v8::Value> to_error(State& st, v8::TryCatch *try_catch, int cause,
+                              v8::Local<v8::Value> *stack_property = nullptr)
 {
     std::vector<char> buf;
 
@@ -641,6 +672,7 @@ v8::Local<v8::Value> to_error(State& st, v8::TryCatch *try_catch, int cause)
     } else {
         v8::Local<v8::Value> t;
         if (try_catch->StackTrace(st.context).ToLocal(&t)) {
+            if (stack_property) *stack_property = t;
             v8::String::Utf8Value s(st.isolate, t);
             if (*s) {
                 if (cause == RUNTIME_ERROR) {
@@ -888,16 +920,51 @@ void is_set(const v8::FunctionCallbackInfo<v8::Value>& info)
     info.GetReturnValue().Set(info[0]->IsSet());
 }
 
+constexpr uint32_t kStateSlot = 0;
+
+void promise_rejected(v8::PromiseRejectMessage message)
+{
+    auto isolate = v8::Isolate::GetCurrent();
+    auto& pending = static_cast<State*>(isolate->GetData(kStateSlot))->rejected_promises;
+    if (message.GetEvent() == v8::kPromiseRejectWithNoHandler) {
+        pending.emplace_back(isolate, message.GetPromise());
+    } else if (message.GetEvent() == v8::kPromiseHandlerAddedAfterReject &&
+               !pending.empty() && pending.back() == message.GetPromise()) {
+        // Drop the common reject().catch(...) case immediately. Check the
+        // others in one pass at the end of the turn rather than on every catch.
+        pending.pop_back();
+    }
+}
+
+// A handler can be installed by a later microtask or by JS that resumes after
+// a nested Ruby callback. Only the outermost dispatch can report a rejection.
+bool throw_unhandled_rejection(State& st)
+{
+    if (st.rejected_promises.empty() || st.javascript_call_depth + st.attach_depth != 1 ||
+        st.terminate_requested.load() || st.isolate->IsExecutionTerminating()) return false;
+    auto pending = std::move(st.rejected_promises);
+    for (auto& handle : pending) {
+        v8::HandleScope scope(st.isolate);
+        auto promise = handle.Get(st.isolate);
+        if (!promise->HasHandler()) {
+            st.isolate->ThrowException(promise->Result());
+            return true;
+        }
+    }
+    return false;
+}
+
 extern "C" State *v8_thread_init(Context *c, const uint8_t *snapshot_buf,
                                  size_t snapshot_len, int64_t max_memory,
-                                 int verbose_exceptions)
+                                 int options)
 {
     allow_reading_jit_code();
     State *pst = new State{};
     State& st = *pst;
     st.external_memory_check_gen = 1;
     st.gc_epoch.store(1, std::memory_order_relaxed);
-    st.verbose_exceptions = (verbose_exceptions != 0);
+    st.verbose_exceptions = options & MINI_RACER_VERBOSE_EXCEPTIONS;
+    st.capture_error_values = options & MINI_RACER_CAPTURE_ERROR_VALUES;
     st.ruby_context = c;
     if (max_memory > 0) {
         size_t size_max = std::numeric_limits<size_t>::max();
@@ -945,6 +1012,10 @@ extern "C" State *v8_thread_init(Context *c, const uint8_t *snapshot_buf,
                 function->Call(st.safe_context, recv, 2, args)
                 .ToLocalChecked();
             st.safe_context_function = v8::Local<v8::Function>::Cast(function_v);
+        }
+        if (options & MINI_RACER_RAISE_ON_UNHANDLED_REJECTION) {
+            st.isolate->SetData(kStateSlot, pst);
+            st.isolate->SetPromiseRejectCallback(promise_rejected);
         }
         // Enable GC and allocator enforcement only after internal setup
         // completes so oversized snapshots cannot terminate ToLocalChecked().
@@ -1026,10 +1097,22 @@ void v8_api_callback(const v8::FunctionCallbackInfo<v8::Value>& info)
 
 struct JavascriptCallScope
 {
+    State& st;
     int& depth;
 
-    explicit JavascriptCallScope(int& counter) : depth(counter) { depth++; }
-    ~JavascriptCallScope() { depth--; }
+    explicit JavascriptCallScope(State& st, bool attach = false)
+        : st(st), depth(attach ? st.attach_depth : st.javascript_call_depth) { depth++; }
+
+    ~JavascriptCallScope()
+    {
+        depth--;
+        if (st.javascript_call_depth || st.attach_depth) return;
+        // Discard rejections masked by a synchronous exception, rejected await
+        // or termination. Ruby also drops its pending callback exception on
+        // return, so rejecting with that same JS object later can't re-raise it.
+        st.rejected_promises.clear();
+        st.ruby_exception.Reset();
+    }
 };
 
 struct OutermostEvalMemoryScope
@@ -1054,7 +1137,7 @@ struct OutermostEvalMemoryScope
 extern "C" void v8_attach(State *pst, const uint8_t *data, size_t size)
 {
     State& st = *pst;
-    JavascriptCallScope call_scope(st.attach_depth);
+    JavascriptCallScope call_scope(st, /*attach=*/true);
     v8::TryCatch try_catch(st.isolate);
     try_catch.SetVerbose(st.verbose_exceptions);
     v8::HandleScope handle_scope(st.isolate);
@@ -1104,7 +1187,7 @@ extern "C" void v8_attach(State *pst, const uint8_t *data, size_t size)
     }
     cause = NO_ERROR;
 fail:
-    if (!cause && try_catch.HasCaught()) cause = RUNTIME_ERROR;
+    if (!cause && (try_catch.HasCaught() || throw_unhandled_rejection(st))) cause = RUNTIME_ERROR;
     auto err = to_error(st, &try_catch, cause);
     reply_retry(st, err);
 }
@@ -1141,6 +1224,9 @@ bool await_promise(State& st, v8::Local<v8::Value> *result)
             trigger_memory_error(st);
             return false;
         }
+        // This turn is over. Don't block on a pending promise if another
+        // promise was rejected and no microtask handled it.
+        if (throw_unhandled_rejection(st)) return false;
         st.waiting_for_task.store(true);
         if (st.terminate_requested.load() || st.isolate->IsExecutionTerminating()) {
             st.waiting_for_task.store(false);
@@ -1218,12 +1304,184 @@ void handle_external_allocation_oom(State& st, bool nested, int& cause,
     }
 }
 
+// Limits for capture_error_values. Ruby can't decode anything nested deeper.
+constexpr int kMaxErrorValueDepth = 96;
+constexpr size_t kMaxErrorValueNodes = 100000;
+constexpr int kMaxErrorValueSize = 16 << 20;
+
+// Copies a thrown value to plain objects that V8 can serialize without running
+// user JS: no getters, no proxy traps and no Error.prepareStackTrace. The copies
+// are from the safe context, where user JS can't have tampered with anything.
+struct ErrorValueCopier
+{
+    State& st;
+    v8::Local<v8::Value> stack;           // the thrown error's, can be empty
+    v8::Local<v8::Value> error_prototype; // of the user's context
+    v8::Local<v8::Map> copies;            // for cycles and shared references
+    size_t budget = kMaxErrorValueNodes;
+
+    bool spend(size_t n)
+    {
+        if (n > budget || st.terminate_requested.load()) return false;
+        budget -= n;
+        return true;
+    }
+
+    // Also true for old-style errors, whose prototype inherits from Error's.
+    bool is_error(v8::Local<v8::Object> object)
+    {
+        if (object->IsNativeError()) return true;
+        for (int i = 0; i < kMaxErrorValueDepth; i++) {
+            auto prototype = object->GetPrototype(); // null for proxies
+            if (prototype == error_prototype) return true;
+            if (!prototype->IsObject()) break;
+            object = prototype.As<v8::Object>();
+        }
+        return false;
+    }
+
+    // An empty result or false means to give up on the whole value.
+    v8::MaybeLocal<v8::Value> copy(v8::Local<v8::Value> v, int depth)
+    {
+        if (depth > kMaxErrorValueDepth || !spend(1)) return {};
+        if (v->IsProxy()) return v8::Undefined(st.isolate);
+        if (v->IsSharedArrayBuffer() || v->IsWasmModuleObject()) return {};
+        if (v->IsSymbol() || v->IsFunction()) v = sanitize(st, v);
+        // V8 flattens a string before it finds out that it's too long.
+        auto string = v->IsStringObject() ? v.As<v8::StringObject>()->ValueOf().As<v8::Value>() : v;
+        if (string->IsString() && string.As<v8::String>()->Length() > kMaxErrorValueSize) return {};
+        // Ruby raises an exception for this one.
+        if (v->IsDate() && std::isnan(v.As<v8::Date>()->ValueOf())) return {};
+        // V8 doesn't look at the properties of these.
+        if (!v->IsObject() || v->IsDate() || v->IsRegExp() ||
+            v->IsArrayBuffer() || v->IsArrayBufferView() || v->IsBooleanObject() ||
+            v->IsNumberObject() || v->IsStringObject() || v->IsBigIntObject()) return v;
+        v8::Local<v8::Value> seen;
+        if (!copies->Get(st.safe_context, v).ToLocal(&seen)) return {};
+        if (seen->IsObject()) return seen;
+        v8::Local<v8::Object> to;
+        if (v->IsMap()) {
+            to = v8::Map::New(st.isolate);
+        } else if (v->IsArray() || v->IsSet()) {
+            to = v8::Array::New(st.isolate); // what Ruby makes of a Set
+        } else {
+            to = v8::Object::New(st.isolate);
+        }
+        if (copies->Set(st.safe_context, v, to).IsEmpty()) return {};
+        bool ok;
+        if (v->IsMap()) {
+            ok = copy_entries(v.As<v8::Map>(), to.As<v8::Map>(), depth + 1);
+        } else if (v->IsSet()) {
+            auto set = v.As<v8::Set>();
+            ok = spend(set->Size()) && copy_properties(set->AsArray(), to, depth + 1);
+        } else {
+            auto from = v.As<v8::Object>();
+            ok = (v->IsArray() || !is_error(from) || copy_error_fields(from, to, depth + 1)) &&
+                copy_properties(from, to, depth + 1);
+        }
+        if (!ok) return {};
+        return to;
+    }
+
+    bool copy_entries(v8::Local<v8::Map> from, v8::Local<v8::Map> to, int depth)
+    {
+        if (!spend(2 * from->Size())) return false;
+        auto entries = from->AsArray();
+        for (uint32_t i = 0, n = entries->Length(); i < n; i += 2) {
+            v8::Local<v8::Value> key, value;
+            if (!entries->Get(st.context, i).ToLocal(&key)) return false;
+            // JS compares object keys by identity. Ruby hashes their contents,
+            // potentially visiting exponentially many paths through a shared graph
+            // after the execution timeout has ended.
+            if (key->IsObject()) return false;
+            if (!entries->Get(st.context, i + 1).ToLocal(&value)) return false;
+            if (!copy(key, depth).ToLocal(&key)) return false;
+            if (!copy(value, depth).ToLocal(&value)) return false;
+            if (to->Set(st.safe_context, key, value).IsEmpty()) return false;
+        }
+        return true;
+    }
+
+    // Most of these aren't enumerable, and name is usually inherited.
+    bool copy_error_fields(v8::Local<v8::Object> from, v8::Local<v8::Object> to, int depth)
+    {
+        auto name = v8::String::NewFromUtf8Literal(st.isolate, "name");
+        auto message = v8::String::NewFromUtf8Literal(st.isolate, "message");
+        auto stack_key = v8::String::NewFromUtf8Literal(st.isolate, "stack");
+        auto cause = v8::String::NewFromUtf8Literal(st.isolate, "cause");
+        auto errors = v8::String::NewFromUtf8Literal(st.isolate, "errors");
+        if (!copy_property(from, name, to, depth)) return false;
+        if (!copy_property(from, message, to, depth)) return false;
+        // V8 formats a stack with a getter, so nested errors usually go without.
+        if (depth == 1 && !stack.IsEmpty() && stack->IsString() &&
+            !to->CreateDataProperty(st.safe_context, stack_key, stack).FromMaybe(false)) return false;
+        for (auto key : {stack_key, cause, errors}) {
+            if (from->HasRealNamedProperty(st.context, key).FromMaybe(false) &&
+                !copy_property(from, key, to, depth)) return false;
+        }
+        return true;
+    }
+
+    bool copy_properties(v8::Local<v8::Object> from, v8::Local<v8::Object> to, int depth)
+    {
+        // Enumerating a huge dense array can itself exhaust the V8 heap. Bound
+        // its length, not the numeric keys a plain object happens to contain.
+        if (from->IsArray() && from.As<v8::Array>()->Length() > budget) return false;
+        auto filter = static_cast<v8::PropertyFilter>(v8::ONLY_ENUMERABLE | v8::SKIP_SYMBOLS);
+        v8::Local<v8::Array> keys;
+        if (!from->GetOwnPropertyNames(st.context, filter,
+                                       v8::KeyConversionMode::kConvertToString)
+                 .ToLocal(&keys)) return false;
+        if (!spend(keys->Length())) return false;
+        for (uint32_t i = 0, n = keys->Length(); i < n; i++) {
+            v8::Local<v8::Value> key;
+            if (!keys->Get(st.context, i).ToLocal(&key)) return false;
+            if (!copy_property(from, key.As<v8::Name>(), to, depth)) return false;
+        }
+        return true;
+    }
+
+    // Skips getters and proxies.
+    bool copy_property(v8::Local<v8::Object> from, v8::Local<v8::Name> key,
+                       v8::Local<v8::Object> to, int depth)
+    {
+        v8::Local<v8::Value> value;
+        if (!from->TryGetWithNoSideEffects(st.context, key).ToLocal(&value) || value->IsProxy()) {
+            if (!to->IsArray()) return true;
+            value = v8::Undefined(st.isolate); // keeps the elements after it in place
+        }
+        return copy(value, depth).ToLocal(&value) &&
+            to->CreateDataProperty(st.safe_context, key, value).FromMaybe(false);
+    }
+};
+
+// Leaves |out| empty if the thrown value can't be copied.
+void capture_error_value(State& st, v8::Local<v8::Value> exception,
+                         v8::Local<v8::Value> stack, Serialized *out)
+{
+    if (exception->IsProxy() || st.terminate_requested.load() ||
+        st.isolate->IsExecutionTerminating()) return;
+    // In this order, or the caller's TryCatch sees a termination too.
+    v8::TryCatch try_catch(st.isolate);
+    v8::Isolate::SuppressMicrotaskExecutionScope no_microtasks(st.isolate);
+    v8::HandleScope handle_scope(st.isolate);
+    auto error = v8::Exception::Error(v8::String::Empty(st.isolate)).As<v8::Object>();
+    v8::Context::Scope context_scope(st.safe_context);
+    ErrorValueCopier copier{st, stack, error->GetPrototype(), v8::Map::New(st.isolate)};
+    v8::Local<v8::Value> copy;
+    if (copier.copy(exception, 0).ToLocal(&copy))
+        *out = Serialized(st, copy, kMaxErrorValueSize);
+}
+
 // Ends a call or eval by sending its [result, err] response, or the marker that
 // makes Ruby reraise its own exception. |result| only matters if |cause| is
-// NO_ERROR.
+// NO_ERROR, |thrown_by_js| if it's RUNTIME_ERROR.
 void finish_evaluation(State& st, v8::TryCatch *try_catch, bool nested,
-                       int cause, v8::Local<v8::Value> result)
+                       int cause, v8::Local<v8::Value> result,
+                       bool thrown_by_js = true)
 {
+    if (!cause && !try_catch->HasCaught() && throw_unhandled_rejection(st))
+        cause = RUNTIME_ERROR;
     for (;;) {
         bool preserve_termination = suspend_termination(st, nested, cause);
         if (bubble_up_ruby_exception(st, try_catch)) {
@@ -1233,7 +1491,13 @@ void finish_evaluation(State& st, v8::TryCatch *try_catch, bool nested,
         handle_external_allocation_oom(st, nested, cause, preserve_termination);
         if (!cause && try_catch->HasCaught()) cause = RUNTIME_ERROR;
         if (cause) result = v8::Undefined(st.isolate);
-        auto err = to_error(st, try_catch, cause);
+        v8::Local<v8::Value> exception, stack;
+        if (st.capture_error_values && thrown_by_js && cause == RUNTIME_ERROR)
+            exception = try_catch->Exception(); // formatting can replace it
+        auto err = to_error(st, try_catch, cause, &stack);
+        Serialized error_value;
+        if (!exception.IsEmpty() && !try_catch->HasTerminated())
+            capture_error_value(st, exception, stack, &error_value);
         // Error formatting can run user JS (for example Error.prepareStackTrace)
         // which may call Context#stop. Do not let that termination leak into the
         // reply or the next evaluation.
@@ -1242,9 +1506,12 @@ void finish_evaluation(State& st, v8::TryCatch *try_catch, bool nested,
                 suspend_termination(st, nested, cause) || preserve_termination;
             result = v8::Undefined(st.isolate);
             err = to_error(st, try_catch, cause);
+            error_value = Serialized();
         }
-        bool check_memory = (cause == NO_ERROR || cause == RUNTIME_ERROR);
-        if (!reply(st, result, err, check_memory)) {
+        ReplyChecks checks;
+        checks.memory = cause == NO_ERROR || cause == RUNTIME_ERROR;
+        checks.rejections = cause == NO_ERROR;
+        if (!reply(st, result, err, checks, &error_value)) {
             assert(try_catch->HasCaught() || st.terminate_requested.load() ||
                    st.isolate->IsExecutionTerminating());
             continue; // retry; can be termination exception or OOM
@@ -1275,12 +1542,14 @@ void v8_call_impl(State *pst, const uint8_t *data, size_t size, bool await)
     des.ReadHeader(st.context).Check();
     v8::Local<v8::Value> result;
     int cause = INTERNAL_ERROR;
+    bool thrown_by_js = true;
     bool nested = st.javascript_call_depth > 0;
-    JavascriptCallScope call_scope(st.javascript_call_depth);
+    JavascriptCallScope call_scope(st);
     OutermostEvalMemoryScope eval_memory_scope(st, !nested);
     if (await && (nested || st.attach_depth > 0)) {
         throw_nested_await_call(st);
         cause = RUNTIME_ERROR;
+        thrown_by_js = false;
         goto fail;
     }
     {
@@ -1306,7 +1575,10 @@ void v8_call_impl(State *pst, const uint8_t *data, size_t size, bool await)
             if (last) break;
             v8::Local<v8::Value> val;
             if (!obj->Get(st.context, key).ToLocal(&val)) goto fail;
-            if (!val->ToObject(st.context).ToLocal(&obj)) goto fail;
+            if (!val->ToObject(st.context).ToLocal(&obj)) {
+                thrown_by_js = false;
+                goto fail;
+            }
         }
         v8::Local<v8::Value> function_v;
         if (!obj->Get(st.context, key).ToLocal(&function_v)) goto fail;
@@ -1317,6 +1589,7 @@ void v8_call_impl(State *pst, const uint8_t *data, size_t size, bool await)
             auto message = v8::String::NewFromUtf8Literal(st.isolate, "not a function");
             auto exception = v8::Exception::TypeError(message);
             st.isolate->ThrowException(exception);
+            thrown_by_js = false;
             goto fail;
         }
         auto function = v8::Function::Cast(*function_v);
@@ -1337,7 +1610,7 @@ void v8_call_impl(State *pst, const uint8_t *data, size_t size, bool await)
     }
     cause = NO_ERROR;
 fail:
-    finish_evaluation(st, &try_catch, nested, cause, result);
+    finish_evaluation(st, &try_catch, nested, cause, result, thrown_by_js);
 }
 
 extern "C" void v8_call(State *pst, const uint8_t *p, size_t n)
@@ -1403,12 +1676,14 @@ void v8_eval_impl(State *pst, const uint8_t *p, size_t n, bool await)
     des.ReadHeader(st.context).Check();
     v8::Local<v8::Value> result;
     int cause = INTERNAL_ERROR;
+    bool thrown_by_js = true;
     bool nested = st.javascript_call_depth > 0;
-    JavascriptCallScope call_scope(st.javascript_call_depth);
+    JavascriptCallScope call_scope(st);
     OutermostEvalMemoryScope eval_memory_scope(st, !nested);
     if (await && (nested || st.attach_depth > 0)) {
         throw_nested_await_call(st);
         cause = RUNTIME_ERROR;
+        thrown_by_js = false;
         goto fail;
     }
     {
@@ -1437,7 +1712,10 @@ void v8_eval_impl(State *pst, const uint8_t *p, size_t n, bool await)
             cause = RUNTIME_ERROR;
             if (!module->InstantiateModule(st.context, reject_import<v8::Module>,
                                            reject_import<v8::Object>)
-                     .FromMaybe(false)) goto fail;
+                     .FromMaybe(false)) {
+                thrown_by_js = false;
+                goto fail;
+            }
         } else {
             if (!v8::Script::Compile(st.context, source, &origin).ToLocal(&script)) goto fail;
         }
@@ -1457,7 +1735,7 @@ void v8_eval_impl(State *pst, const uint8_t *p, size_t n, bool await)
     }
     cause = NO_ERROR;
 fail:
-    finish_evaluation(st, &try_catch, nested, cause, result);
+    finish_evaluation(st, &try_catch, nested, cause, result, thrown_by_js);
 }
 
 extern "C" void v8_eval(State *pst, const uint8_t *p, size_t n)
@@ -1527,16 +1805,26 @@ extern "C" void v8_heap_snapshot(State *pst)
     v8_reply(st.ruby_context, os.buf.data(), os.buf.size()); // not serialized because big
 }
 
+// Keep the normal nil/bool reply for job runners. On rejection use the same
+// [result, error] reply as eval, including Ruby callback exception handling.
+bool reply_unhandled_rejection(State& st, v8::TryCatch *try_catch)
+{
+    if (try_catch->HasCaught() || !throw_unhandled_rejection(st)) return false;
+    finish_evaluation(st, try_catch, /*nested=*/false, RUNTIME_ERROR, {});
+    return true;
+}
+
 extern "C" void v8_perform_microtask_checkpoint(State *pst)
 {
     // Leave any termination active so the enclosing v8_call/v8_eval frame
     // surfaces OOM (set by v8_gc_callback) or watchdog termination to Ruby.
     State& st = *pst;
-    JavascriptCallScope call_scope(st.javascript_call_depth);
+    JavascriptCallScope call_scope(st);
     v8::TryCatch try_catch(st.isolate);
     try_catch.SetVerbose(st.verbose_exceptions);
     v8::HandleScope handle_scope(st.isolate);
     v8::MicrotasksScope::PerformCheckpoint(st.isolate);
+    if (reply_unhandled_rejection(st, &try_catch)) return;
     reply_retry(st, v8::Undefined(st.isolate));
 }
 
@@ -1544,7 +1832,7 @@ extern "C" void v8_pump_message_loop(State *pst)
 {
     State& st = *pst;
     bool nested = st.javascript_call_depth > 0;
-    JavascriptCallScope call_scope(st.javascript_call_depth);
+    JavascriptCallScope call_scope(st);
     OutermostEvalMemoryScope eval_memory_scope(st, !nested);
     v8::TryCatch try_catch(st.isolate);
     try_catch.SetVerbose(st.verbose_exceptions);
@@ -1561,6 +1849,7 @@ extern "C" void v8_pump_message_loop(State *pst)
         if (try_catch.HasCaught()) goto fail;
     }
 fail:
+    if (reply_unhandled_rejection(st, &try_catch)) return;
     // A nested pump must leave termination active for the enclosing call/eval.
     int cause = NO_ERROR;
     if (!nested) suspend_termination(st, false, cause);
@@ -2112,6 +2401,7 @@ State::~State()
         persistent_safe_context.Reset();
         persistent_context.Reset();
         ruby_exception.Reset();
+        rejected_promises.clear();
     }
     dispose_isolate(isolate);
     for (Callback *cb : callbacks)

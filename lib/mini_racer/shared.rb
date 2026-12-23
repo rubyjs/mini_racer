@@ -102,10 +102,23 @@ module MiniRacer
       max_memory: nil,
       timeout: nil,
       isolate: nil,
+      raise_on_unhandled_rejection: false,
+      capture_error_values: false,
       ensure_gc_after_idle: nil,
       snapshot: nil,
       marshal_stack_depth: nil
     )
+      if raise_on_unhandled_rejection
+        raise MiniRacer::Error,
+              "raise_on_unhandled_rejection is not supported on TruffleRuby"
+      end
+      unless [true, false].include?(capture_error_values)
+        raise ArgumentError, "capture_error_values must be true or false"
+      end
+      if capture_error_values
+        raise MiniRacer::Error,
+              "capture_error_values is not supported on TruffleRuby"
+      end
       check_init_options!(
         isolate: isolate,
         snapshot: snapshot,
@@ -307,8 +320,10 @@ module MiniRacer
             result = rp.wait_readable(@timeout / 1000.0)
             mutex.synchronize { stop unless done } if !result
           rescue => e
-            STDERR.puts e
-            STDERR.puts "FAILED TO TERMINATE DUE TO TIMEOUT"
+            MiniRacer.__send__(
+              :log_warning,
+              "mini_racer: failed to terminate due to timeout: #{e.class}: #{e.message}"
+            )
           end
         end
 

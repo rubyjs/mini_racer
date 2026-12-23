@@ -82,6 +82,19 @@ class MiniRacerSingleThreadedTest < Minitest::Test
     RUBY
   end
 
+  def test_capture_error_values
+    assert_single_threaded_script <<~'RUBY'
+      context = MiniRacer::Context.new(capture_error_values: true)
+      begin
+        context.eval_await("Promise.reject(Object.assign(new Error('bad'), {code: 42}))")
+        raise "expected rejection"
+      rescue MiniRacer::RuntimeError => error
+        raise unless error.error_value_captured? && error.error_value["code"] == 42
+      end
+      raise "context unusable" unless context.eval("1 + 1") == 2
+    RUBY
+  end
+
   def test_eval_await_module
     assert_single_threaded_script <<~'RUBY'
       context = MiniRacer::Context.new(timeout: 200)
@@ -94,6 +107,26 @@ class MiniRacerSingleThreadedTest < Minitest::Test
       rescue MiniRacer::ScriptTerminatedError
       end
       raise "context unusable after termination" unless context.eval("1 + 1") == 2
+    RUBY
+  end
+
+  def test_raise_on_unhandled_rejection
+    assert_single_threaded_script <<~'RUBY'
+      context = MiniRacer::Context.new(raise_on_unhandled_rejection: true)
+      begin
+        context.eval("Promise.resolve().then(() => { throw 'detached' }); 42")
+        raise "expected rejection"
+      rescue MiniRacer::RuntimeError => error
+        raise unless error.message == "detached"
+      end
+
+      context.attach("stopNow", proc { context.stop })
+      begin
+        context.eval("Promise.reject('stale'); stopNow()")
+        raise "expected termination"
+      rescue MiniRacer::ScriptTerminatedError
+      end
+      raise "context unusable" unless context.eval("1 + 1") == 2
     RUBY
   end
 

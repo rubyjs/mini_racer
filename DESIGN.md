@@ -31,9 +31,21 @@ A response from the V8 thread either starts with:
 
 - `'\xff'`, indicating a normal response that should be deserialized as-is
 
+- `'v'`, for a runtime error with `capture_error_values: true` and a successful
+  copy. A native-endian `uint32_t` gives the byte length of the normal response
+  that follows. The remaining bytes are a separate V8 serialization of the
+  thrown value. Decoding the two independently keeps a conversion failure in
+  the extra data from replacing the original exception, and distinguishes a
+  captured `null` or `undefined` from no capture.
+
 - `'c'`, signaling an in-band request (not a response!) to call a Ruby function
   registered with `context.attach(...)`. In turn, the Ruby thread replies with
   a `'c'` response containing the return value from the Ruby function.
+
+- `'w'`, an internal warning with a one-byte kind and a native `int` argument.
+  The calling Ruby thread formats and logs it with the GVL. The reply is just
+  a `'c'` acknowledgement or an `'e'` on cancellation, not the logger's return
+  value.
 
 Special care has been taken to ensure Ruby and JS functions can call each other
 recursively without deadlocking. The Ruby thread uses a recursive mutex that
