@@ -483,4 +483,73 @@ class MiniRacerSingleThreadedTest < Minitest::Test
       sab_ctx.dispose
     RUBY
   end
+
+  def test_contexts_work_on_threads_older_than_v8
+    # V8 write-protects JIT code with memory protection keys on CPUs that have
+    # them. Threads don't have access to it if they started before V8 did.
+    assert_single_threaded_script <<~'RUBY'
+      jobs = Queue.new
+      results = Queue.new
+      old_thread = Thread.new { while (job = jobs.pop); results << job.call; end }
+      Thread.pass until old_thread.status == "sleep"
+
+      compile = <<~JS
+        function f(n) {
+          const a = [];
+          for (let i = 0; i < n; i++) a.push({ x: i, s: "k" + i });
+          return a.length;
+        }
+        for (let i = 0; i < 200; i++) f(5000);
+        f(42);
+      JS
+      contexts = Thread.new do
+        Array.new(2) { MiniRacer::Context.new }.each { |c| c.eval(compile) }
+      end.value
+      unused = Thread.new { MiniRacer::Context.new }.value
+
+      # the runner thread of |unused| starts here, as a child of the old thread
+      jobs << proc { unused.eval(compile) }
+      raise "bad eval" unless results.pop == 42
+      jobs << proc { contexts[0].low_memory_notification; contexts[0].eval("f(42)") }
+      raise "bad eval" unless results.pop == 42
+
+      # the main thread is older too, and frees the contexts when it exits
+      contexts.each(&:dispose)
+    RUBY
+  end
+
+  def test_interrupt_before_javascript_starts
+    assert_single_threaded_script <<~'RUBY'
+      200.times do |i|
+        context = MiniRacer::Context.new
+        thread = Thread.new { context.eval("while (true) {}") }
+        Thread.pass until thread.status == "sleep" || i.odd?
+        thread.kill
+        unless thread.join(5)
+          warn "thread #{i} did not stop"
+          exit! 1 # exit would wait for it
+        end
+        raise "context #{i} is unusable" unless context.eval("1 + 1") == 2
+        context.dispose
+      end
+    RUBY
+  end
+
+  def test_stop_before_javascript_starts
+    assert_single_threaded_script <<~'RUBY'
+      context = MiniRacer::Context.new
+      context.stop
+      thread = Thread.new do
+        context.eval("while (true) {}")
+      rescue MiniRacer::ScriptTerminatedError
+        :stopped
+      end
+      unless thread.join(5)
+        warn "stop was ignored"
+        exit! 1 # exit would wait for the thread
+      end
+      raise "bad result: #{thread.value}" unless thread.value == :stopped
+      raise "context is unusable" unless context.eval("1 + 1") == 2
+    RUBY
+  end
 end

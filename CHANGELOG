@@ -1,3 +1,7 @@
+- Unreleased
+  - Fix CRuby crashing in `:single_threaded` mode, on x86-64 Linux with a CPU that has memory protection keys, when a thread used or freed a context that another thread created and the first context was created after that thread started. This often happened when the process exited. 0.23.0.pre1 introduced this
+  - Fix `Timeout`, `Thread#raise` and `Thread#kill` hanging in `:single_threaded` mode, and `Context#stop` being ignored, if they came just before JavaScript started
+
 - 0.23.0.pre2 - 23-12-2026
   - Fix crashes and hangs on CRuby when `Context#dispose` runs at the same time as another `dispose`, `Context#stop`, `Timeout`, `Thread#raise` or `Thread#kill`
   - Fix `throw` or `return` out of an attached Ruby callback crashing CRuby. They and `Thread#kill` now stop the JavaScript that called the callback, even if it catches exceptions

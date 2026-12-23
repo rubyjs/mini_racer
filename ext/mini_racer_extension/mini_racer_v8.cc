@@ -3,6 +3,7 @@
 #include "v8-profiler.h"
 #include "v8-value-serializer-version.h"
 #include "libplatform/libplatform.h"
+#include "src/base/platform/memory-protection-key.h"
 #include "mini_racer_v8.h"
 #include "mini_racer_wire.h"
 #include <atomic>
@@ -264,6 +265,22 @@ private:
 // deliberately leaked on program exit,
 // not safe to destroy after main() returns
 v8::Platform *platform;
+
+// V8 write-protects JIT code with a memory protection key on CPUs that have
+// them. A thread inherits its access from the one that created it, so threads
+// that are older than V8 have none, and crash when V8 as much as reads there.
+// V8 doesn't handle this itself. Call it before V8 runs on a thread of unknown
+// origin: a ruby thread, or one that a ruby thread created.
+void allow_reading_jit_code()
+{
+#if V8_HAS_PKU_JIT_WRITE_PROTECT
+    using v8::base::MemoryProtectionKey;
+    // null if the CPU, the kernel or libc doesn't support protection keys
+    if (auto *allocator = platform->GetThreadIsolatedAllocator())
+        MemoryProtectionKey::SetPermissionsForKey(
+            allocator->Pkey(), MemoryProtectionKey::kDisableWrite);
+#endif
+}
 
 // The platform keeps each isolate's queued tasks under its address, which the
 // next isolate can be given. Drop them while the address is still taken, or a
@@ -875,6 +892,7 @@ extern "C" State *v8_thread_init(Context *c, const uint8_t *snapshot_buf,
                                  size_t snapshot_len, int64_t max_memory,
                                  int verbose_exceptions)
 {
+    allow_reading_jit_code();
     State *pst = new State{};
     State& st = *pst;
     st.external_memory_check_gen = 1;
@@ -1981,9 +1999,14 @@ extern "C" void v8_cancel_interrupt_termination(State *pst)
 extern "C" void v8_single_threaded_enter(State *pst, Context *c, void (*f)(Context *c))
 {
     State& st = *pst;
+    allow_reading_jit_code();
     v8::Locker locker(st.isolate);
     v8::Isolate::Scope isolate_scope(st.isolate);
     v8::HandleScope handle_scope(st.isolate);
+    // Locker discards the interrupts that are pending for this thread. That can
+    // be a termination that was requested before this thread got here.
+    if (st.terminate_requested.load())
+        st.isolate->TerminateExecution();
     {
         st.safe_context_function = v8::Local<v8::Function>::New(st.isolate, st.persistent_safe_context_function);
         st.safe_context = v8::Local<v8::Context>::New(st.isolate, st.persistent_safe_context);
@@ -1998,6 +2021,7 @@ extern "C" void v8_single_threaded_enter(State *pst, Context *c, void (*f)(Conte
 
 extern "C" void v8_single_threaded_dispose(struct State *pst)
 {
+    allow_reading_jit_code();
     delete pst; // see State::~State() below
 }
 
