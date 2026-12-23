@@ -1,3 +1,6 @@
+- Unreleased
+  - Convert ASCII strings and `Hash` keys from JavaScript with fewer allocations on CRuby, which makes returning many small objects about twice as fast
+
 - 0.23.0.pre4 - 23-12-2026
   - On CRuby, pass `source_maps: true` to `Context.new` to show original files, lines and columns in JavaScript exception backtraces for bundles with inline source maps. Contexts share maps and only decode them on error (#58)
   - Set `MiniRacer.logger` to redirect MiniRacer's warnings, or `nil` to silence them. The default is `Kernel.warn` (#81)

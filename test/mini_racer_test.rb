@@ -1556,6 +1556,24 @@ class MiniRacerTest < Minitest::Test
     RUBY
   end
 
+  def test_gc_while_decoding_strings
+    skip "C extension is only used on CRuby" unless RUBY_ENGINE == "ruby"
+
+    assert_ruby_script(<<~'RUBY')
+      context = MiniRacer::Context.new
+      context.eval(<<~JS)
+        var rows = Array.from({length: 5}, (_, i) =>
+          ({["key " + i]: "value " + i, ["\u00E9 " + i]: "\u00E8 " + i}))
+      JS
+      GC.stress = true
+      rows = context.eval("rows")
+      GC.stress = false
+
+      expected = Array.new(5) { |i| {"key #{i}" => "value #{i}", "\u00E9 #{i}" => "\u00E8 #{i}"} }
+      raise "bad strings: #{rows}" unless rows == expected
+    RUBY
+  end
+
   def test_contexts_do_not_use_the_ruby_allocator
     skip "C extension is only used on CRuby" unless RUBY_ENGINE == "ruby"
 

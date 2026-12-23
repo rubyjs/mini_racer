@@ -164,6 +164,74 @@ class MiniRacerEngineWireTest < Minitest::Test
     context&.dispose
   end
 
+  def test_strings_with_a_character_around_the_ascii_limit
+    context = MiniRacer::Context.new
+    context.eval(<<~'JS')
+      function strings(length) {
+        const all = ["a".repeat(length)]
+        for (const c of "\0\x7F\x80\xFF") {
+          for (let i = 0; i < length; i++)
+            all.push("a".repeat(i) + c + "a".repeat(length - i - 1))
+        }
+        return [all, Object.fromEntries(all.map(s => [s, s]))]
+      }
+    JS
+
+    [0, 1, 7, 8, 9, 16, 33].each do |length|
+      expected = ["a" * length]
+      "\0\u007F\u0080\u00FF".each_char do |c|
+        length.times { |i| expected << ("a" * length).tap { |s| s[i] = c } }
+      end
+      strings, object = context.call("strings", length)
+
+      assert_equal expected, strings
+      assert_equal expected.to_h { |s| [s, s] }, object
+      values = strings + object.values
+      assert values.none?(&:frozen?)
+      assert_equal [Encoding::UTF_8],
+                   (values + object.keys).map(&:encoding).uniq
+    end
+  ensure
+    context&.dispose
+  end
+
+  def test_equal_strings_in_a_result_are_separate
+    context = MiniRacer::Context.new
+    result = context.eval("[{name: 'name'}, {name: 'name'}, 'name']")
+    result[0]["name"] << "!"
+    assert_equal [{ "name" => "name!" }, { "name" => "name" }, "name"], result
+  ensure
+    context&.dispose
+  end
+
+  # Hashes freeze their string keys, but the reference to this one is a value.
+  def test_string_object_that_is_also_a_map_key_is_not_frozen
+    context = MiniRacer::Context.new
+    map, string =
+      context.eval("(s => [new Map([[s, 1]]), s])(new String('key'))")
+    string << "!"
+    assert_equal [{ "key" => 1 }, "key!"], [map, string]
+  ensure
+    context&.dispose
+  end
+
+  def test_ascii_strings_are_allocated_once
+    context = MiniRacer::Context.new
+    context.eval(<<~JS)
+      var rows = Array.from({length: 1000}, (_, i) => ({name: "row " + i}))
+    JS
+    context.eval("rows")
+    before = GC.stat(:total_allocated_objects)
+    rows = context.eval("rows")
+    allocated = GC.stat(:total_allocated_objects) - before
+
+    assert_equal({ "name" => "row 999" }, rows.last)
+    # Each row is a Hash and a String. The key is the same object in all of them.
+    assert_operator allocated, :<, 2100
+  ensure
+    context&.dispose
+  end
+
   def test_binary_roundtrip_and_callback_metadata
     context = MiniRacer::Context.new
     payload = (0..255).map(&:chr).join.b

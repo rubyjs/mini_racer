@@ -592,6 +592,15 @@ static VALUE load_encodings(RB_BLOCK_CALL_FUNC_ARGLIST(yielded, data))
     return Qnil;
 }
 
+static bool is_ascii(const uint8_t *s, size_t n)
+{
+    uint8_t bits = 0;
+
+    while (n--)
+        bits |= *s++;
+    return bits < 0x80;
+}
+
 static void des_string8(void *arg, const uint8_t *s, size_t n)
 {
     DesCtx *c;
@@ -600,11 +609,19 @@ static void des_string8(void *arg, const uint8_t *s, size_t n)
     c = arg;
     if (*c->err)
         return;
-    if (c->transcode_latin1) {
+    if (!c->transcode_latin1) {
+        v = rb_enc_str_new((char *)s, n, rb_ascii8bit_encoding());
+    } else if (!is_ascii(s, n)) {
         v = rb_enc_str_new((char *)s, n, latin1_encoding);
         v = str_to_utf8(v); // cannot fail
+    } else if (RB_TYPE_P(c->tos->a, T_HASH) && c->tos->b == Qundef && !c->pending_refs) {
+        // A hash key, which rb_hash_aset would replace with an interned copy.
+        // But a String object (|pending_refs|) can be a key and also be
+        // referenced as a value later, and values must not be frozen.
+        v = rb_enc_interned_str((char *)s, n, rb_utf8_encoding());
     } else {
-        v = rb_enc_str_new((char *)s, n, rb_ascii8bit_encoding());
+        v = rb_utf8_str_new((char *)s, n);
+        ENC_CODERANGE_SET(v, ENC_CODERANGE_7BIT);
     }
     put(c, v);
 }
