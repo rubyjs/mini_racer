@@ -1,7 +1,7 @@
 require "bundler/gem_tasks"
 require "minitest/test_task"
 
-CLEAN.add("{ext,lib}/**/*.{o,so,bundle}", "lib/mini_racer/engine", "pkg")
+CLEAN.add("lib/**/*.{so,bundle}", "pkg")
 CLOBBER.add("Gemfile.lock")
 
 # partial-loads-ok and undef-value-errors necessary to ignore
@@ -19,10 +19,9 @@ end
 
 task default: %i[compile test]
 
-# Bundler's task would push the source gem without the native ones.
 Rake::Task["release"].clear
 task :release do
-  abort "Push a new version to main and CI releases it, see tools/v8/README.md"
+  abort "This branch is an experiment and can't be released"
 end
 
 gem = Gem::Specification.load(File.dirname(__FILE__) + "/mini_racer.gemspec")
@@ -37,84 +36,14 @@ if RUBY_ENGINE == "truffleruby"
   end
 else
   require "rake/extensiontask"
-  require_relative "tools/v8/engine"
-  namespace :v8 do
-    desc "Build the pinned upstream V8 engine (large checkout)"
-    task :build do
-      ruby "tools/v8/build.rb"
-    end
-
-    desc "Remove the local V8 checkout and engine cache"
-    task :clean do
-      rm_rf V8Build::WORK
-      rm_rf "lib/mini_racer/engine"
-    end
-
-    desc "Cache a trusted engine from MINI_RACER_ENGINE_DIR for this checkout"
-    task :import do
-      if ENV["MINI_RACER_ENGINE_DIR"].to_s.empty?
-        abort "Pass a trusted engine directory with bin/setup --engine DIR"
-      end
-      engine = V8Build::Engine.new
-      engine.prepare(engine.output)
-    end
-
-    desc "Stage a local or checksum-locked engine for development"
-    task :prepare do
-      V8Build::Engine.new.prepare("lib/mini_racer/engine", download: true)
-    rescue RuntimeError => error
-      # The remaining lines are advice for gem installs, not for a checkout.
-      problem = error.message.lines.first.strip
-      if ENV["MINI_RACER_ENGINE_DIR"]
-        abort "#{problem}\nCheck or unset MINI_RACER_ENGINE_DIR=#{ENV["MINI_RACER_ENGINE_DIR"]}"
-      end
-      abort <<~MESSAGE
-        #{problem}
-
-        Build it with:
-
-          bundle exec rake v8:build compile
-
-        The first build downloads several GB. Later builds are incremental, so don't clean.
-        Already have a matching build? Run: bin/setup --engine DIR
-        More options: tools/v8/README.md
-      MESSAGE
-    end
-  end
-
-  task compile: "v8:prepare"
   Rake::ExtensionTask.new("mini_racer_extension", gem) do |ext|
-    ext.config_options << "--enable-adapter-only"
-    ext.source_pattern = "*.{c,h}"
+    ext.source_pattern = "{Cargo.{toml,lock},build.rs,src/**/*.{rs,js}}"
     ext.no_native = true
   end
 end
 
 # via http://blog.flavorjon.es/2009/06/easily-valgrind-gdb-your-ruby-c.html
 namespace :test do
-  desc "run test suite with Address Sanitizer"
-  task :asan do
-    ENV["CONFIGURE_ARGS"] = [
-      ENV["CONFIGURE_ARGS"],
-      "--enable-asan"
-    ].compact.join(" ")
-    Rake::Task["compile"].invoke
-
-    asan_path =
-      `ldconfig -N -p |grep libasan | grep -v 32 | sed 's/.* => \\(.*\\)$/\\1/'`.chomp.split(
-        "\n"
-      )[
-        -1
-      ]
-
-    cmdline = "env LD_PRELOAD=\"#{asan_path}\" ruby test/test_leak.rb"
-    puts cmdline
-    system cmdline
-
-    cmdline = "env LD_PRELOAD=\"#{asan_path}\" rake test"
-    puts cmdline
-    system cmdline
-  end
   desc "run test suite under valgrind with basic ruby options"
   task valgrind: :compile do
     cmdline = "valgrind #{VALGRIND_BASIC_OPTS} ruby test/test_leak.rb"
@@ -154,11 +83,9 @@ task lint: %w[lint:stree lint:rubocop]
 namespace :lint do
   ruby_files =
     FileList[
-      "{benchmark,lib,test,tools}/**/*.rb",
-      "tools/v8/*.rake",
+      "{benchmark,lib,test}/**/*.rb",
       "*.gemspec",
       "Rakefile",
-      "bin/v8",
       "ext/*/extconf.rb"
     ]
 
@@ -172,12 +99,11 @@ namespace :lint do
     sh "bundle", "exec", "rubocop", "--lint", *ruby_files
   end
 
-  desc "Run clang-tidy on the Ruby adapter"
-  task :clang_tidy do
-    headers = RbConfig::CONFIG.values_at("rubyhdrdir", "rubyarchhdrdir")
-    sh "clang-tidy",
-       "ext/mini_racer_extension/mini_racer_extension.c",
-       "--",
-       *headers.map { |path| "-I#{path}" }
+  desc "check Rust formatting and run Clippy"
+  task :rust do
+    cd "ext/mini_racer_extension" do
+      sh "cargo", "fmt", "--check"
+      sh "cargo", "clippy", "--locked", "--", "--deny", "warnings"
+    end
   end
 end

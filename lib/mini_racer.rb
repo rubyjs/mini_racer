@@ -16,43 +16,7 @@ end
 if RUBY_ENGINE == "truffleruby"
   require "mini_racer/truffleruby"
 else
-  require "json"
-  engine_dir = File.join(__dir__, "mini_racer", "engine")
-  manifest = File.join(engine_dir, "manifest.json")
-  abi = RUBY_VERSION.split(".").first(2).join(".")
-  unless File.file?(manifest)
-    raise LoadError,
-          "Missing mini_racer engine for #{RUBY_PLATFORM}, Ruby #{abi}. Reinstall the native gem or run bundle exec rake compile."
-  end
-  begin
-    engine = JSON.parse(File.read(manifest))
-    unless engine.is_a?(Hash) &&
-             %w[id version].all? { |k|
-               engine[k].is_a?(String) && !engine[k].empty?
-             }
-      raise LoadError, "Incomplete mini_racer engine manifest: #{manifest}"
-    end
-  rescue JSON::ParserError => e
-    raise LoadError,
-          "Invalid mini_racer engine manifest: #{manifest} (#{e.message})"
-  end
-  suffix = RUBY_PLATFORM.include?("darwin") ? "dylib" : "so"
-  # A source build installs its extension in RubyGems' extension directory.
-  # A native gem must never fall back to a different Ruby's adapter.
-  if File.file?(File.join(__dir__, "..", "v8.lock"))
-    require "mini_racer_extension"
-  elsif File.directory?(File.join(__dir__, "mini_racer", abi))
-    require_relative "mini_racer/#{abi}/mini_racer_extension"
-  else
-    raise LoadError,
-          "No mini_racer adapter for Ruby #{abi} on #{RUBY_PLATFORM}. Update mini_racer and Bundler."
-  end
-  MiniRacer.__send__(
-    :__load_engine,
-    File.join(engine_dir, "libmini_racer_v8.#{suffix}"),
-    engine.fetch("id"),
-    engine.fetch("version")
-  )
+  require "mini_racer_extension"
 end
 
 require "io/wait"

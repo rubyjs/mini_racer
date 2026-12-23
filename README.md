@@ -5,9 +5,9 @@
 Minimal, modern embedded V8 for Ruby.
 
 MiniRacer provides a two-way bridge between JavaScript and Ruby. On CRuby,
-the native `mini_racer` gem bundles its own build of [upstream V8](https://v8.dev/).
-It doesn't need Node.js, `libv8-node`, a system V8, or a compiler. TruffleRuby
-uses GraalJS instead.
+it is a Rust extension on the [`v8` crate](https://crates.io/crates/v8), which
+provides a prebuilt [V8](https://v8.dev/). It doesn't need Node.js, `libv8-node`
+or a system V8. TruffleRuby uses GraalJS instead.
 
 > [!WARNING]
 > **Don't use MiniRacer to run untrusted JavaScript.** It's meant for code you
@@ -18,12 +18,10 @@ uses GraalJS instead.
 > [QuickRacer](https://github.com/discourse/quick_racer), which runs QuickJS
 > inside a Wasmtime sandbox.
 
-We track the V8 branch behind Chrome's
-[Extended Stable](https://chromium.googlesource.com/chromium/src/+/HEAD/docs/process/release_cycle.md)
-channel, independently of Node.js. It moves to a new V8 version every 8 weeks
-and gets fixes in between. See [`v8.lock`](v8.lock) for this checkout's exact
-revision, or check `MiniRacer::V8_VERSION` and `MiniRacer::V8_BUILD_ID` in a
-running CRuby process.
+The V8 version is the one in the `v8` crate that
+[`Cargo.toml`](ext/mini_racer_extension/Cargo.toml) names. Check
+`MiniRacer::V8_VERSION` and `MiniRacer::V8_BUILD_ID` in a running CRuby process.
+V8's own sandbox is off in the crate's prebuilt library.
 
 MiniRacer was created as an alternative to the excellent [therubyracer](https://github.com/cowboyd/therubyracer), which is [no longer maintained](https://github.com/rubyjs/therubyracer/issues/462). Keeping the bridge small makes it easier to upgrade V8 and test the integration.
 
@@ -31,17 +29,16 @@ MiniRacer has an adapter for [execjs](https://github.com/rails/execjs) so it can
 
 ## Supported Platforms
 
-The native gem supports CRuby 3.3, 3.4 and 4.0 on:
+MiniRacer supports CRuby 3.3, 3.4 and 4.0 on:
 
-| Platform | Architectures | Minimum version |
-| --- | --- | --- |
-| Linux (glibc) | x86-64, ARM64 | glibc 2.27 (e.g. RHEL 8, Debian 10, Ubuntu 18.04) |
-| Linux (musl) | x86-64, ARM64 | musl 1.2.5 (Alpine 3.20) |
-| macOS | Intel, Apple Silicon | macOS 13 |
+| Platform | Architectures |
+| --- | --- |
+| Linux (glibc) | x86-64, ARM64 |
+| Linux (musl) | x86-64, ARM64 |
+| macOS | Intel, Apple Silicon |
 
 CI runs the full test suite on the current Debian and Alpine Ruby images, and
-on macOS 15 and 26. Older versions down to the minimum should work, but CI
-doesn't cover them.
+on macOS 15 and 26.
 
 TruffleRuby is supported on Linux and macOS, and uses GraalJS instead of V8.
 JRuby and native Windows (MinGW) are not supported.
@@ -50,15 +47,7 @@ JRuby and native Windows (MinGW) are not supported.
 
 MiniRacer only supports non-EOL versions of Ruby. See [Ruby Maintenance Branches](https://www.ruby-lang.org/en/downloads/branches/) for the list of non-EOL Rubies. If you require support for older versions of Ruby install an older version of the gem. [TruffleRuby](https://github.com/oracle/truffleruby) is also supported.
 
-Versions before 0.23.0 use `libv8-node` instead of bundling V8. To try a
-prerelease, name it in your Gemfile, e.g. `gem "mini_racer", "~> 0.23.0.pre1"`.
-
-If Bundler selects the `ruby` source gem instead of a native gem:
-
-* Update RubyGems (at least 3.3.22 on Linux) and Bundler (2.5.6 or newer recommended, particularly on Alpine).
-* Check `bundle config get force_ruby_platform` and remove that setting unless you want a source build.
-* Include deployment platforms in `Gemfile.lock`, e.g. `bundle lock --add-platform x86_64-linux-gnu aarch64-linux-musl`, then `bundle update mini_racer`.
-* Once other applications no longer need `libv8-node`, it can be removed like any unused gem. MiniRacer does not remove other gems.
+Versions before 0.23.0 use `libv8-node`.
 
 ## Features
 
@@ -799,15 +788,9 @@ Or install it yourself as:
 $ gem install mini_racer
 ```
 
-A native package includes one private V8 library and a small adapter for each
-supported Ruby ABI. It needs no compiler, system V8, Node.js, or install-time
-downloads beyond the gem itself.
-
-For a **source or Git dependency** on CRuby, you need Ruby headers, a C
-compiler, Make, and a matching engine. Set `MINI_RACER_ENGINE_DIR` to a trusted
-engine directory, or opt into a checksum-verified download with
-`MINI_RACER_DOWNLOAD_ENGINE=1 bundle install` when this revision has a published
-engine. Neither installation nor `require` starts a V8 build.
+On CRuby, installation compiles the extension. It needs Ruby headers, a C
+compiler, Make, libclang, curl or Python, and a recent stable [Rust](https://rustup.rs). It also
+downloads the Rust dependencies and a prebuilt V8.
 
 Working on MiniRacer itself? See [Contributing](#contributing) instead.
 
@@ -875,45 +858,22 @@ Please follow our [code of conduct](CODE_OF_CONDUCT.md).
 
 ### Set up a checkout
 
-**You don't need to build V8 to work on Ruby, tests, or the C adapter** if a
-matching engine is available. Install a supported Ruby with its development
-headers, Bundler, Make and a C compiler. From the repository root:
+Install a supported Ruby with its development headers, Bundler, Make, a C
+compiler, libclang, curl or Python, and [Rust](https://rustup.rs). From the repository root:
 
 ```sh
 bin/setup
 bundle exec rake test
-bundle exec rake lint
+bundle exec rake lint lint:rust
 ```
 
 `bin/setup` runs `bundle install` and `bundle exec rake compile`. On CRuby,
-`compile` builds only the small Ruby adapter. It reuses a local engine or
-fetches the release for your platform and verifies it against
-[`engines.lock`](engines.lock). It never checks out V8. TruffleRuby needs the
-GraalVM JavaScript component instead and skips the native build.
+`compile` builds the Rust extension and downloads the prebuilt V8 the first time.
+TruffleRuby needs the GraalVM JavaScript component instead and skips the native
+build.
 
-**No matching engine?** If this checkout's engine isn't released yet, choose one
-of these setup commands instead of plain `bin/setup`:
-
-* **Reuse a build:** `bin/setup --engine /path/to/engine`. For example, point
-  it at `../another-checkout/lib/mini_racer/engine` or a trusted, unpacked
-  `engine-<platform>` build. Setup checks the build ID, platform and file
-  checksums, then caches the engine for future compiles. Only import native
-  code you trust. [Where to get an engine](tools/v8/README.md#reuse-an-engine).
-* **Build locally:** `bin/setup --build-v8`. This downloads upstream sources
-  and toolchains and needs tens of GB of free disk space. Check the
-  [build prerequisites](tools/v8/README.md#build-v8-locally) first.
-
-### While developing
-
-| What changed? | What to run |
-| --- | --- |
-| Ruby or tests | `bundle exec rake test` |
-| C adapter (`mini_racer_extension.c`, `serde.c`) or Ruby version | `bundle exec rake compile test` |
-| C++ bridge, shared headers, V8 pin or engine build recipe | `bundle exec rake v8:build compile test` |
-
-The V8 build is incremental. **Don't clean between edits.** To run one test
-file, use `bundle exec ruby -Itest test/mini_racer_test.rb`. For docs or
-lint-only work, `bundle install` and `bundle exec rake lint` need no engine.
+Run `bundle exec rake compile test` after you change Rust code. To run one test
+file, use `bundle exec ruby -Itest test/mini_racer_test.rb`.
 
 ## License
 

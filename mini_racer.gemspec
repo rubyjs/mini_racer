@@ -15,6 +15,8 @@ Gem::Specification.new do |spec|
   spec.license = "MIT"
 
   spec.metadata = {
+    # An experiment. No gem of it may reach RubyGems.
+    "allowed_push_host" => "https://rubygems.invalid",
     "bug_tracker_uri" => "https://github.com/rubyjs/mini_racer/issues",
     "changelog_uri" =>
       "https://github.com/rubyjs/mini_racer/blob/v#{spec.version}/CHANGELOG",
@@ -27,17 +29,16 @@ Gem::Specification.new do |spec|
   spec.files =
     Dir[
       "lib/**/*.rb",
-      "ext/mini_racer_extension/*.{c,cc,h,rb}",
-      "ext/mini_racer_extension/depend",
-      "tools/v8/{README.md,engine.rb,build.rb,platforms.json,gn/*,musl/**/*}",
-      "v8.lock",
-      "engines.lock",
+      "ext/mini_racer_extension/{Cargo.toml,Cargo.lock,build.rs,extconf.rb}",
+      "ext/mini_racer_extension/src/**/*.{rs,js}",
       "README.md",
       "LICENSE.txt",
       "CHANGELOG",
       "CODE_OF_CONDUCT.md"
     ].select { |f| File.file?(f) }
   spec.require_paths = ["lib"]
+
+  spec.add_dependency "rb_sys", "~> 0.9.130"
 
   spec.add_development_dependency "bundler"
   spec.add_development_dependency "rake", ">= 12.3.3"

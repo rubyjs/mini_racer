@@ -2,16 +2,6 @@ name: Tests
 
 on:
   pull_request:
-  schedule:
-    - cron: '17 4 * * *' # Extended Stable
-    - cron: '23 5 * * 1' # Beta compatibility, never published
-  workflow_dispatch:
-    inputs:
-      operation:
-        type: choice
-        options: [verify, extended, beta, refresh-engines]
-        default: verify
-
   push:
     branches:
       - main
@@ -19,9 +9,12 @@ on:
 permissions:
   contents: read
 
+env:
+  RUSTUP_TOOLCHAIN: 1.100.1
+
 jobs:
   lint:
-    name: Ruby lint
+    name: Lint
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
@@ -35,8 +28,10 @@ jobs:
           bundler-cache: true
       - name: Lint
         run: bundle exec rake lint
-      - name: Test resolver and packaging without V8
-        run: bundle exec ruby -e 'Dir["tools/v8/test/*_test.rb"].sort.each { |f| require_relative f }'
+      - name: Lint Rust
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy
+          bundle exec rake lint:rust
 
   test-truffleruby:
     strategy:
@@ -74,322 +69,35 @@ jobs:
       - name: Smoke Test installed gem
         run: ruby test/smoke/minimal.rb
 
-  plan:
-    permissions:
-      contents: read
-      pull-requests: read
-    runs-on: ubuntu-24.04
-    outputs:
-      builds: ${{ steps.plan.outputs.builds }}
-      tests: ${{ steps.plan.outputs.tests }}
-      operation: ${{ steps.plan.outputs.operation }}
-      run: ${{ steps.plan.outputs.run }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
-        with:
-          persist-credentials: false
-      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1
-        with:
-          ruby-version: '4.0'
-      - id: plan
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PROMOTION: ${{ vars.MINI_RACER_PROMOTION }}
-          OP: ${{ inputs.operation || (github.event.schedule == '23 5 * * 1' && 'beta') || (github.event_name == 'schedule' && 'extended') || 'verify' }}
-        run: |
-          case "$OP" in
-            extended)
-              bin/v8 bump
-              git diff --quiet -- v8.lock && exit 0
-              if [ "$GITHUB_EVENT_NAME" = schedule ]; then
-                pending=$(gh pr list --base main --head automation/v8 --json title --jq '.[0].title')
-                if [ "$pending" = "Update bundled V8 to $(jq -r .version v8.lock)" ]; then
-                  echo "::warning::V8 upgrade is awaiting review"
-                  exit 0
-                fi
-              fi
-              # Don't cold-build the same unpromotable update every day.
-              if [ "$PROMOTION" != enabled ]; then OP=verify; fi ;;
-            beta) bin/v8 beta ;;
-            verify)
-              # A new version on main is a release.
-              if [ "$GITHUB_REF" = refs/heads/main ] && [ "$PROMOTION" = enabled ]; then OP=release; fi ;;
-          esac
-          ruby tools/v8/matrix.rb "$OP" >> "$GITHUB_OUTPUT"
-          echo 'run=true' >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: steps.plan.outputs.run == 'true'
-        with:
-          name: pin
-          path: v8.lock
-
-  engine:
-    needs: plan
-    if: needs.plan.outputs.run == 'true'
+  test:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.plan.outputs.builds) }}
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-26, macos-15-intel, macos-26-intel]
+        ruby: ["3.3", "3.4", "4.0"]
+        libc: [glibc]
+        include:
+          - { runner: ubuntu-24.04, ruby: "3.3", libc: musl }
+          - { runner: ubuntu-24.04, ruby: "3.4", libc: musl }
+          - { runner: ubuntu-24.04, ruby: "4.0", libc: musl }
+          - { runner: ubuntu-24.04-arm, ruby: "3.3", libc: musl }
+          - { runner: ubuntu-24.04-arm, ruby: "3.4", libc: musl }
+          - { runner: ubuntu-24.04-arm, ruby: "4.0", libc: musl }
+    name: ${{ matrix.runner }}${{ matrix.libc == 'musl' && ' (musl)' || '' }} - ${{ matrix.ruby }}
     runs-on: ${{ matrix.runner }}
-    # Let the first cold build finish and populate the caches for later pushes.
-    # Locked downloads and promotion builds never wait on verification jobs.
-    concurrency:
-      group: engine-${{ github.ref }}-${{ matrix.platform }}-${{ matrix.cache_key && needs.plan.outputs.operation || github.run_id }}
-      cancel-in-progress: false
-    timeout-minutes: 330
-    env:
-      PLATFORM: ${{ matrix.platform }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
-        with:
-          persist-credentials: false
-      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1
-        with:
-          ruby-version: '4.0'
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: pin
-      - name: Download the checksum-locked release engine
-        if: matrix.locked
-        run: ruby -r ./tools/v8/engine -e 'e = V8Build::Engine.new(ENV.fetch("PLATFORM")); e.fetch(e.output)'
-      - name: Cache unpromoted engines for verification only
-        if: matrix.cache_key != ''
-        id: cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .v8-build/engines/${{ matrix.platform }}/
-          key: ${{ matrix.cache_key }}
-      - name: Verify cached engine identity and file checksums
-        if: steps.cache.outputs.cache-hit == 'true'
-        run: ruby -r ./tools/v8/engine -e 'e = V8Build::Engine.new(ENV.fetch("PLATFORM")); e.verify!(e.output)'
-      # Most engine changes only touch our bridge, so reuse V8's compiled files.
-      # Promotion builds have no cache key and always compile everything.
-      - name: Restore V8's compiled files
-        if: matrix.cache_key != '' && steps.cache.outputs.cache-hit != 'true'
-        id: compiled
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .v8-build/ccache/
-          key: mini-racer-ccache-${{ matrix.platform }}-${{ hashFiles('v8.lock') }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: |
-            mini-racer-ccache-${{ matrix.platform }}-${{ hashFiles('v8.lock') }}-
-            mini-racer-ccache-${{ matrix.platform }}-
-      - name: Install ccache
-        if: steps.compiled.outcome == 'success'
-        env:
-          VERSION: 4.14.4
-        run: |
-          case "$RUNNER_OS" in
-            Linux) build=linux-x86_64-musl-static sha=0bc8e7d2f7f23a9c31d824955d51e6b61eb4ffbe32ae2615696769d87c3a07a2 ;;
-            macOS) build=darwin sha=de1429cbcd37d761c5b01153aa99f6f7df7b9a6796d0bd6661bea72782954c72 ;;
-          esac
-          cd "$RUNNER_TEMP"
-          curl -fsSL --retry 3 -o ccache.tar.gz "https://github.com/ccache/ccache/releases/download/v$VERSION/ccache-$VERSION-$build.tar.gz"
-          echo "$sha  ccache.tar.gz" | shasum -a 256 -c
-          mkdir ccache
-          tar -xzf ccache.tar.gz -C ccache --strip-components 1
-          export CCACHE_DIR="$GITHUB_WORKSPACE/.v8-build/ccache"
-          ccache/ccache --zero-stats
-          echo "$PWD/ccache" >> "$GITHUB_PATH"
-          # V8's clang gets a new timestamp whenever it's unpacked, so compare
-          # its contents. The size is limited below, by dropping unused files.
-          cat >> "$GITHUB_ENV" <<EOF
-          V8_CC_WRAPPER=ccache
-          CCACHE_DIR=$CCACHE_DIR
-          CCACHE_COMPILERCHECK=content
-          CCACHE_MAXSIZE=0
-          EOF
-      - name: Build upstream V8 and bridge in one GN graph
-        if: "!matrix.locked && steps.cache.outputs.cache-hit != 'true'"
-        env:
-          MINI_RACER_MUSL_SYSROOT: ${{ runner.temp }}/sysroot
-        run: |
-          df -h .
-          if [[ "$PLATFORM" == *-musl ]]; then
-            tools/v8/musl/sysroot "$PLATFORM" "$MINI_RACER_MUSL_SYSROOT"
-          fi
-          time ruby tools/v8/build.rb "$PLATFORM"
-          du -sh .v8-build/*
-      - name: Report on ccache and drop unused files
-        if: always() && env.V8_CC_WRAPPER != ''
-        id: ccache
-        env:
-          STATUS: ${{ job.status }}
-        run: |
-          ccache --show-stats
-          echo "misses=$(ccache --print-stats | awk '$1 == "cache_miss" { print $2 }')" >> "$GITHUB_OUTPUT"
-          # A build that stopped early hasn't used everything the next one needs.
-          if [ "$STATUS" = success ]; then ccache --evict-older-than 1d; fi
-      # Also after a failed build, so the next one can carry on from there. The
-      # bridge always misses, but that alone isn't worth another copy.
-      - name: Save V8's compiled files
-        if: always() && steps.ccache.outputs.misses > 100
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .v8-build/ccache/
-          key: ${{ steps.compiled.outputs.cache-primary-key }}
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: engine-${{ matrix.platform }}
-          path: .v8-build/engines/${{ matrix.platform }}/
-          include-hidden-files: true
-          if-no-files-found: error
+    timeout-minutes: 30
 
-  native:
-    needs: [plan, engine]
-    if: "!cancelled() && needs.plan.outputs.run == 'true'"
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJSON(needs.plan.outputs.builds) }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    env:
-      RCD_PLATFORM: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
         with:
           persist-credentials: false
-      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1
-        with:
-          ruby-version: '4.0'
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: pin
-      - name: Cross-compile only the Ruby C adapters
-        run: |
-          gem install rake-compiler-dock -v 1.12.0 --no-document
-          rake-compiler-dock bash -ec "RCD_PLATFORM=$RCD_PLATFORM rake -f tools/v8/adapters.rake cross compile"
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: engine-${{ matrix.platform }}
-          path: tmp/${{ matrix.platform }}/stage/lib/mini_racer/engine
-      - run: ruby tools/v8/package.rb "$RCD_PLATFORM" "tmp/$RCD_PLATFORM/stage/lib/mini_racer"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: gem-${{ matrix.platform }}
-          path: pkg/*.gem
-          if-no-files-found: error
-          compression-level: 0
-
-  source:
-    needs: [plan, engine]
-    if: needs.plan.outputs.operation != 'beta'
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
-        with:
-          persist-credentials: false
-      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1
-        with:
-          ruby-version: '4.0'
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: pin
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          pattern: engine-*
-          path: built
-      - name: Check all six engines and install the source gem offline
-        run: |
-          ruby tools/v8/lock.rb built
-          gem build mini_racer.gemspec
-          MINI_RACER_ENGINE_DIR="$PWD/built/engine-x86_64-linux-gnu" gem install --local --no-document ./*.gem
-          ruby test/smoke/minimal.rb
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: gem-ruby
-          path: '*.gem'
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: digests
-          path: engines.lock
-
-  installed:
-    needs: [plan, native]
-    if: "!cancelled() && needs.plan.outputs.run == 'true'"
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJSON(needs.plan.outputs.tests) }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
-    env:
-      EXPECTED_PLATFORM: ${{ matrix.platform }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: gem-${{ matrix.platform }}
-          path: pkg
       - if: runner.os == 'macOS'
         uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1
         with:
           ruby-version: ${{ matrix.ruby }}
       - if: runner.os == 'macOS'
-        run: tools/v8/test-installed
+        run: bin/test-installed
       - if: runner.os == 'Linux'
         env:
-          IMAGE: ruby:${{ matrix.ruby }}-${{ endsWith(matrix.platform, '-musl') && 'alpine' || 'slim' }}
-        run: |
-          docker run --rm --network none -e EXPECTED_PLATFORM -v "$PWD:/repo:ro" "$IMAGE" sh -ec 'gem install --no-document --local /repo/pkg/*.gem && ruby /repo/test/smoke/minimal.rb'
-          docker run --rm -e EXPECTED_PLATFORM -v "$PWD:/repo:ro" -w /repo "$IMAGE" tools/v8/test-installed
-
-  update:
-    needs: [plan, lint, test-truffleruby, engine, native, installed, source]
-    if: >-
-      vars.MINI_RACER_PROMOTION == 'enabled' && github.ref == 'refs/heads/main' &&
-      (needs.plan.outputs.operation == 'extended' || needs.plan.outputs.operation == 'refresh-engines')
-    environment: engines
-    concurrency: promote-engines
-    permissions:
-      actions: write
-      contents: write
-      pull-requests: write
-    runs-on: ubuntu-24.04
-    steps:
-      # Not the commit that was built: main may have moved during the build.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
-        with:
-          ref: main
-      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1
-        with:
-          ruby-version: '4.0'
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        if: needs.plan.outputs.operation == 'extended'
-        with:
-          name: pin
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          pattern: engine-*
-          path: built
-      - env:
-          GH_TOKEN: ${{ github.token }}
-          OPERATION: ${{ needs.plan.outputs.operation }}
-        run: tools/v8/promote-engines "$OPERATION"
-
-  publish:
-    needs: [plan, lint, test-truffleruby, engine, native, installed, source]
-    if: >-
-      vars.MINI_RACER_PROMOTION == 'enabled' && github.ref == 'refs/heads/main' &&
-      needs.plan.outputs.operation == 'publish'
-    environment: rubygems
-    concurrency: publish-gems
-    runs-on: ubuntu-24.04
-    permissions:
-      id-token: write
-      contents: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
-      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1
-        with:
-          ruby-version: '4.0'
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          pattern: gem-*
-          merge-multiple: true
-          path: pkg
-      - uses: rubygems/configure-rubygems-credentials@c6ca7f4bac0e29c9bde8eeae0a0a986b27efa05f # v2.2.0
-      - run: ruby tools/v8/publish.rb
+          IMAGE: ruby:${{ matrix.ruby }}-${{ matrix.libc == 'musl' && 'alpine' || 'slim' }}
+        run: docker run --rm -e RUSTUP_TOOLCHAIN -v "$PWD:/repo:ro" -w /repo "$IMAGE" bin/test-installed

@@ -2,8 +2,8 @@
 
 ## Project
 
-`mini_racer` is a Ruby gem with a CRuby C/C++ extension around V8 and a separate
-TruffleRuby implementation. Keep changes focused and preserve behavior across
+`mini_racer` is a Ruby gem with a CRuby extension in Rust around V8 and a
+separate TruffleRuby implementation. Keep changes focused and preserve behavior across
 supported Ruby versions and platforms.
 
 ## Setup and checks
@@ -23,7 +23,8 @@ bundle exec ruby -Itest test/single_threaded_test.rb
 ```
 
 Format changed Ruby files with `bundle exec stree write <files>`. CI runs
-`bundle exec rake lint`, which checks Syntax Tree formatting and RuboCop lint.
+`bundle exec rake lint`, which checks Syntax Tree formatting and RuboCop lint,
+and `bundle exec rake lint:rust`, which runs `cargo fmt --check` and Clippy.
 After native changes, always recompile before testing.
 
 ## Conventions

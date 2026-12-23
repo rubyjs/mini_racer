@@ -8,28 +8,6 @@ raise "Loaded libv8-node" if Gem.loaded_specs.key?("libv8-node")
 if RUBY_ENGINE == "truffleruby"
   raise "TruffleRuby must not use V8" if defined?(MiniRacer::V8_VERSION)
 else
-  require "json"
-  dir = File.join(spec.full_gem_path, "lib/mini_racer/engine")
-  manifest = JSON.parse(File.read(File.join(dir, "manifest.json")))
-  unless manifest.fetch("version") == MiniRacer::V8_VERSION
-    raise "Wrong V8 version"
-  end
-  raise "Wrong V8 build" unless manifest.fetch("id") == MiniRacer::V8_BUILD_ID
-  if ENV["EXPECTED_PLATFORM"]
-    unless spec.platform.to_s == ENV.fetch("EXPECTED_PLATFORM")
-      raise "Wrong gem platform"
-    end
-    raise "Unexpected build hook" unless spec.extensions.empty?
-    abi = RUBY_VERSION.split(".").first(2).join(".")
-    adapter =
-      File.join(
-        spec.full_gem_path,
-        "lib/mini_racer",
-        abi,
-        "mini_racer_extension.#{RbConfig::CONFIG.fetch("DLEXT")}"
-      )
-    raise "Loaded wrong adapter" unless $LOADED_FEATURES.include?(adapter)
-  end
   puts "V8 #{MiniRacer::V8_VERSION} (#{MiniRacer::V8_BUILD_ID})"
 end
 ctx = MiniRacer::Context.new

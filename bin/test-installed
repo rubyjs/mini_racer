@@ -1,0 +1,37 @@
+#!/bin/sh
+# Builds the source gem, installs it and runs the tests from a clean directory,
+# where neither they nor child Ruby processes can find the checkout's lib/.
+set -eu
+root=$PWD
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+if [ -f /etc/alpine-release ]; then
+  apk add --no-cache bash build-base clang-dev curl rustup tzdata
+  rustup-init -y --no-modify-path --profile minimal --default-toolchain none
+  PATH="$HOME/.cargo/bin:$PATH"
+elif [ -f /etc/debian_version ]; then
+  apt-get update -qq
+  apt-get install --no-install-recommends -y build-essential ca-certificates curl libclang-dev libjemalloc2 rustup tzdata
+fi
+rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+gem build mini_racer.gemspec --output "$work/mini_racer.gem"
+cp -R test "$work/"
+cd "$work"
+gem install --no-document mini_racer.gem
+ruby test/smoke/minimal.rb
+if [ -f /etc/debian_version ]; then
+  LD_PRELOAD=libjemalloc.so.2 ruby test/smoke/minimal.rb
+fi
+cat >Gemfile <<'RUBY'
+source "https://rubygems.org"
+gem "mini_racer", "= #{Gem::Specification.find_by_name('mini_racer').version}"
+gem "minitest", "~> 5.0"
+gem "activesupport", "> 6"
+RUBY
+gem install --no-document minitest -v "~> 5.0"
+gem install --no-document activesupport -v "> 6"
+bundle install --local
+bundle exec ruby test/smoke/minimal.rb
+# Print each test as it starts, even through docker's pipe. Otherwise a job
+# killed by Actions can leave nothing in the log after the random seed.
+bundle exec ruby -Itest -e '$stdout.sync = true; Dir["test/**/*_test.rb"].sort.each { |file| require_relative file }' -- --verbose
