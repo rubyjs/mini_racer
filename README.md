@@ -345,20 +345,22 @@ context.eval("bar()", filename: "a/bar.js")
 
 Some Ruby web servers employ forking (for example unicorn or puma in clustered mode). V8 is not fork safe by default and sadly Ruby does not have support for fork notifications per [#5446](https://bugs.ruby-lang.org/issues/5446).
 
-Since 0.6.1 mini_racer does support V8 single threaded platform mode which should remove most forking related issues. To enable run this before using `MiniRacer::Context`, for example in a Rails initializer:
+If a process uses MiniRacer before it forks, and its children use MiniRacer too, do this before creating any `MiniRacer::Context` or `MiniRacer::Snapshot`, for example in a Rails initializer:
 
 ```ruby
 MiniRacer::Platform.set_flags!(:single_threaded)
+MiniRacer.install_fork_hooks!
 ```
 
-When using pre-fork `MiniRacer::Context` objects in `:single_threaded` mode,
-ensure the process only forks while MiniRacer is quiescent: no thread may be
-evaluating JavaScript, calling into a context, disposing/freeing a context,
-running a Ruby callback from JavaScript, or otherwise using MiniRacer at the
-instant of `fork`. In multi-threaded applications, guard all MiniRacer context
-operations and the `fork` itself with the same application-level lock. Forking
-while a MiniRacer operation is in progress can leave inherited pthread mutexes
-in an unusable state in the child process.
+`:single_threaded` is required because V8's default platform has worker threads, which don't exist in a forked child. If a process used the default platform, contexts and snapshots raise `MiniRacer::ForkError` in its children. The default platform is fine if V8 is only used after the fork, or never in the child.
+
+`install_fork_hooks!` makes `fork` wait until no other thread is using MiniRacer. Without it, a child can hang, or get a `MiniRacer::ForkError` for a context that was in use. If the other threads take longer than `timeout:` seconds (5 by default, `nil` for no limit), `fork` raises `MiniRacer::PauseTimeoutError`. It also raises an error inside a Ruby callback from JavaScript. The hooks cover `Kernel#fork`, `Process.fork` and `IO.popen("-")`, but not `Process.daemon` or C extensions that fork.
+
+You can also do this yourself. Other threads can't run JavaScript or dispose contexts while the block runs:
+
+```ruby
+pid = MiniRacer.pause(timeout: 5) { fork { do_work } }
+```
 
 If you want to ensure your application does not leak memory after fork either:
 

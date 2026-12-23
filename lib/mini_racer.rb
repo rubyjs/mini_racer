@@ -65,6 +65,10 @@ module MiniRacer
   end
   class PlatformAlreadyInitialized < Error
   end
+  class PauseTimeoutError < Error
+  end
+  class ForkError < Error
+  end
 
   class EvalError < Error
   end
@@ -85,6 +89,35 @@ module MiniRacer
       frames = super
       @frames + frames unless frames.nil?
     end
+  end
+
+  # Keeps the other threads out of V8 while the process forks.
+  module ForkHooks
+    singleton_class.attr_accessor :timeout
+
+    def _fork
+      MiniRacer.pause(timeout: ForkHooks.timeout) { super }
+    end
+  end
+  private_constant :ForkHooks
+
+  def self.install_fork_hooks!(timeout: 5.0)
+    unless respond_to?(:pause) && Process.respond_to?(:_fork)
+      raise NotImplementedError,
+            "MiniRacer fork hooks are not available on this platform"
+    end
+    unless timeout.nil? || (timeout.is_a?(Numeric) && timeout >= 0)
+      raise ArgumentError, "timeout must be nil or a non-negative number"
+    end
+    unless Platform.__send__(:single_threaded?)
+      warn "mini_racer: fork hooks can't make contexts usable in a forked child " \
+             "unless MiniRacer::Platform.set_flags!(:single_threaded) was called " \
+             "before creating any Context or Snapshot"
+    end
+
+    ForkHooks.timeout = timeout
+    Process.singleton_class.prepend(ForkHooks)
+    nil
   end
 
   class ScriptError < EvalError
