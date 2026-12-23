@@ -751,15 +751,25 @@ class MiniRacerAsyncTest < Minitest::Test
     context&.dispose
   end
 
-  def test_late_watchdog_does_not_terminate_next_eval
+  def test_late_watchdog_does_not_terminate_next_js_entry
     value_size = 20_000_000
-    snapshot = MiniRacer::Snapshot.new("var value = 'x'.repeat(#{value_size})")
+    snapshot = MiniRacer::Snapshot.new(<<~JS)
+      var value = 'x'.repeat(#{value_size});
+      var probe = { set callback(fn) { fn(1 + 1); } };
+    JS
     context = MiniRacer::Context.new(timeout: 5, snapshot: snapshot)
 
     # Serializing this result outlives the watchdog after eval's final
     # termination check. Its late timeout belongs to this eval, not the next.
     assert_equal value_size, context.eval("value").bytesize
-    assert_equal 2, context.eval("1 + 1")
+
+    # Enter JS through a setter: unlike a second eval, attach doesn't start
+    # another 5 ms watchdog that could legitimately fire on a busy runner.
+    result = nil
+    context.attach("probe.callback", ->(n) { result = n })
+    assert_equal 2, result
+  ensure
+    context&.dispose
   end
 
   def test_never_settling_promise_interrupted_by_stop

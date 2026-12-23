@@ -104,6 +104,7 @@ module MiniRacer
       isolate: nil,
       raise_on_unhandled_rejection: false,
       capture_error_values: false,
+      source_maps: false,
       ensure_gc_after_idle: nil,
       snapshot: nil,
       marshal_stack_depth: nil
@@ -118,6 +119,12 @@ module MiniRacer
       if capture_error_values
         raise MiniRacer::Error,
               "capture_error_values is not supported on TruffleRuby"
+      end
+      unless [true, false].include?(source_maps)
+        raise ArgumentError, "source_maps must be true or false"
+      end
+      if source_maps
+        raise MiniRacer::Error, "source_maps is not supported on TruffleRuby"
       end
       check_init_options!(
         isolate: isolate,

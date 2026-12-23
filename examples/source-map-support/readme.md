@@ -1,5 +1,14 @@
 # Source Map Support
 
+For bundles with **inline** maps, see the [Ruby resolver](../../README.md#source-maps).
+To compare its load and exception times and retained heaps across four contexts,
+run `bundle exec ruby -Ilib examples/source-map-support/bench.rb 4` from the repo
+root with `esbuild` on `PATH`. This uses the local Discourse fixture and needs
+neither webpack nor the dependencies below. The benchmark compares identical
+inline bundles with mapping disabled and enabled, not process RSS.
+
+## Separate map files with JavaScript
+
 This example shows how to map source maps using webpack. Webpack production
 builds will compile and minify code aggressively, so source maps are very
 important when debugging production issues. This example shows how to give

@@ -1,4 +1,5 @@
-- Unreleased
+- 0.23.0.pre4 - 23-12-2026
+  - On CRuby, pass `source_maps: true` to `Context.new` to show original files, lines and columns in JavaScript exception backtraces for bundles with inline source maps. Contexts share maps and only decode them on error (#58)
   - Set `MiniRacer.logger` to redirect MiniRacer's warnings, or `nil` to silence them. The default is `Kernel.warn` (#81)
   - Add `Context.new(raise_on_unhandled_rejection: true)` on CRuby to raise `MiniRacer::RuntimeError` for promises still unhandled after microtasks run (#82)
   - On CRuby, pass `capture_error_values: true` to `Context.new` to read a copy of the thrown JavaScript value or promise rejection reason via `MiniRacer::RuntimeError#error_value` (#129)

@@ -33,4 +33,6 @@ export BUNDLE_LOCKFILE_CHECKSUMS=false
 bundle lock --local
 BUNDLE_FROZEN=true bundle install --local
 bundle exec ruby test/smoke/minimal.rb
-bundle exec ruby -Itest -e 'Dir["test/**/*_test.rb"].sort.each { |file| require_relative file }'
+# Print each test as it starts, even through docker's pipe. Otherwise a job
+# killed by Actions can leave nothing in the log after the random seed.
+bundle exec ruby -Itest -e '$stdout.sync = true; Dir["test/**/*_test.rb"].sort.each { |file| require_relative file }' -- --verbose

@@ -1883,7 +1883,7 @@ static VALUE rendezvous(Context *c, Buf *req)
     return rendezvous1(c, req, &d);
 }
 
-static void raise_exception_with_message(VALUE klass, VALUE e)
+static void raise_exception_with_message(VALUE klass, VALUE e, VALUE source_maps)
 {
     long n;
     VALUE exc, message, stack = Qnil, value = Qundef;
@@ -1902,8 +1902,8 @@ static void raise_exception_with_message(VALUE klass, VALUE e)
         return;
     message = rb_str_subseq(e, 1, n - 1);
     if (klass == runtime_error && !NIL_P(stack)) {
-        VALUE args[] = {message, stack};
-        exc = rb_class_new_instance(2, args, klass);
+        VALUE args[] = {message, stack, source_maps};
+        exc = rb_class_new_instance(NIL_P(source_maps) ? 2 : 3, args, klass);
     } else {
         // SnapshotError retains its existing combined message/stack format.
         if (!NIL_P(stack) && RSTRING_LEN(stack)) {
@@ -1917,7 +1917,7 @@ static void raise_exception_with_message(VALUE klass, VALUE e)
     rb_exc_raise(exc);
 }
 
-static void handle_exception(VALUE e)
+static void handle_exception(VALUE self, VALUE e)
 {
     const char *s;
     VALUE klass, message;
@@ -1952,7 +1952,7 @@ static void handle_exception(VALUE e)
     default:
         rb_raise(internal_error, "bad error class %02x", (unsigned char)*s);
     }
-    raise_exception_with_message(klass, e);
+    raise_exception_with_message(klass, e, rb_ivar_get(self, rb_intern("@source_maps")));
 }
 
 static VALUE context_alloc(VALUE klass)
@@ -2154,7 +2154,7 @@ static VALUE context_attach(VALUE self, VALUE name, VALUE proc)
     rb_ary_push(c->procs, proc);
     // response is an exception or undefined
     e = rendezvous(c, &s.b);
-    handle_exception(e);
+    handle_exception(self, e);
     return Qnil;
 }
 
@@ -2205,6 +2205,7 @@ static VALUE context_dispose_body(VALUE arg)
 static VALUE context_dispose(VALUE self)
 {
     const char *err;
+    VALUE maps;
     Operation op;
     Context *c;
     int r;
@@ -2221,6 +2222,9 @@ static VALUE context_dispose(VALUE self)
     RB_GC_GUARD(self); // other threads can run the gc while this one waits
     if (r)
         rb_raise(runtime_error, "context dispose: %s", strerror(r));
+    maps = rb_ivar_get(self, rb_intern("@source_maps"));
+    if (!NIL_P(maps))
+        rb_funcall(maps, rb_intern("clear"), 0);
     return Qnil;
 }
 
@@ -2264,7 +2268,7 @@ static VALUE context_call_common(int argc, VALUE *argv, VALUE self, char op)
     // response is [result, err] array
     a = rendezvous(c, &s.b); // takes ownership of |s.b|
     e = rb_ary_pop(a);
-    handle_exception(e);
+    handle_exception(self, e);
     return rb_ary_pop(a);
 }
 
@@ -2296,9 +2300,16 @@ static VALUE context_eval_common(int argc, VALUE *argv, VALUE self, char op)
     }
     if (is_module && op != 'F')
         rb_raise(rb_eArgError, "module: true requires eval_await");
-    if (NIL_P(filename))
+    if (NIL_P(filename)) {
         filename = rb_str_new_cstr("<eval>");
-    Check_Type(filename, T_STRING);
+    } else {
+        VALUE maps = rb_ivar_get(self, rb_intern("@source_maps"));
+        Check_Type(filename, T_STRING);
+        if (!NIL_P(maps) && !atomic_load(&c->quit)) {
+            source = rb_funcall(maps, rb_intern("register"), 2, filename, source);
+            Check_Type(source, T_STRING);
+        }
+    }
     // request is (E)val or (F) eval_await, [filename, source, is_module] array
     ser_init1(&s, op);
     ser_array_begin(&s, 3);
@@ -2309,7 +2320,7 @@ static VALUE context_eval_common(int argc, VALUE *argv, VALUE self, char op)
     // response is [result, errname] array
     a = rendezvous(c, &s.b); // takes ownership of |s.b|
     e = rb_ary_pop(a);
-    handle_exception(e);
+    handle_exception(self, e);
     return rb_ary_pop(a);
 }
 
@@ -2383,7 +2394,7 @@ static VALUE context_run_jobs(VALUE self, char op)
     buf_putc(&b, op);
     result = rendezvous(c, &b); // nil or bool, [result, err] on rejection
     if (RB_TYPE_P(result, T_ARRAY))
-        handle_exception(rb_ary_pop(result));
+        handle_exception(self, rb_ary_pop(result));
     return result;
 }
 
@@ -2580,6 +2591,13 @@ static VALUE context_initialize(int argc, VALUE *argv, VALUE self)
             if (v != Qtrue && v != Qfalse)
                 rb_raise(rb_eArgError, "capture_error_values must be true or false");
             if (v == Qtrue) c->options |= MINI_RACER_CAPTURE_ERROR_VALUES;
+        } else if (!strcmp(s, "source_maps")) {
+            if (v != Qtrue && v != Qfalse)
+                rb_raise(rb_eArgError, "source_maps must be true or false");
+            if (v == Qtrue) {
+                VALUE klass = rb_const_get(context_class, rb_intern("SourceMaps"));
+                rb_ivar_set(self, rb_intern("@source_maps"), rb_class_new_instance(0, NULL, klass));
+            }
         } else {
             rb_raise(runtime_error, "bad keyword: %s", s);
         }
@@ -2677,7 +2695,7 @@ static VALUE snapshot_initialize(int argc, VALUE *argv, VALUE self)
     a = rendezvous1(c, &s.b, &d);
     e = rb_ary_pop(a);
     context_dispose(cv);
-    raise_exception_with_message(snapshot_error, e);
+    raise_exception_with_message(snapshot_error, e, Qnil);
     ss->blob = rb_ary_pop(a);
     return Qnil;
 }
@@ -2707,7 +2725,7 @@ static VALUE snapshot_warmup(VALUE self, VALUE arg)
     a = rendezvous1(c, &s.b, &d);
     e = rb_ary_pop(a);
     context_dispose(cv);
-    raise_exception_with_message(snapshot_error, e);
+    raise_exception_with_message(snapshot_error, e, Qnil);
     ss->blob = rb_ary_pop(a);
     return self;
 }

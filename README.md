@@ -750,7 +750,34 @@ contexts run JavaScript in parallel.
 
 ## Source Maps
 
-MiniRacer can fully support source maps but must be configured correctly to do so. [Check out this example](./examples/source-map-support/) for a working implementation.
+On CRuby, pass `source_maps: true` to show the original file, line and column in
+`MiniRacer::RuntimeError#backtrace`. Build with a final inline source map
+(e.g. webpack `devtool: "inline-source-map"` or esbuild `--sourcemap=inline`):
+
+```ruby
+context = MiniRacer::Context.new(source_maps: true)
+context.load("dist/main.js")
+# Or: context.eval(bundle, filename: "main.js")
+context.call("App.renderComponent")
+```
+
+Use a distinct `filename:` for each bundle passed to `eval` or `eval_await`.
+`load` uses the path. Later calls use the most recent map for that filename in
+that context. Function names, JavaScript's `error.stack` and captured error
+values stay as V8 reported them.
+
+MiniRacer removes the trailing base64 JSON directive before sending the script
+to V8. Contexts in the same Ruby process share identical maps. The first error
+in a mapped script decodes the map and indexes it up to the requested position.
+That work runs in Ruby, outside V8's `timeout` and `max_memory` limits. Use this
+option with trusted bundles. Disposing the last context using a map lets Ruby
+collect it.
+
+MiniRacer supports flat version 3 maps in a final `//# sourceMappingURL=data:`
+comment with base64-encoded JSON. It never follows map URLs or reads files
+named by a map. Unmapped frames keep the generated location.
+For separate `.map` files or mapping JavaScript's own stack strings, see the
+[JavaScript source-map-support example](./examples/source-map-support/).
 
 ## Installation
 

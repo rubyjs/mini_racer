@@ -21,7 +21,11 @@ class ReleaseTest < Minitest::Test
       "pr merge")
         if [[ -e busy ]]; then rm busy; exit 1; fi
         git -C origin update-ref refs/heads/main refs/heads/automation/v8 ;;
-      "run list") grep -c "$6" runs ;;
+      "run list")
+        [[ ! -e unavailable ]] || exit 1
+        # Apply the workflow's actual event filter to runs at this SHA.
+        awk -v sha="$6" '$1 == sha {print ($2 ? $2 : "push")}' runs |
+          jq -R '{event: .}' | jq -s "${!#}" ;;
       "workflow run") git -C origin rev-parse main >> runs ;;
     esac
   SH
@@ -95,7 +99,8 @@ class ReleaseTest < Minitest::Test
       "GIT_CONFIG_NOSYSTEM" => "1",
       "GITHUB_SERVER_URL" => "https://github.test",
       "GITHUB_REPOSITORY" => "rubyjs/mini_racer",
-      "GITHUB_RUN_ID" => "1"
+      "GITHUB_RUN_ID" => "1",
+      "GITHUB_STEP_SUMMARY" => File.join(@dir, "summary")
     }
     %w[bin registry checkout].each { |d| FileUtils.mkdir(File.join(@dir, d)) }
     { gh: GH, gem: GEM, sleep: "#!/bin/sh" }.each do |name, script|
@@ -164,6 +169,27 @@ class ReleaseTest < Minitest::Test
     push("ext/mini_racer_extension/mini_racer_v8.cc" => "new bridge")
     promote("refresh-engines")
     assert_empty calls.grep(/^(release|pr|workflow)/)
+    assert_includes File.read(@env["GITHUB_STEP_SUMMARY"]),
+                    "engine inputs changed on main"
+  end
+
+  def test_scheduled_run_cannot_publish_gems
+    build
+    promote("refresh-engines")
+    File.write(
+      File.join(@dir, "runs"),
+      "#{git("rev-parse", "HEAD")} schedule\n"
+    )
+    before = calls.size
+    promote("refresh-engines")
+    assert_includes calls.drop(before), "workflow run ci.yml --ref main"
+  end
+
+  def test_a_failed_run_lookup_does_not_silently_skip_publication
+    build
+    File.write(File.join(@dir, "unavailable"), "")
+    promote("refresh-engines", success: false)
+    assert_empty calls.grep(/^workflow/)
   end
 
   def test_engines_are_locked_once

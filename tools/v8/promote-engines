@@ -52,20 +52,38 @@ fi
 
 # Other changes may have landed on main during the build. They don't matter
 # unless they changed the engine, and then main's own run builds that.
-needed=$(ruby -r ./tools/v8/engine -e '
+state=$(ruby -r ./tools/v8/engine -e '
   engines = V8Build::MATRIX.fetch("platforms").map { |name| V8Build::Engine.new(name) }
   built = engines.map { |e| JSON.parse(File.read("built/engine-#{e.platform}/manifest.json"))["id"] }
-  puts built == engines.map(&:id) && !engines.all?(&:locked)')
-if [[ $needed == true ]]; then
+  if built != engines.map(&:id)
+    puts "superseded"
+  elsif engines.all?(&:locked)
+    puts "locked"
+  else
+    puts "promote"
+  end')
+if [[ $state == promote ]]; then
   # There is nothing to review in checksums of what main already contains.
   promote "Lock the engines for V8 $version" "[Installed gem tests]($run)" "[skip ci]"
   merge=(gh pr merge "$branch" --squash --match-head-commit "$(git rev-parse HEAD)")
   # GitHub may still be checking whether a new pull request can be merged.
   "${merge[@]}" || { sleep 20; "${merge[@]}"; }
+  result="Locked the engines for V8 $version."
+elif [[ $state == superseded ]]; then
+  result="Skipped promotion: engine inputs changed on main during this build. These engines cannot be used for the new revision."
+else
+  result="The engines for V8 $version are already locked on main."
 fi
-# Merging with this token doesn't start a run. Main needs one, which also
-# publishes a new version.
+
+# Merging with this token doesn't start a run. A scheduled V8 check at the
+# same SHA doesn't count: only push and dispatch runs can publish gems.
 head=$(git ls-remote origin refs/heads/main | cut -f1)
-if [[ $(gh run list --workflow ci.yml --commit "$head" --json databaseId --jq length) == 0 ]]; then
+runs=$(gh run list --workflow ci.yml --commit "$head" --branch main --json event \
+  --jq '[.[] | select(.event == "push" or .event == "workflow_dispatch")] | length')
+if [[ $runs == 0 ]]; then
   gh workflow run ci.yml --ref main
+fi
+echo "::notice::$result Gem publication is handled by a separate run on main ($head)."
+if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
+  echo "$result For gem publication, see [the run on main]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/workflows/ci.yml?query=branch%3Amain) for \`${head:0:7}\`." >> "$GITHUB_STEP_SUMMARY"
 fi

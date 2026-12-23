@@ -87,8 +87,9 @@ module MiniRacer
   end
 
   class RuntimeError < EvalError
-    def initialize(message, stack = "")
+    def initialize(message, stack = "", source_maps = nil)
       @frames = stack.split("\n").map { "JavaScript #{_1.strip}" }
+      @frames.map! { |frame| source_maps.resolve(frame) } if source_maps
       super(message)
     end
 
@@ -172,9 +173,14 @@ module MiniRacer
   end
 
   class Context
+    LOAD_SUFFIX = "\n;void 0;".freeze
+    autoload :SourceMaps, "mini_racer/source_maps"
+    private_constant :LOAD_SUFFIX, :SourceMaps
+
     def load(filename)
       # Discard the completion value without serializing objects or invoking getters.
-      eval(File.read(filename) + "\n;void 0;")
+      source = File.read(filename) + LOAD_SUFFIX
+      @source_maps ? eval(source, filename: File.path(filename)) : eval(source)
     end
 
     def write_heap_snapshot(file_or_io)

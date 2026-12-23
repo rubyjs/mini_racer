@@ -163,8 +163,12 @@ none of the gems, CI removes the tag, so a fix can still go out as the same vers
 
 If `engines.lock` doesn't cover every platform's current engine, CI first builds the
 missing ones, which takes about 2 hours. It merges their checksums itself and starts
-the release in a new run. You can keep pushing to `main` during the build, unless you
-change V8, the bridge or the build recipe, which starts it again.
+the release in a new run. A green `refresh-engines` run does **not** mean the gems
+were published: check its `update` summary and the follow-up run's `publish` job.
+Ruby and adapter C changes on `main` can reuse an in-flight engine build. Changing
+V8, the bridge or the build recipe supersedes it. The next run releases the version
+then on `main`, not intermediate versions. Wait for the tag and all seven gems before
+bumping again if you need each prerelease to ship.
 
 ## Maintainers
 
