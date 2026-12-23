@@ -43,6 +43,20 @@ class MiniRacerSingleThreadedTest < Minitest::Test
     RUBY
   end
 
+  # crashed with musl, where threads get a small stack by default
+  def test_deep_recursion_raises
+    assert_single_threaded_script <<~'RUBY'
+      context = MiniRacer::Context.new
+      begin
+        context.eval("function f(n) { return f(n + 1) + 1 } f(0)")
+        raise "expected an error"
+      rescue MiniRacer::RuntimeError => e
+        raise unless e.message.include?("Maximum call stack size exceeded")
+      end
+      raise "context unusable" unless context.eval("1 + 1") == 2
+    RUBY
+  end
+
   def test_ruby_callback_from_javascript
     assert_single_threaded_script <<~'RUBY'
       context = MiniRacer::Context.new

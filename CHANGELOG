@@ -7,6 +7,7 @@
   - Fix getters of returned objects running twice on CRuby if they throw, which made nested ones that call back into Ruby exponentially slow. Errors that contain "could not be cloned" are no longer returned as a `Hash` unless they come from V8
   - Fix crashes on CRuby when `String#to_s` or `String#encode!` is redefined to return something else, or when `Context.new` gets a keyword that isn't a Symbol
   - Fix CRuby crashing in `:single_threaded` mode, on x86-64 Linux with a CPU that has memory protection keys, when a thread used or freed a context that another thread created and the first context was created after that thread started. This often happened when the process exited. 0.23.0.pre1 introduced this
+  - Fix deep JavaScript recursion crashing CRuby in `:single_threaded` mode, instead of raising a `RangeError`, on systems where threads get a small stack by default, such as Alpine Linux
   - Fix `Timeout`, `Thread#raise` and `Thread#kill` hanging in `:single_threaded` mode, and `Context#stop` being ignored, if they came just before JavaScript started
   - Fix CRuby hanging forever, despite any `timeout`, when a Ruby callback called `Context#eval` or `Context#call` while JavaScript had used up nearly all of its stack. `Context#heap_stats` aborted the process there. JavaScript now gets a `RangeError` instead of calling Ruby
 

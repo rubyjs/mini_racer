@@ -1276,11 +1276,17 @@ out:
 // called with |mtx| held
 static int single_threaded_runner_start(Context *c)
 {
+    pthread_attr_t attr;
     int r;
 
     if (c->single_threaded_thr_started)
         return 0;
-    r = pthread_create(&c->single_threaded_thr, NULL, single_threaded_runner, c);
+    if ((r = pthread_attr_init(&attr)))
+        return r;
+    // V8 uses almost 1 MiB, more than the default on macOS and with musl
+    pthread_attr_setstacksize(&attr, 2<<20); // 2 MiB
+    r = pthread_create(&c->single_threaded_thr, &attr, single_threaded_runner, c);
+    pthread_attr_destroy(&attr);
     if (!r)
         c->single_threaded_thr_started = 1;
     return r;
