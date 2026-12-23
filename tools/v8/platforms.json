@@ -1,8 +1,0 @@
-{
-  "ruby": ["3.3", "3.4", "4.0"],
-  "platforms": [
-    "x86_64-linux-gnu", "aarch64-linux-gnu",
-    "x86_64-linux-musl", "aarch64-linux-musl",
-    "arm64-darwin", "x86_64-darwin"
-  ]
-}
