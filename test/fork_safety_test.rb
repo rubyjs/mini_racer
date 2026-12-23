@@ -6,7 +6,7 @@ require "tempfile"
 require "test_helper"
 
 class MiniRacerForkSafetyTest < Minitest::Test
-  def assert_fork_script(script)
+  def assert_fork_script(script, single_threaded: false)
     skip "fork safety tests are only for CRuby" unless RUBY_ENGINE == "ruby"
     skip "fork is not available" unless Process.respond_to?(:fork)
 
@@ -15,20 +15,34 @@ class MiniRacerForkSafetyTest < Minitest::Test
       $LOAD_PATH.unshift #{File.expand_path("../lib", __dir__).inspect}
       require "mini_racer"
 
-      Thread.new do
-        sleep 15
-        warn "fork safety script timed out"
-        exit! 98
+      def exit_after(seconds, name)
+        Thread.new { sleep seconds; warn "\#{name} timed out"; exit! 98 }
       end
 
-      def child_watchdog
-        Thread.new do
-          sleep 3
-          warn "child timed out"
-          exit! 99
+      # The child has to return from the block, and then to exit normally.
+      def assert_child
+        pid = fork do
+          exit_after(5, "child")
+          yield
         end
+        _, status = Process.wait2(pid)
+        raise "child failed with \#{status.inspect}" unless status.success?
       end
 
+      def assert_equal(expected, actual)
+        raise "expected \#{expected.inspect}, got \#{actual.inspect}" unless expected == actual
+      end
+
+      def assert_raises(error, message = "")
+        yield
+      rescue error => e
+        raise unless e.message.include?(message)
+      else
+        raise "expected \#{error}"
+      end
+
+      exit_after(20, "script")
+      #{"MiniRacer::Platform.set_flags!(:single_threaded)" if single_threaded}
       #{script}
     RUBY
     file.close
@@ -41,87 +55,36 @@ class MiniRacerForkSafetyTest < Minitest::Test
       stderr:
       #{stderr}
     MSG
-    [stdout, stderr]
+    stderr
   ensure
     file&.unlink
   end
 
-  def test_fork_error_is_a_mini_racer_error
-    assert_operator MiniRacer::ForkError, :<, MiniRacer::Error
-  end
-
-  def test_inherited_default_context_fails_promptly
+  def test_child_cannot_use_an_inherited_default_platform
     assert_fork_script <<~'RUBY'
       context = MiniRacer::Context.new
-      raise "bad parent eval" unless context.eval("var answer = 42; answer") == 42
+      context.eval("var answer = 42")
 
-      pid = fork do
-        child_watchdog
-        begin
-          context.eval("answer")
-          warn "inherited eval unexpectedly succeeded"
-          exit! 1
-        rescue MiniRacer::ForkError => e
-          unless e.message.include?("inherited default-platform context") &&
-                 e.message.include?(":single_threaded")
-            warn "bad fork error: #{e.message}"
-            exit! 2
-          end
-          exit! 0
+      assert_child do
+        [
+          -> { context.eval("answer") },
+          -> { context.stop },
+          -> { MiniRacer::Context.new },
+          -> { MiniRacer::Snapshot.new }
+        ].each do |operation|
+          assert_raises(MiniRacer::ForkError, ":single_threaded", &operation)
         end
+        assert_raises(MiniRacer::PlatformAlreadyInitialized) do
+          MiniRacer::Platform.set_flags!(:single_threaded)
+        end
+        context.dispose
+        assert_raises(MiniRacer::ContextDisposedError) { context.eval("answer") }
       end
-      _, status = Process.wait2(pid)
-      raise "child failed with #{status.inspect}" unless status.success?
-      raise "parent context broke" unless context.eval("answer") == 42
+      assert_equal 42, context.eval("answer")
     RUBY
   end
 
-  def test_new_default_context_fails_after_parent_initialization
-    assert_fork_script <<~'RUBY'
-      context = MiniRacer::Context.new
-      context.eval("1 + 1")
-
-      pid = fork do
-        child_watchdog
-        begin
-          MiniRacer::Context.new
-          warn "child context unexpectedly initialized"
-          exit! 1
-        rescue MiniRacer::ForkError => e
-          unless e.message.include?("default platform was initialized before fork") &&
-                 e.message.include?(":single_threaded")
-            warn "bad platform fork error: #{e.message}"
-            exit! 2
-          end
-          exit! 0
-        end
-      end
-      _, status = Process.wait2(pid)
-      raise "child failed with #{status.inspect}" unless status.success?
-      raise "parent context broke" unless context.eval("20 + 22") == 42
-    RUBY
-  end
-
-  def test_snapshot_initialization_also_guards_the_default_platform
-    assert_fork_script <<~'RUBY'
-      MiniRacer::Snapshot.new("var snap = 42")
-
-      pid = fork do
-        child_watchdog
-        begin
-          MiniRacer::Snapshot.new
-          warn "child snapshot unexpectedly initialized"
-          exit! 1
-        rescue MiniRacer::ForkError => e
-          exit!(e.message.include?("default platform was initialized before fork") ? 0 : 2)
-        end
-      end
-      _, status = Process.wait2(pid)
-      raise "child failed with #{status.inspect}" unless status.success?
-    RUBY
-  end
-
-  def test_inherited_default_context_finalizer_does_not_hang
+  def test_child_can_free_an_inherited_default_context
     assert_fork_script <<~'RUBY'
       require "weakref"
 
@@ -129,201 +92,131 @@ class MiniRacerForkSafetyTest < Minitest::Test
       context.eval("1 + 1")
       weak_context = WeakRef.new(context)
 
-      pid = fork do
-        child_watchdog
+      assert_child do
         context = nil
-        5.times do
-          GC.start(full_mark: true, immediate_sweep: true)
-          GC.compact if GC.respond_to?(:compact)
-          break unless weak_context.weakref_alive?
-        end
-        raise "inherited context was not finalized" if weak_context.weakref_alive?
-        # Intentionally fall off the end: normal child shutdown must also avoid
-        # touching the inherited default platform or its missing threads.
+        5.times { GC.start if weak_context.weakref_alive? }
+        raise "context was not freed" if weak_context.weakref_alive?
       end
-      _, status = Process.wait2(pid)
-      raise "child failed with #{status.inspect}" unless status.success?
-      raise "parent context broke" unless context.eval("20 + 22") == 42
     RUBY
   end
 
-  def test_inherited_default_context_dispose_and_stop_are_safe
+  def test_child_can_initialize_the_default_platform
     assert_fork_script <<~'RUBY'
-      context = MiniRacer::Context.new
-      context.eval("var answer = 42")
-
-      dispose_pid = fork do
-        child_watchdog
-        context.dispose
-        begin
-          context.eval("answer")
-          exit! 1
-        rescue MiniRacer::ContextDisposedError
-          exit! 0
-        end
-      end
-      _, dispose_status = Process.wait2(dispose_pid)
-      raise "dispose child failed with #{dispose_status.inspect}" unless dispose_status.success?
-
-      stop_pid = fork do
-        child_watchdog
-        begin
-          context.stop
-          exit! 1
-        rescue MiniRacer::ForkError => e
-          exit!(e.message.include?("inherited default-platform context") ? 0 : 2)
-        end
-      end
-      _, stop_status = Process.wait2(stop_pid)
-      raise "stop child failed with #{stop_status.inspect}" unless stop_status.success?
-      raise "parent context broke" unless context.eval("answer") == 42
+      assert_child { assert_equal 42, MiniRacer::Context.new.eval("6 * 7") }
     RUBY
   end
 
-  def test_default_platform_can_initialize_for_the_first_time_in_child
-    assert_fork_script <<~'RUBY'
-      pid = fork do
-        child_watchdog
-        context = MiniRacer::Context.new
-        exit!(context.eval("6 * 7") == 42 ? 0 : 1)
-      end
-      _, status = Process.wait2(pid)
-      raise "child failed with #{status.inspect}" unless status.success?
-    RUBY
-  end
-
-  def test_raw_fork_racing_first_default_initialization_never_hangs
-    assert_fork_script <<~'RUBY'
-      ready_r, ready_w = IO.pipe
-      initializer = Thread.new do
-        ready_w.write("x")
-        ready_w.flush
-        context = MiniRacer::Context.new
-        raise "bad initializer result" unless context.eval("6 * 7") == 42
-      end
-      ready_r.read(1)
-
-      pid = fork do
-        child_watchdog
-        begin
-          context = MiniRacer::Context.new
-          exit!(context.eval("6 * 7") == 42 ? 0 : 1)
-        rescue MiniRacer::ForkError => e
-          valid = e.message.include?("initialization was in progress") ||
-                  e.message.include?("default platform was initialized before fork")
-          exit!(valid ? 0 : 2)
-        end
-      end
-      _, status = Process.wait2(pid)
-      raise "child failed with #{status.inspect}" unless status.success?
-      raise "parent initializer did not finish" unless initializer.join(10)
-    RUBY
-  end
-
-  def test_child_can_avoid_mini_racer_after_parent_default_initialization
-    assert_fork_script <<~'RUBY'
-      context = MiniRacer::Context.new
-      context.eval("var answer = 42")
-
-      pid = fork do
-        child_watchdog
-        exit! 0
-      end
-      _, status = Process.wait2(pid)
-      raise "child failed with #{status.inspect}" unless status.success?
-      raise "parent context broke" unless context.eval("answer") == 42
-    RUBY
-  end
-
-  def test_child_cannot_switch_an_inherited_default_platform
-    assert_fork_script <<~'RUBY'
-      MiniRacer::Context.new
-
-      pid = fork do
-        child_watchdog
-        begin
-          MiniRacer::Platform.set_flags!(:single_threaded)
-          exit! 1
-        rescue MiniRacer::PlatformAlreadyInitialized
-          exit! 0
-        end
-      end
-      _, status = Process.wait2(pid)
-      raise "child failed with #{status.inspect}" unless status.success?
-    RUBY
-  end
-
-  def test_fork_hooks_do_not_make_initialized_default_platform_reusable
-    _stdout, stderr = assert_fork_script <<~'RUBY'
-        MiniRacer.install_fork_hooks!(timeout: 1)
-        context = MiniRacer::Context.new
-        context.eval("var answer = 42")
-
-        pid = fork do
-          child_watchdog
-          begin
-            MiniRacer::Context.new
-            exit! 1
+  # V8 initializes without releasing the GVL, so a fork can't happen meanwhile.
+  def test_fork_while_another_thread_initializes_v8
+    [false, true].each do |single_threaded|
+      5.times do |i|
+        assert_fork_script <<~RUBY, single_threaded: single_threaded
+          thread = Thread.new { MiniRacer::Context.new.eval("6 * 7") }
+          sleep #{i} / 2000.0
+          assert_child do
+            assert_equal 42, MiniRacer::Context.new.eval("6 * 7")
           rescue MiniRacer::ForkError
-            exit! 0
+            raise if #{single_threaded}
           end
-        end
-        _, status = Process.wait2(pid)
-        raise "child failed with #{status.inspect}" unless status.success?
-        raise "parent context broke" unless context.eval("answer") == 42
-      RUBY
-
-    assert_includes stderr, "Fork hooks only quiesce MiniRacer operations"
+          assert_equal 42, thread.value
+        RUBY
+      end
+    end
   end
 
-  def test_default_platform_fork_hook_rejects_fork_from_callback
-    assert_fork_script <<~'RUBY'
-      MiniRacer.install_fork_hooks!(timeout: 1)
-      context = MiniRacer::Context.new
-      context.attach("try_fork", proc do
-        begin
-          fork { exit! 88 }
-          "forked"
-        rescue MiniRacer::RuntimeError => e
-          raise unless e.message.include?("cannot pause")
-          "rejected"
-        end
-      end)
+  def test_fork_hooks_warn_about_the_default_platform
+    stderr = assert_fork_script <<~'RUBY'
+      MiniRacer.install_fork_hooks!
+      MiniRacer::Context.new
+      assert_child do
+        assert_raises(MiniRacer::ForkError) { MiniRacer::Context.new }
+      end
+    RUBY
+    assert_includes stderr, "set_flags!(:single_threaded)"
+  end
 
-      raise "fork was not rejected" unless context.eval("try_fork()") == "rejected"
-      raise "context should still be usable" unless context.eval("1 + 1") == 2
+  def test_fork_hooks_make_single_threaded_contexts_usable
+    stderr = assert_fork_script <<~'RUBY', single_threaded: true
+      MiniRacer.install_fork_hooks!
+      MiniRacer.install_fork_hooks!(timeout: 5)
+
+      contexts = Array.new(4) { MiniRacer::Context.new }
+      contexts.each { |context| context.eval("var n = 42") }
+      stop = false
+      threads = contexts.map do |context|
+        Thread.new { context.eval("for (let i = 0; i < 1e4; i++); n") until stop }
+      end
+      20.times do
+        assert_child do
+          contexts.each { |context| assert_equal 42, context.eval("n") }
+          assert_equal 42, MiniRacer::Context.new.eval("6 * 7")
+          # the child doesn't inherit the pause, and can fork too
+          assert_child { assert_equal 42, contexts[0].eval("n") }
+        end
+      end
+      stop = true
+      threads.each(&:value)
+    RUBY
+    assert_empty stderr
+  end
+
+  def test_fork_hooks_do_not_fork_while_a_context_is_in_use
+    assert_fork_script <<~'RUBY', single_threaded: true
+      MiniRacer.install_fork_hooks!(timeout: 0.05)
+
+      started = Queue.new
+      release = Queue.new
+      context = MiniRacer::Context.new
+      context.attach("block", proc { started << 1; release.pop })
+      context.attach("try_fork", proc { fork { exit! 1 } })
+
+      worker = Thread.new { context.eval("block()") }
+      started.pop
+      assert_raises(MiniRacer::PauseTimeoutError) { fork { exit! 1 } }
+      release << 42
+      assert_equal 42, worker.value
+
+      assert_raises(MiniRacer::RuntimeError, "cannot pause") { context.eval("try_fork()") }
+      assert_child { assert_equal 2, context.eval("1 + 1") }
     RUBY
   end
 
-  def test_default_platform_hook_warning_is_emitted_once
-    _stdout, stderr = assert_fork_script <<~'RUBY'
-        MiniRacer.install_fork_hooks!(timeout: 1)
-        MiniRacer.install_fork_hooks!(timeout: 2)
-        raise "timeout was not updated" unless MiniRacer.fork_hook_timeout == 2.0
-      RUBY
+  def test_child_cannot_use_a_single_threaded_context_that_was_in_use
+    assert_fork_script <<~'RUBY', single_threaded: true
 
-    assert_equal 1,
-                 stderr.scan(
-                   "Fork hooks only quiesce MiniRacer operations"
-                 ).length
-    assert_includes stderr, ":single_threaded"
+      started = Queue.new
+      release = Queue.new
+      context = MiniRacer::Context.new
+      context.attach("block", proc { started << 1; release.pop })
+      worker = Thread.new { context.eval("block()") }
+      started.pop
+
+      assert_child do
+        assert_raises(MiniRacer::ForkError, "in use") { context.eval("1 + 1") }
+        assert_raises(MiniRacer::ForkError, "in use") { context.stop }
+        assert_raises(MiniRacer::ForkError, "in use") { context.dispose }
+        assert_equal 42, MiniRacer::Context.new.eval("6 * 7")
+        # the operation of the parent's thread doesn't count here
+        MiniRacer.pause(timeout: 0) {}
+      end
+
+      release << 42
+      assert_equal 42, worker.value
+    RUBY
   end
 
-  def test_initialized_default_platform_gets_stronger_hook_warning
-    _stdout, stderr = assert_fork_script <<~'RUBY'
-        MiniRacer::Context.new
-        MiniRacer.install_fork_hooks!(timeout: 1)
-      RUBY
-
-    assert_includes stderr, "default platform is already initialized"
-  end
-
-  def test_single_threaded_configuration_does_not_warn
-    _stdout, stderr = assert_fork_script <<~'RUBY'
-        MiniRacer::Platform.set_flags!(:single_threaded)
-        MiniRacer.install_fork_hooks!(timeout: 1)
-      RUBY
-
-    refute_includes stderr, "Fork hooks only quiesce MiniRacer operations"
+  def test_fork_inside_a_callback_without_hooks
+    assert_fork_script <<~'RUBY', single_threaded: true
+      context = MiniRacer::Context.new
+      context.attach("fork_child", proc do
+        assert_child do
+          MiniRacer.pause(timeout: 0) {}
+          assert_equal 42, MiniRacer::Context.new.eval("6 * 7")
+        end
+        true
+      end)
+      assert_equal true, context.eval("fork_child()")
+      MiniRacer.pause(timeout: 0) {}
+    RUBY
   end
 end

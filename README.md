@@ -345,72 +345,22 @@ context.eval("bar()", filename: "a/bar.js")
 
 Some Ruby web servers employ forking (for example unicorn or puma in clustered mode). V8 is not fork safe by default and sadly Ruby does not have support for fork notifications per [#5446](https://bugs.ruby-lang.org/issues/5446).
 
-Since 0.6.1 mini_racer supports V8's single-threaded platform mode, which is
-required when MiniRacer is initialized before a fork and will be used in the
-child. Enable it before creating any `MiniRacer::Context` or
-`MiniRacer::Snapshot`, for example in a Rails initializer:
+If a process uses MiniRacer before it forks, and its children use MiniRacer too, do this before creating any `MiniRacer::Context` or `MiniRacer::Snapshot`, for example in a Rails initializer:
 
 ```ruby
 MiniRacer::Platform.set_flags!(:single_threaded)
+MiniRacer.install_fork_hooks!
 ```
 
-V8's default platform creates a process-global worker pool. If that platform is
-initialized before `fork`, the child inherits its synchronization state but not
-its worker threads. The child therefore cannot safely use inherited contexts or
-repair the problem by creating a new context. MiniRacer detects such use and
-raises `MiniRacer::ForkError`. Default mode remains valid when V8 is first
-initialized after the fork, or when the child never uses MiniRacer.
+`:single_threaded` is required because V8's default platform has worker threads, which don't exist in a forked child. If a process used the default platform, contexts and snapshots raise `MiniRacer::ForkError` in its children. The default platform is fine if V8 is only used after the fork, or never in the child.
 
-When using pre-fork `MiniRacer::Context` objects in `:single_threaded` mode,
-ensure the process only forks while MiniRacer is quiescent: no thread may be
-evaluating JavaScript, calling into a context, disposing/freeing a context,
-running a Ruby callback from JavaScript, or otherwise using MiniRacer at the
-instant of `fork`. Forking while a MiniRacer operation is in progress can leave
-inherited pthread mutexes in an unusable state.
+`install_fork_hooks!` makes `fork` wait until no other thread is using MiniRacer. Without it, a child can hang, or get a `MiniRacer::ForkError` for a context that was in use. If the other threads take longer than `timeout:` seconds (5 by default, `nil` for no limit), `fork` raises `MiniRacer::PauseTimeoutError`. It also raises an error inside a Ruby callback from JavaScript. The hooks cover `Kernel#fork`, `Process.fork` and `IO.popen("-")`, but not `Process.daemon` or C extensions that fork.
 
-`MiniRacer.pause(timeout:)` is a process-global quiesce gate. It prevents new
-MiniRacer operations from starting, waits for operations already in progress to
-finish, and then keeps MiniRacer paused until `MiniRacer.resume` is called.
-`timeout:` is in seconds; if MiniRacer cannot drain in time,
-`MiniRacer::PauseTimeoutError` is raised and the pause is rolled back. Omitting
-`timeout:` waits indefinitely, which is useful only when the caller knows active
-JavaScript cannot get stuck. While a pause waits, `Context#stop` and
-`Context#dispose` still work, so another thread can end a script that runs too
-long. The gate coordinates MiniRacer operations; it does not stop or rebuild the
-default platform's V8 worker pool, so a successful pause does not make a default
-platform initialized before fork reusable in the child.
-
-For pre-initialized `:single_threaded` contexts, manual coordination looks like:
+You can also do this yourself. Other threads can't run JavaScript or dispose contexts while the block runs:
 
 ```ruby
-MiniRacer.pause(timeout: 5)
-begin
-  pid = fork do
-    MiniRacer.resume # child: reset inherited pause state
-    # child process work
-  end
-ensure
-  MiniRacer.resume # parent: release the pause
-end
+pid = MiniRacer.pause(timeout: 5) { fork { do_work } }
 ```
-
-For normal Ruby forks you can install an opt-in `Process._fork` hook which uses
-that same pause gate automatically. Applications that preload MiniRacer and use
-it in forked children should configure both pieces before creating contexts:
-
-```ruby
-MiniRacer::Platform.set_flags!(:single_threaded)
-MiniRacer.install_fork_hooks!(timeout: 5)
-```
-
-Installing hooks while the default platform is configured emits an advisory
-warning, because the hook alone cannot make a pre-initialized default worker pool
-safe in the child. The hook covers `Kernel#fork`, `Process.fork`, and
-`IO.popen("-")` on Rubies that expose `Process._fork`. It intentionally does not
-cover `Process.daemon` or raw native `fork(2)` calls from other C extensions.
-When the hook is installed, do not call `MiniRacer.resume` again in the child
-block; the hook already resumes in both parent and child before user child code
-runs.
 
 If you want to ensure your application does not leak memory after fork either:
 
@@ -425,10 +375,6 @@ ObjectSpace.each_object(MiniRacer::Context){|c| c.dispose}
 
 # fork here
 ```
-
-Disposing contexts does not uninitialize V8's process-global platform. If the
-default platform was already initialized, disposal avoids context leaks but does
-not permit the child to use MiniRacer; use `:single_threaded` for that case.
 
 ### Threadsafe
 
