@@ -964,6 +964,17 @@ extern "C" State *v8_thread_init(Context *c, const uint8_t *snapshot_buf,
     return nullptr;
 }
 
+// Fails with a RangeError if that leaves hardly any stack for what comes next. A
+// callback can use this context, and V8 needs stack to serialize the response,
+// even if that's just an error.
+[[gnu::noinline]] void serialize_callback_request(State& st, v8::Local<v8::Value> v,
+                                                  Serialized *out)
+{
+    char reserved[32 << 10];
+    *out = Serialized(st, v);
+    asm volatile("" : : "r"(reserved) : "memory"); // else it's optimized out
+}
+
 void v8_api_callback(const v8::FunctionCallbackInfo<v8::Value>& info)
 {
     auto ext = v8::External::Cast(*info.DataV2());
@@ -980,7 +991,8 @@ void v8_api_callback(const v8::FunctionCallbackInfo<v8::Value>& info)
     auto id = v8::Int32::New(st.isolate, cb->id);
     request->CreateDataProperty(st.context, info.Length(), id).Check(); // callback id
     {
-        Serialized serialized(st, request);
+        Serialized serialized;
+        serialize_callback_request(st, request, &serialized);
         if (!serialized.data) return; // exception pending
         uint8_t marker = 'c'; // callback marker
         v8_reply(st.ruby_context, &marker, 1);

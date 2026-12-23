@@ -1,7 +1,3 @@
-- Unreleased
-  - Fix CRuby crashing in `:single_threaded` mode, on x86-64 Linux with a CPU that has memory protection keys, when a thread used or freed a context that another thread created and the first context was created after that thread started. This often happened when the process exited. 0.23.0.pre1 introduced this
-  - Fix `Timeout`, `Thread#raise` and `Thread#kill` hanging in `:single_threaded` mode, and `Context#stop` being ignored, if they came just before JavaScript started
-
 - 0.23.0.pre2 - 23-12-2026
   - Fix crashes and hangs on CRuby when `Context#dispose` runs at the same time as another `dispose`, `Context#stop`, `Timeout`, `Thread#raise` or `Thread#kill`
   - Fix `throw` or `return` out of an attached Ruby callback crashing CRuby. They and `Thread#kill` now stop the JavaScript that called the callback, even if it catches exceptions
@@ -10,6 +6,9 @@
   - Fix `Context#heap_stats` aborting the process if JavaScript defined setters on `Object.prototype`
   - Fix getters of returned objects running twice on CRuby if they throw, which made nested ones that call back into Ruby exponentially slow. Errors that contain "could not be cloned" are no longer returned as a `Hash` unless they come from V8
   - Fix crashes on CRuby when `String#to_s` or `String#encode!` is redefined to return something else, or when `Context.new` gets a keyword that isn't a Symbol
+  - Fix CRuby crashing in `:single_threaded` mode, on x86-64 Linux with a CPU that has memory protection keys, when a thread used or freed a context that another thread created and the first context was created after that thread started. This often happened when the process exited. 0.23.0.pre1 introduced this
+  - Fix `Timeout`, `Thread#raise` and `Thread#kill` hanging in `:single_threaded` mode, and `Context#stop` being ignored, if they came just before JavaScript started
+  - Fix CRuby hanging forever, despite any `timeout`, when a Ruby callback called `Context#eval` or `Context#call` while JavaScript had used up nearly all of its stack. `Context#heap_stats` aborted the process there. JavaScript now gets a `RangeError` instead of calling Ruby
 
 - 0.23.0.pre1 - 22-12-2026
   - Package upstream V8 15.6.75.113 (Chrome's Extended Stable branch) in a private, Ruby-independent shared library with precompiled CRuby adapters instead of depending on libv8-node. TruffleRuby continues to use GraalJS.

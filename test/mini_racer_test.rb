@@ -2094,6 +2094,40 @@ class MiniRacerTest < Minitest::Test
     RUBY
   end
 
+  # V8 can't serialize a response, not even an error, when the stack is used up.
+  # That made nested calls hang, ignoring any timeout, and heap_stats abort.
+  def test_callback_using_context_near_the_stack_limit
+    if RUBY_ENGINE == "truffleruby"
+      skip "C extension is not used on TruffleRuby"
+    end
+
+    assert_ruby_script <<~'RUBY'
+      context = MiniRacer::Context.new
+      operation = nil
+      context.attach("callback", proc { operation.call; 1 })
+      context.eval("function identity(x) { return x }")
+      [
+        -> { context.eval("({ a: 1 })") },
+        -> { context.call("identity", [1]) },
+        -> { context.heap_stats }
+      ].each do |op|
+        operation = op
+        # the padding changes how much of the stack is left for the callback
+        8.times do |i|
+          padding = (["n"] * i).join(",")
+          context.eval(<<~JS)
+            function recurse(n) {
+              const padding = [#{padding}]
+              try { return recurse(n + 1) } catch (e) { return callback() }
+            }
+          JS
+          result = context.eval("recurse(0)")
+          abort "expected 1, got #{result.inspect}" unless result == 1
+        end
+      end
+    RUBY
+  end
+
   def test_values_that_v8_cannot_clone
     if RUBY_ENGINE == "truffleruby"
       skip "C extension is not used on TruffleRuby"
