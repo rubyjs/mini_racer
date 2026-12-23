@@ -1982,12 +1982,12 @@ extern "C" void v8_terminate_watchdog(State *pst)
 
 extern "C" void v8_cancel_watchdog_termination(State *pst)
 {
-    unsigned requests = pst->terminate_requested.fetch_and(~WATCHDOG_TERMINATION);
-    if (requests == WATCHDOG_TERMINATION) {
-        pst->isolate->CancelTerminateExecution();
-        if (pst->terminate_requested.load())
-            pst->isolate->TerminateExecution();
-    }
+    pst->terminate_requested.fetch_and(~WATCHDOG_TERMINATION);
+    // Even if that wasn't set anymore. request_termination can call V8 after the
+    // call that timed out handled the request, and end the next one instead.
+    pst->isolate->CancelTerminateExecution();
+    if (pst->terminate_requested.load())
+        pst->isolate->TerminateExecution();
 }
 
 // called from ruby thread

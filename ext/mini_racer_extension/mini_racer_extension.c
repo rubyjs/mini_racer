@@ -861,7 +861,8 @@ static bool v8_join_watchdog(Context *c)
     pthread_cond_signal(&c->wd.cv);
     pthread_mutex_unlock(&c->wd.mtx);
     pthread_join(c->wd.thread, &expired);
-    engine_api.v8_cancel_watchdog_termination(c->pst);
+    if (expired)
+        engine_api.v8_cancel_watchdog_termination(c->pst);
     c->wd.cancel = 0;
     c->wd.active = false;
     return expired != NULL;
