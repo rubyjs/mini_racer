@@ -85,6 +85,169 @@ class MiniRacerAsyncTest < Minitest::Test
     assert_match(/foo\.js/, err.backtrace[0])
   end
 
+  def test_eval_await_module_with_top_level_await
+    context = MiniRacer::Context.new
+    logged = []
+    context.attach("console.log", proc { |*args| logged << args })
+    source = 'await Promise.resolve(console.log("🎉"));'
+    assert_equal({}, context.eval_await(source, module: true))
+    assert_equal [["🎉"]], logged
+
+    # still a plain script otherwise
+    assert_raises(MiniRacer::ParseError) { context.eval_await(source) }
+    assert_equal 2, context.eval_await("1 + 1", module: false)
+  end
+
+  def test_eval_await_module_returns_exports
+    context = MiniRacer::Context.new
+    exports = context.eval_await(<<~JS, module: true)
+        export let count = 1;
+        export const date = new Date(0);
+        export const nothing = undefined;
+        export function greet() {}
+        export default { nested: [1, 2] };
+        const value = "日本語";
+        export { value as "0", value as "__proto__", value as then };
+        await Promise.resolve();
+        count++;
+      JS
+    assert_instance_of MiniRacer::JavaScriptFunction, exports.delete("greet")
+    assert_equal(
+      {
+        "0" => "日本語",
+        "__proto__" => "日本語",
+        "count" => 2,
+        "date" => Time.at(0),
+        "default" => {
+          "nested" => [1, 2]
+        },
+        "nothing" => nil,
+        "then" => "日本語"
+      },
+      exports
+    )
+  end
+
+  def test_eval_await_module_has_its_own_scope
+    context = MiniRacer::Context.new
+    context.eval_await(<<~JS, module: true)
+        var local = this === undefined ? 2 : 0;
+        globalThis.double = (x) => x * local;
+      JS
+    assert_equal "undefined", context.eval("typeof local")
+    assert_equal 42, context.call("double", 21)
+  end
+
+  def test_eval_await_module_errors
+    context = MiniRacer::Context.new
+    err =
+      assert_raises(MiniRacer::ParseError) do
+        context.eval_await("export const = 1", filename: "a.mjs", module: true)
+      end
+    assert_includes err.message, "a.mjs:1:"
+
+    context.attach("rubyBoom", proc { raise ArgumentError, "ruby boom" })
+    ["", "await null;"].each do |prefix|
+      err =
+        assert_raises(MiniRacer::RuntimeError) do
+          context.eval_await(
+            "#{prefix} throw new TypeError('kaboom')",
+            filename: "a.mjs",
+            module: true
+          )
+        end
+      assert_equal "TypeError: kaboom", err.message
+      assert_match(/a\.mjs:1:/, err.backtrace[0])
+
+      err =
+        assert_raises(ArgumentError) do
+          context.eval_await("#{prefix} rubyBoom()", module: true)
+        end
+      assert_equal "ruby boom", err.message
+    end
+  end
+
+  def test_eval_await_module_rejects_imports
+    # The flag for "import source" can't be turned off again
+    script = <<~'RUBY'
+      require "mini_racer"
+
+      MiniRacer::Platform.set_flags!(:js_source_phase_imports)
+      context = MiniRacer::Context.new
+      [
+        "import './dep.js'",
+        "import x from './dep.js'",
+        "export * from './dep.js'",
+        "import source x from './dep.js'"
+      ].each do |source|
+        context.eval_await(source, module: true)
+        abort "no error: #{source}"
+      rescue MiniRacer::RuntimeError => e
+        abort e.message unless e.message.include?("Cannot import './dep.js'")
+      end
+
+      begin
+        context.eval_await("await import('./dep.js')", module: true)
+        abort "no error: import()"
+      rescue MiniRacer::RuntimeError
+      end
+      abort "context is unusable" unless context.eval("1 + 1") == 2
+    RUBY
+    _stdout, stderr, status =
+      Open3.capture3(
+        RbConfig.ruby,
+        "-I#{File.expand_path("../lib", __dir__)}",
+        "-e",
+        script
+      )
+
+    assert status.success?, stderr
+  end
+
+  def test_eval_await_module_hits_timeout
+    context = MiniRacer::Context.new(timeout: 200)
+    [
+      "await new Promise(() => {})",
+      "for (;;) {}",
+      "await null; for (;;) {}",
+      "for (;;) await null"
+    ].each do |source|
+      assert_raises(MiniRacer::ScriptTerminatedError, source) do
+        Timeout.timeout(5) { context.eval_await(source, module: true) }
+      end
+      assert_equal(
+        { "a" => 1 },
+        context.eval_await("export const a = await 1", module: true)
+      )
+    end
+  end
+
+  def test_eval_await_module_stopped_as_it_finishes
+    context = MiniRacer::Context.new
+    context.attach("stopNow", proc { context.stop })
+    ["", "await null;"].each do |prefix|
+      assert_raises(MiniRacer::ScriptTerminatedError) do
+        context.eval_await(
+          "export const a = 1; #{prefix} stopNow()",
+          module: true
+        )
+      end
+      assert_equal 2, context.eval("1 + 1")
+    end
+  end
+
+  def test_eval_await_module_hits_max_memory
+    context = MiniRacer::Context.new(max_memory: 20_000_000)
+    assert_raises(MiniRacer::V8OutOfMemoryError) do
+      context.eval_await(<<~JS, module: true)
+          const kept = [];
+          await null;
+          for (;;) kept.push(new Array(10_000).fill(1.5));
+        JS
+    end
+    assert_equal 2, context.eval("1 + 1")
+  end
+
   def test_call_await_ruby_callback_in_awaited_chain
     context = MiniRacer::Context.new
     context.attach("rubyAdd", proc { |a, b| a + b })

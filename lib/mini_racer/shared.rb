@@ -152,6 +152,10 @@ module MiniRacer
     end
 
     def eval(str, options = nil)
+      if options && options[:module]
+        raise ArgumentError, "module: true requires eval_await"
+      end
+
       if @disposed
         raise(
           ContextDisposedError,

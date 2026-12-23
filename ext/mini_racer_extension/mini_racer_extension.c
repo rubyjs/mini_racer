@@ -1949,24 +1949,31 @@ static VALUE context_call_await(int argc, VALUE *argv, VALUE self)
 static VALUE context_eval_common(int argc, VALUE *argv, VALUE self, char op)
 {
     VALUE a, e, source, filename, kwargs;
+    bool is_module;
     Context *c;
     Ser s;
 
     TypedData_Get_Struct(self, Context, &context_type, c);
     filename = Qnil;
+    is_module = false;
     rb_scan_args(argc, argv, "1:", &source, &kwargs);
     Check_Type(source, T_STRING);
-    if (!NIL_P(kwargs))
+    if (!NIL_P(kwargs)) {
         filename = rb_hash_aref(kwargs, rb_id2sym(rb_intern("filename")));
+        is_module = RTEST(rb_hash_aref(kwargs, rb_id2sym(rb_intern("module"))));
+    }
+    if (is_module && op != 'F')
+        rb_raise(rb_eArgError, "module: true requires eval_await");
     if (NIL_P(filename))
         filename = rb_str_new_cstr("<eval>");
     Check_Type(filename, T_STRING);
-    // request is (E)val or (F) eval_await, [filename, source] array
+    // request is (E)val or (F) eval_await, [filename, source, is_module] array
     ser_init1(&s, op);
-    ser_array_begin(&s, 2);
+    ser_array_begin(&s, 3);
     add_string(&s, filename);
     add_string(&s, source);
-    ser_array_end(&s, 2);
+    ser_bool(&s, is_module);
+    ser_array_end(&s, 3);
     // response is [result, errname] array
     a = rendezvous(c, &s.b); // takes ownership of |s.b|
     e = rb_ary_pop(a);

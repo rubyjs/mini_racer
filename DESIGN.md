@@ -44,7 +44,7 @@ they are almost universally:
 
 - either a single value (e.g. `true` or `false`), or
 
-- a two or three element array (ex. `[filename, source]` for `context.eval(...)`), or
+- a two or three element array (ex. `[filename, source, is_module]` for `context.eval(...)`), or
 
 - for responses, an errback-style `[response, error]` array. Most errors are
   strings containing a cause byte followed by the error text. Runtime errors

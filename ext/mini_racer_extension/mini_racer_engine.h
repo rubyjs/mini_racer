@@ -40,7 +40,7 @@ struct State;
 
 #define MINI_RACER_ENGINE_ABI_MAGIC      0x4D525638u /* "MRV8" */
 // The table layout and the serialized message format must both match.
-#define MINI_RACER_ENGINE_ABI_VERSION    ((2u << 16) | MINI_RACER_WIRE_FORMAT_VERSION)
+#define MINI_RACER_ENGINE_ABI_VERSION    ((3u << 16) | MINI_RACER_WIRE_FORMAT_VERSION)
 #define MINI_RACER_ENGINE_GET_API_SYMBOL "mini_racer_v8_get_api"
 
 typedef enum MiniRacerEngineStatus

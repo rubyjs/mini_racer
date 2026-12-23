@@ -1,3 +1,6 @@
+- 0.23.0.pre3 - 23-12-2026
+  - Add `module: true` to `Context#eval_await` on CRuby. It runs the source as an ES module, which can use top-level `await` and `export`, and returns the exports as a `Hash`. Imports raise `MiniRacer::RuntimeError`, so bundle them first (#353)
+
 - 0.23.0.pre2 - 23-12-2026
   - Fix crashes and hangs on CRuby when `Context#dispose` runs at the same time as another `dispose`, `Context#stop`, `Timeout`, `Thread#raise` or `Thread#kill`
   - Fix `throw` or `return` out of an attached Ruby callback crashing CRuby. They and `Thread#kill` now stop the JavaScript that called the callback, even if it catches exceptions

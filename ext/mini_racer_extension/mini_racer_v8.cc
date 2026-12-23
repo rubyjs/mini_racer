@@ -1350,6 +1350,48 @@ extern "C" void v8_call_await(State *pst, const uint8_t *p, size_t n)
     v8_call_impl(pst, p, n, true);
 }
 
+// V8 calls this for each import of a module. There is nothing to load it with.
+template <typename T>
+v8::MaybeLocal<T> reject_import(v8::Local<v8::Context>,
+                                v8::Local<v8::String> specifier,
+                                v8::Local<v8::FixedArray>,
+                                v8::Local<v8::Module>)
+{
+    auto isolate = v8::Isolate::GetCurrent();
+    std::vector<char> message;
+    append_literal(message, "Cannot import '");
+    append_utf8(message, v8::String::Utf8Value(isolate, specifier));
+    append_literal(message, "'. Bundle it into this module first");
+    isolate->ThrowException(v8::Exception::Error(string_from_bytes(isolate, message)));
+    return {};
+}
+
+// Copies what a finished module exports to a plain object, because V8 can't
+// clone a module namespace. False means an exception or termination is pending.
+bool module_exports(State& st, v8::Local<v8::Module> module,
+                    v8::Local<v8::Value> *result)
+{
+    // The module can finish after a timeout, Context#stop, etc. but before V8
+    // acts on it. From here, V8 can fail at any point, so don't use Check().
+    if (st.terminate_requested.load() || st.isolate->IsExecutionTerminating()) return false;
+    auto ns = module->GetModuleNamespace().As<v8::Object>();
+    auto exports = v8::Object::New(st.isolate);
+    v8::Local<v8::Array> names;
+    // An export can be named "0", which would be a number without kConvertToString.
+    if (!ns->GetOwnPropertyNames(st.context, v8::SKIP_SYMBOLS,
+                                 v8::KeyConversionMode::kConvertToString)
+             .ToLocal(&names)) return false;
+    for (uint32_t i = 0, n = names->Length(); i < n; i++) {
+        v8::Local<v8::Value> name, value;
+        if (!names->Get(st.context, i).ToLocal(&name)) return false;
+        if (!ns->Get(st.context, name).ToLocal(&value)) return false;
+        if (!exports->CreateDataProperty(st.context, name.As<v8::Name>(), sanitize(st, value))
+                 .FromMaybe(false)) return false;
+    }
+    *result = exports;
+    return true;
+}
+
 // response is errback [result, err] array
 void v8_eval_impl(State *pst, const uint8_t *p, size_t n, bool await)
 {
@@ -1372,26 +1414,46 @@ void v8_eval_impl(State *pst, const uint8_t *p, size_t n, bool await)
     {
         v8::Local<v8::Value> request_v;
         if (!des.ReadValue(st.context).ToLocal(&request_v)) goto fail;
-        v8::Local<v8::Object> request; // [filename, source]
+        v8::Local<v8::Object> request; // [filename, source, is_module]
         if (!request_v->ToObject(st.context).ToLocal(&request)) goto fail;
         v8::Local<v8::Value> filename;
         if (!request->Get(st.context, 0).ToLocal(&filename)) goto fail;
         v8::Local<v8::Value> source_v;
         if (!request->Get(st.context, 1).ToLocal(&source_v)) goto fail;
+        v8::Local<v8::Value> is_module_v; // only true if |await| is too
+        if (!request->Get(st.context, 2).ToLocal(&is_module_v)) goto fail;
+        bool is_module = is_module_v->IsTrue();
         v8::Local<v8::String> source;
         if (!source_v->ToString(st.context).ToLocal(&source)) goto fail;
-        v8::ScriptOrigin origin(filename);
+        v8::ScriptOrigin origin(filename, 0, 0, false, -1, v8::Local<v8::Value>(),
+                                false, false, is_module);
         v8::Local<v8::Script> script;
+        v8::Local<v8::Module> module;
         cause = PARSE_ERROR;
-        if (!v8::Script::Compile(st.context, source, &origin).ToLocal(&script)) goto fail;
+        if (is_module) {
+            v8::ScriptCompiler::Source module_source(source, origin);
+            if (!v8::ScriptCompiler::CompileModule(st.isolate, &module_source)
+                     .ToLocal(&module)) goto fail;
+            cause = RUNTIME_ERROR;
+            if (!module->InstantiateModule(st.context, reject_import<v8::Module>,
+                                           reject_import<v8::Object>)
+                     .FromMaybe(false)) goto fail;
+        } else {
+            if (!v8::Script::Compile(st.context, source, &origin).ToLocal(&script)) goto fail;
+        }
         v8::Local<v8::Value> result_v;
         cause = RUNTIME_ERROR;
-        auto maybe_result_v = run_with_checkpoint(st, nested, [&] {
+        auto maybe_result_v = run_with_checkpoint(st, nested, [&]() -> v8::MaybeLocal<v8::Value> {
+            if (is_module) return module->Evaluate(st.context); // a promise
             return script->Run(st.context);
         });
         if (!maybe_result_v.ToLocal(&result_v)) goto fail;
         if (await && !await_promise(st, &result_v)) goto fail;
-        result = sanitize(st, result_v);
+        if (is_module) {
+            if (!module_exports(st, module, &result)) goto fail;
+        } else {
+            result = sanitize(st, result_v);
+        }
     }
     cause = NO_ERROR;
 fail:

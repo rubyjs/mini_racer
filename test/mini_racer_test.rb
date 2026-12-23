@@ -1940,6 +1940,16 @@ class MiniRacerTest < Minitest::Test
     assert(got_error, "should raise")
   end
 
+  def test_eval_module_requires_eval_await
+    context = MiniRacer::Context.new
+    err =
+      assert_raises(ArgumentError) do
+        context.eval("export const a = 1", module: true)
+      end
+    assert_includes err.message, "eval_await"
+    assert_equal 2, context.eval("1 + 1", module: false)
+  end
+
   def test_estimated_size_when_disposed
     context = MiniRacer::Context.new(timeout: 50)
     context.eval("let a='testing';")

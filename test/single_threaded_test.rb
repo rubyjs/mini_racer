@@ -82,6 +82,21 @@ class MiniRacerSingleThreadedTest < Minitest::Test
     RUBY
   end
 
+  def test_eval_await_module
+    assert_single_threaded_script <<~'RUBY'
+      context = MiniRacer::Context.new(timeout: 200)
+      exports = context.eval_await("export const a = await Promise.resolve(42)", module: true)
+      raise "bad exports: #{exports}" unless exports == { "a" => 42 }
+
+      begin
+        context.eval_await("await new Promise(() => {})", module: true)
+        raise "expected termination"
+      rescue MiniRacer::ScriptTerminatedError
+      end
+      raise "context unusable after termination" unless context.eval("1 + 1") == 2
+    RUBY
+  end
+
   def test_nested_javascript_ruby_javascript_call
     assert_single_threaded_script <<~'RUBY'
       context = MiniRacer::Context.new

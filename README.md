@@ -148,6 +148,25 @@ Some bundles expect a browser and fail while loading. If `window` is all they
 need, run `context.eval("globalThis.window = globalThis")` first. Code that
 needs a DOM won't work, so use the package's server-side build if it has one.
 
+On CRuby, `eval_await` can also run a single file as a module. The file can use
+`await` at the top level, and you get back what it exports:
+
+```ruby
+context = MiniRacer::Context.new
+context.eval_await(<<~JS, filename: "answer.mjs", module: true)
+  export const answer = await Promise.resolve(42);
+  globalThis.double = (x) => x * 2;
+JS
+# => {"answer" => 42}
+context.call("double", 21)
+# => 42
+```
+
+Nothing in a module is global by default, so assign the functions that you want
+to `call` to `globalThis`. In the result, exported functions are only
+[placeholders](#functions-and-symbols). Imports raise `MiniRacer::RuntimeError`.
+Bundle them into the file first, with `--format=esm` if you use esbuild.
+
 ### Attach global Ruby functions to your JavaScript context
 
 You can attach one or many ruby proc that can be accessed via JavaScript
@@ -562,6 +581,9 @@ context.call_await("boom")
 
 Non-Promise results pass through unchanged, so `call_await` is a drop-in
 superset of `call` (same for `eval_await`/`eval`).
+
+To use `await` outside of a function, pass `module: true` to `eval_await`. See
+[Modules and npm packages](#modules-and-npm-packages).
 
 A promise that never settles blocks forever, just like an infinite loop. The
 `timeout:` option and `Context#stop` both interrupt it, raising
