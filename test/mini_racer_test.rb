@@ -581,6 +581,22 @@ class MiniRacerTest < Minitest::Test
     end
   end
 
+  def test_nested_eval_does_not_clear_outer_callback_exception
+    if RUBY_ENGINE == "truffleruby"
+      skip "TruffleRuby does not support nested eval from callbacks"
+    end
+
+    context = MiniRacer::Context.new
+    context.attach("boom", proc { raise ArgumentError, "mine" })
+    context.attach("nested", proc { context.eval("1") })
+
+    error =
+      assert_raises(ArgumentError) do
+        context.eval("try { boom() } catch (e) { nested(); throw e }")
+      end
+    assert_equal "mine", error.message
+  end
+
   def test_attached_exception_with_nul_message_does_not_deadlock_context
     require "open3"
     require "rbconfig"
@@ -1451,6 +1467,13 @@ class MiniRacerTest < Minitest::Test
 
     assert_equal "world", context.eval("hello()")
     assert_equal "bar", context.eval("foo")
+  end
+
+  def test_it_can_call_snapshot_function_as_first_use
+    snapshot = MiniRacer::Snapshot.new("function add(a, b) { return a + b; }")
+    context = MiniRacer::Context.new(snapshot: snapshot)
+
+    assert_equal 5, context.call("add", 2, 3)
   end
 
   def test_snapshot_size

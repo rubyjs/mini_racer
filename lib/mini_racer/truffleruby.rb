@@ -195,7 +195,7 @@ module MiniRacer
     def call_unsafe(function_name, *arguments)
       @entered = true
       if !@has_entered && @snapshot
-        src = encode(@snapshot.instance_variable_get(:source))
+        src = encode(@snapshot.instance_variable_get(:@source))
         begin
           eval_in_context(src)
         rescue Polyglot::ForeignException => e

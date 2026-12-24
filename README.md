@@ -222,6 +222,10 @@ Values are copied, so changing one side doesn't affect the other. On CRuby:
 | [function](#functions-and-symbols) | `MiniRacer::JavaScriptFunction`, a placeholder |
 | [`Symbol`](#functions-and-symbols) | its description as a `String` |
 
+A `Map` compares object keys by value in Ruby, but becomes a `Hash` that
+compares by identity if that would take too long or if several keys contain
+themselves.
+
 Convert other Ruby objects yourself first. Most raise an error, but a few, such
 as `BigDecimal`, `Set` and `Proc`, arrive as the string
 `"Undefined Conversion"`.
@@ -450,6 +454,8 @@ end.each(&:join)
 puts context.eval("counter")
 # => 10
 ```
+
+A Ruby callback can switch fibers (for example via `Enumerator#next`), and the same thread can keep using the context meanwhile. Other threads wait until the suspended call or its thread has ended, or Ruby has garbage collected its fiber. A context keeps its callbacks alive, and with them everything they refer to, which often includes the enumerator itself. So call `rewind` on an enumerator that you don't read to its end. If a nested call is still in progress when the callback it was made from returns, it ends and raises `MiniRacer::RuntimeError` when resumed. A signal handler that uses a context while its JavaScript is running gets a `MiniRacer::RuntimeError`.
 
 ### Snapshots
 

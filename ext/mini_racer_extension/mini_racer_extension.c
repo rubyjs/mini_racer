@@ -43,10 +43,13 @@ static inline void rb_thread_lock_native_thread(void)
 #define BIGINT_STACK_WORDS 64
 #define BIGINT_MAX_BYTES (16 * 1024 * 1024)
 #define SERIALIZE_MAX_DEPTH 512
+#define MAP_KEY_BUDGET_INIT 10000000u
+#define MAP_KEY_MAX_DEPTH 200
 
 // mostly RO: assigned once by platform_set_flag1 while holding |flags_mtx|,
 // from then on read-only and accessible without holding locks
 static int single_threaded;
+static size_t v8_stack_size_kib; // protected by |flags_mtx|
 
 // process that initialized V8's default platform, or 0; protected by the GVL
 static pid_t default_platform_pid;
@@ -106,7 +109,12 @@ static inline int barrier_wait(Barrier *b)
 
 typedef struct Context
 {
-    int depth;          // call depth, protected by |rr_mtx|
+    // Stack of active calls, innermost first; protected by |mtx|. It keeps other
+    // ruby threads out but allows reentrancy from the same ruby thread (think
+    // ruby->js->ruby->js calls); see context_owner.
+    struct Operation *calls;
+    int in_callback;     // innermost call waits for a ruby callback, protected by |mtx|
+    int ending;          // a thread is ending the innermost call, protected by |mtx|
     int dispatch_depth; // dispatch thread only
     bool warning_active; // dispatch thread only
     int initialized;
@@ -123,7 +131,6 @@ typedef struct Context
     // check for NULL; in single-threaded mode it lasts as long as the ruby object
     struct State *pst;
     VALUE procs;       // array of js -> ruby callbacks
-    VALUE exception;   // pending exception or Qnil
     Buf req, res;      // ruby->v8 request/response, mediated by |mtx| and |cv|
     Buf v8_req;        // stable v8-side copy of a request returned by v8_roundtrip
     int res_ready;     // protected by |mtx|; response may be filled before ready
@@ -131,12 +138,9 @@ typedef struct Context
     pthread_t single_threaded_thr;
     pid_t single_threaded_pid; // to detect forks; protected by the GVL
     int single_threaded_thr_started; // protected by |mtx|
-    // |rr_mtx| stands for "recursive ruby mutex"; it's used to exclude
-    // other ruby threads but allow reentrancy from the same ruby thread
-    // (think ruby->js->ruby->js calls)
-    pthread_mutex_t rr_mtx;
     pthread_mutex_t mtx;
     pthread_cond_t cv;
+    pthread_cond_t calls_cv; // for ruby threads that wait until |calls| has no owner
     struct {
         pthread_mutex_t mtx;
         pthread_cond_t cv;
@@ -220,12 +224,22 @@ static void ensure_engine_loaded(void)
 //
 // This needs no locks because the GVL protects it. Fork happens with the GVL held,
 // and so does everything that isn't an Operation, like Context.new. Operations
-// release the GVL, but start and end with it. They, and pauses, are on the C stack
-// of the ruby thread that's inside of them.
+// release the GVL, but start and end with it.
+//
+// Pauses are on the C stack of the ruby thread that's inside of them. Operations
+// can't be, because a suspended fiber can be garbage collected, and that doesn't
+// run ensure blocks. So each one belongs to a ruby object that only the C stack
+// refers to; see operation_free.
 typedef struct Operation
 {
     VALUE thread;
-    struct Operation *next;
+    pid_t pid;               // the process that started it
+    struct Operation *next;  // in |gate.operations|
+    // These are for calls. They're protected by |context->mtx|.
+    struct Context *_Atomic context; // NULL if it's not in |context->calls|
+    struct Operation *outer; // next one in |context->calls|
+    int abandoned;           // can't continue, because its fiber or thread is gone
+    int collected;           // its ruby object is gone, so whoever ends the call frees it
 } Operation;
 
 typedef struct Pause
@@ -280,12 +294,15 @@ static int gate_is_closed(VALUE thread, int ends_others)
     return !gate_inside_operation(thread);
 }
 
+static void context_wake_waiter(Context *c);
+
 // Can raise exceptions, but only before it added |op|.
 static void gate_enter(Operation *op, int ends_others)
 {
     op->thread = rb_thread_current();
     while (gate_is_closed(op->thread, ends_others))
         gate_wait();
+    op->pid = gate.pid;
     op->next = gate.operations;
     gate.operations = op;
 }
@@ -304,9 +321,79 @@ static void gate_leave(Operation *op)
     }
 }
 
-static VALUE gate_leave_ensure(VALUE arg)
+static void operation_mark(void *arg)
 {
-    gate_leave((Operation *)arg);
+    Operation *op = arg;
+
+    if (op->thread)
+        rb_gc_mark(op->thread);
+}
+
+static void operation_free(void *arg)
+{
+    Operation *op = arg;
+    Context *c;
+
+    if (!op)
+        return;
+    gate_leave(op);
+    c = atomic_load(&op->context);
+    if (c) {
+        if (op->pid != gate.pid)
+            return; // forked during the call, so |mtx| can be locked forever
+        pthread_mutex_lock(&c->mtx);
+        if (atomic_load(&op->context) == c) {
+            op->abandoned = op->collected = 1; // V8 still waits for the callback's result
+            context_wake_waiter(c);
+            pthread_mutex_unlock(&c->mtx);
+            return;
+        }
+        pthread_mutex_unlock(&c->mtx);
+    }
+    free(op);
+}
+
+static const rb_data_type_t operation_type = {
+    .wrap_struct_name = "mini_racer/operation",
+    .function = {
+        .dmark = operation_mark,
+        .dfree = operation_free,
+    },
+    .flags = RUBY_TYPED_FREE_IMMEDIATELY,
+};
+
+static Operation *operation_new(VALUE *holder)
+{
+    Operation *op;
+    VALUE obj;
+
+    obj = TypedData_Wrap_Struct(0, &operation_type, NULL);
+    *holder = obj;
+    op = calloc(1, sizeof(*op));
+    if (!op)
+        rb_memerror();
+    RTYPEDDATA_DATA(obj) = op;
+    return op;
+}
+
+// Also erases |*holder|. Ruby scans the C stack for references, so a pointer that's
+// left there can keep a later object at the same address alive, like the fiber
+// that another thread waits for.
+static void operation_finish(VALUE *holder)
+{
+    Operation *op;
+
+    if (NIL_P(*holder))
+        return;
+    op = RTYPEDDATA_DATA(*holder);
+    RTYPEDDATA_DATA(*holder) = NULL;
+    *holder = Qnil;
+    operation_free(op);
+}
+
+static VALUE operation_finish_ensure(VALUE arg)
+{
+    operation_finish((VALUE *)arg);
     return Qnil;
 }
 
@@ -378,8 +465,11 @@ static void *rendezvous_callback(void *arg);
 // note: must be stack-allocated or VALUEs won't be visible to ruby's GC
 typedef struct State
 {
-    VALUE   a, b;
-    uint8_t verbatim_keys:1;
+    VALUE    a, b;
+    uint32_t nan_keys;         // Map keys containing NaN so far
+    uint8_t  verbatim_keys:1;
+    uint8_t  has_cyclic_key:1; // Map already has a key containing itself
+    uint8_t  identity_keys:1;  // Map switched to compare_by_identity
 } State;
 
 // note: must be stack-allocated or VALUEs won't be visible to ruby's GC
@@ -387,35 +477,43 @@ typedef struct DesCtx
 {
     State   *tos;
     VALUE   refs; // object refs array
+    size_t  key_budget;
     uint8_t pending_refs; // V8 IDs for the next scalar value
     uint8_t transcode_latin1:1;
     char    err[64];
     State   stack[512];
 } DesCtx;
 
+enum {
+    RENDEZVOUS_CALL_ENDED = -1,
+    RENDEZVOUS_BUSY = -2,
+    RENDEZVOUS_FORKED = -3,
+};
+
 struct rendezvous_nogvl
 {
     Context *context;
     Buf *req, *res;
-    atomic_int active;
     atomic_int interrupted;
-    int started, finished, has_rr_mtx;
-    int jump_tag; // set if a callback ended with Thread#kill, throw, etc.
-    Operation op;
+    int started, finished, killed;
+    Operation *op;
+    VALUE op_holder;
+    VALUE exception; // pending callback exception for this call, or Qnil
 };
 
 struct rendezvous_des
 {
-    DesCtx *d;
     Buf *res;
+    int transcode_latin1;
 };
 
 static void DesCtx_init(DesCtx *c)
 {
     c->tos  = c->stack;
     c->refs = rb_ary_new();
+    c->key_budget = MAP_KEY_BUDGET_INIT;
     c->pending_refs = 0;
-    *c->tos = (State){Qundef, Qundef, /*verbatim_keys*/0};
+    *c->tos = (State){Qundef, Qundef, 0, /*verbatim_keys*/0, 0, 0};
     *c->err = '\0';
     c->transcode_latin1 = 1; // convert to utf8
 }
@@ -426,12 +524,168 @@ static void des_ref_next(void *arg)
     c->pending_refs++;
 }
 
+enum {
+    VISIT_NAN     = 1 << 0,
+    VISIT_CYCLE   = 1 << 1,
+    VISIT_TOO_BIG = 1 << 2,
+};
+
+typedef struct KeyFrame
+{
+    VALUE v;
+    const struct KeyFrame *up;
+} KeyFrame;
+
+struct visit_hash_arg
+{
+    DesCtx *d;
+    const KeyFrame *frame;
+    int depth;
+    int flags;
+};
+
+static int visit_key(DesCtx *d, VALUE v, const KeyFrame *up, int depth);
+
+static int visit_hash_pair(VALUE k, VALUE v, VALUE arg)
+{
+    struct visit_hash_arg *a = (struct visit_hash_arg *)arg;
+    int r;
+
+    r = visit_key(a->d, k, a->frame, a->depth);
+    a->flags |= r;
+    if (r & (VISIT_CYCLE | VISIT_TOO_BIG))
+        return ST_STOP;
+    r = visit_key(a->d, v, a->frame, a->depth);
+    a->flags |= r;
+    if (r & (VISIT_CYCLE | VISIT_TOO_BIG))
+        return ST_STOP;
+    return ST_CONTINUE;
+}
+
+// Walk |v| like Ruby's Hash key hashing, charging |d->key_budget|.
+static int visit_key(DesCtx *d, VALUE v, const KeyFrame *up, int depth)
+{
+    size_t cost = 1;
+    int type;
+
+    if (SPECIAL_CONST_P(v)) {
+        if (d->key_budget < 1)
+            return VISIT_TOO_BIG;
+        d->key_budget--;
+        return 0;
+    }
+    type = BUILTIN_TYPE(v);
+    if (type == T_STRING)
+        cost += (size_t)RSTRING_LEN(v) / 64;
+    else if (type == T_BIGNUM)
+        cost += rb_absint_size(v, NULL) / 64;
+    if (cost > d->key_budget)
+        return VISIT_TOO_BIG;
+    d->key_budget -= cost;
+
+    switch (type) {
+    case T_FLOAT:
+        return isnan(RFLOAT_VALUE(v)) ? VISIT_NAN : 0;
+    case T_ARRAY:
+        {
+            const KeyFrame *f;
+            KeyFrame frame;
+            long i, len;
+            int flags = 0;
+
+            for (f = up; f; f = f->up) {
+                if (f->v == v)
+                    return VISIT_CYCLE;
+            }
+            if (depth >= MAP_KEY_MAX_DEPTH)
+                return VISIT_TOO_BIG;
+            frame.v = v;
+            frame.up = up;
+            len = RARRAY_LEN(v);
+            for (i = 0; i < len; i++) {
+                VALUE elem = RARRAY_AREF(v, i);
+                if (SPECIAL_CONST_P(elem)) {
+                    if (d->key_budget < 1)
+                        return flags | VISIT_TOO_BIG;
+                    d->key_budget--;
+                } else {
+                    int r = visit_key(d, elem, &frame, depth + 1);
+                    flags |= r;
+                    if (r & (VISIT_CYCLE | VISIT_TOO_BIG))
+                        return flags;
+                }
+            }
+            return flags;
+        }
+    case T_HASH:
+        {
+            const KeyFrame *f;
+            KeyFrame frame;
+            struct visit_hash_arg a;
+
+            for (f = up; f; f = f->up) {
+                if (f->v == v)
+                    return VISIT_CYCLE;
+            }
+            if (depth >= MAP_KEY_MAX_DEPTH)
+                return VISIT_TOO_BIG;
+            frame.v = v;
+            frame.up = up;
+            a.d = d;
+            a.frame = &frame;
+            a.depth = depth + 1;
+            a.flags = 0;
+            rb_hash_foreach(v, visit_hash_pair, (VALUE)&a);
+            return a.flags;
+        }
+    default:
+        return 0;
+    }
+}
+
+static void prepare_map_key(DesCtx *c, VALUE map, VALUE key)
+{
+    size_t before, cost;
+    int flags, switch_id;
+
+    before = c->key_budget;
+    flags = visit_key(c, key, NULL, 0);
+    if (!flags)
+        return;
+    cost = before - c->key_budget;
+    switch_id = (flags & VISIT_TOO_BIG) != 0;
+    if (!switch_id && (flags & VISIT_CYCLE)) {
+        if (c->tos->has_cyclic_key)
+            switch_id = 1;
+        else
+            c->tos->has_cyclic_key = 1;
+    }
+    if (!switch_id && (flags & VISIT_NAN)) {
+        // Keys containing NaN collide in Hash and never match eql?, causing
+        // quadratic work; charge proportionally to NaN keys already present.
+        if (c->tos->nan_keys > 0) {
+            if (cost > 0 && c->tos->nan_keys > c->key_budget / cost)
+                switch_id = 1;
+            else
+                c->key_budget -= cost * c->tos->nan_keys;
+        }
+        if (!switch_id && c->tos->nan_keys < UINT32_MAX)
+            c->tos->nan_keys++;
+    }
+    if (switch_id) {
+        c->tos->identity_keys = 1;
+        rb_funcall(map, rb_intern("compare_by_identity"), 0);
+    }
+}
+
 static void put(DesCtx *c, VALUE v)
 {
     VALUE *a, *b;
 
     if (*c->err)
         return;
+    if (c->key_budget < SIZE_MAX)
+        c->key_budget++;
     while (c->pending_refs) {
         rb_ary_push(c->refs, v);
         c->pending_refs--;
@@ -446,8 +700,12 @@ static void put(DesCtx *c, VALUE v)
         if (*b == Qundef) {
             *b = v;
         } else {
-            if (!c->tos->verbatim_keys)
+            if (c->tos->verbatim_keys) {
+                if (!c->tos->identity_keys && !SPECIAL_CONST_P(*b))
+                    prepare_map_key(c, *a, *b);
+            } else {
                 *b = rb_obj_as_string(*b); // always a string, unlike calling to_s
+            }
             rb_hash_aset(*a, *b, v);
             *b = Qundef;
         }
@@ -470,7 +728,7 @@ static void push_frame(DesCtx *c, VALUE v)
         snprintf(c->err, sizeof(c->err), "stack overflow");
         return;
     }
-    *++c->tos = (State){v, Qundef, /*verbatim_keys*/0};
+    *++c->tos = (State){v, Qundef, 0, /*verbatim_keys*/0, 0, 0};
 }
 
 static void push(DesCtx *c, VALUE v)
@@ -1267,27 +1525,32 @@ static void *v8_thread_start(void *arg)
     return NULL;
 }
 
-static VALUE deserialize1(DesCtx *d, const uint8_t *p, size_t n)
+// Not inlined, because |d| is large and must be gone before the caller waits or
+// runs a callback; see clear_stack.
+static __attribute__((noinline))
+VALUE deserialize1(const uint8_t *p, size_t n, int transcode_latin1)
 {
     char err[64];
+    DesCtx d;
 
-    if (des(&err, p, n, d))
+    DesCtx_init(&d);
+    d.transcode_latin1 = transcode_latin1;
+    if (des(&err, p, n, &d))
         rb_raise(runtime_error, "%s", err);
-    if (*d->err)
-        rb_raise(runtime_error, "%s", d->err);
-    if (d->tos != d->stack) // should not happen
+    if (*d.err)
+        rb_raise(runtime_error, "%s", d.err);
+    if (d.tos != d.stack) // should not happen
         rb_raise(runtime_error, "parse stack not empty");
-    return d->tos->a;
+    return d.tos->a;
 }
 
 // Box even a captured nil, so nil itself can signal a failed conversion.
 static VALUE decode_error_value(VALUE bytes)
 {
-    DesCtx d;
     VALUE value;
 
-    DesCtx_init(&d);
-    value = deserialize1(&d, (const uint8_t *)RSTRING_PTR(bytes), RSTRING_LEN(bytes));
+    value = deserialize1((const uint8_t *)RSTRING_PTR(bytes), RSTRING_LEN(bytes),
+                         /*transcode_latin1*/1);
     RB_GC_GUARD(bytes);
     return rb_ary_new_from_args(1, value);
 }
@@ -1332,24 +1595,23 @@ static VALUE deserialize(VALUE arg)
     p = a->res->buf;
     n = a->res->len;
     if (n <= 1 + sizeof(size) || *p != 'v') // value marker
-        return deserialize1(a->d, p, n);
+        return deserialize1(p, n, a->transcode_latin1);
     memcpy(&size, p + 1, sizeof(size));
     p += 1 + sizeof(size);
     n -= 1 + sizeof(size);
     if (size > n)
         rb_raise(runtime_error, "input too short");
-    r = deserialize1(a->d, p, size);
+    r = deserialize1(p, size, a->transcode_latin1);
     add_error_value(r, p + size, n - size);
     return r;
 }
 
-// called with |rr_mtx| and GVL held; can raise exception
+// called with GVL held; can raise exception
 static VALUE rendezvous_callback_do(VALUE arg)
 {
     struct rendezvous_nogvl *a;
-    VALUE func, args;
+    VALUE func, args, r;
     Context *c;
-    DesCtx d;
     Buf *b;
     long id;
 
@@ -1358,8 +1620,8 @@ static VALUE rendezvous_callback_do(VALUE arg)
     c = a->context;
     assert(b->len > 0);
     assert(*b->buf == 'c');
-    DesCtx_init(&d);
-    args = deserialize1(&d, b->buf+1, b->len-1); // skip 'c' marker
+    args = deserialize1(b->buf+1, b->len-1, /*transcode_latin1*/1); // skip 'c' marker
+    buf_reset(b); // free wire buffer before calling ruby (a dropped fiber won't run ensure)
     func = rb_ary_pop(args); // callback id
     if (!RB_INTEGER_TYPE_P(func))
         rb_raise(runtime_error, "bad callback id");
@@ -1367,7 +1629,9 @@ static VALUE rendezvous_callback_do(VALUE arg)
     if (id < 0 || id >= RARRAY_LEN(c->procs))
         rb_raise(runtime_error, "bad callback id");
     func = rb_ary_entry(c->procs, id);
-    return rb_funcall2(func, rb_intern("call"), RARRAY_LENINT(args), RARRAY_PTR(args));
+    r = rb_funcall2(func, rb_intern("call"), RARRAY_LENINT(args), RARRAY_PTR(args));
+    RB_GC_GUARD(args); // a callback that's written in C can use its elements in place
+    return r;
 }
 
 struct callback_serialize_args
@@ -1391,20 +1655,21 @@ static VALUE callback_exception_to_s(VALUE exception)
     return message;
 }
 
-// called after rb_protect caught something
+static bool call_is_active(const struct rendezvous_nogvl *a)
+{
+    return atomic_load(&a->op->context) != NULL && a->op->pid == getpid();
+}
+
+// called after rb_protect caught something; jumps out on non-exceptions or inactive calls
 static VALUE callback_exception(struct rendezvous_nogvl *a, int state)
 {
     VALUE exception = rb_errinfo();
-    if (RB_TYPE_P(exception, T_OBJECT) &&
-        rb_obj_is_kind_of(exception, rb_eException)) {
-        rb_set_errinfo(Qnil);
-        return exception;
-    }
-    // JS must not go on after Thread#kill, throw, etc., like it can after an
-    // exception. rendezvous_no_des_body stops it and continues the jump. That
-    // needs errinfo as it is now, so don't touch it, or run ruby code, until then.
-    a->jump_tag = state;
-    return Qnil;
+
+    if (!call_is_active(a) ||
+        !(RB_TYPE_P(exception, T_OBJECT) && rb_obj_is_kind_of(exception, rb_eException)))
+        rb_jump_tag(state);
+    rb_set_errinfo(Qnil);
+    return exception;
 }
 
 static VALUE callback_internal_error(VALUE message)
@@ -1417,9 +1682,8 @@ static bool is_callback(const Buf *b)
     return b->len && (*b->buf == 'c' || *b->buf == 'w');
 }
 
-static VALUE log_warning(VALUE arg)
+static void log_warning(Buf *b)
 {
-    Buf *b = (Buf *)arg;
     VALUE m = rb_const_get(rb_cObject, rb_intern("MiniRacer"));
     VALUE message;
     int value;
@@ -1439,36 +1703,36 @@ static VALUE log_warning(VALUE arg)
     default:
         rb_raise(internal_error, "bad warning type");
     }
-    return rb_funcall(m, rb_intern("log_warning"), 1, message);
+    rb_funcall(m, rb_intern("log_warning"), 1, message);
 }
 
-// called with |rr_mtx| and GVL held; |mtx| is unlocked
+// called with GVL held; |mtx| is unlocked
 // callback data is in |a->res|, serialized result goes in |a->req|
 static void *rendezvous_callback(void *arg)
 {
     struct rendezvous_nogvl *a;
     struct callback_serialize_args args;
     const char *err;
-    Context *c;
     int exc;
     VALUE r;
     Ser s;
 
     a = arg;
-    c = a->context;
     if (*a->res->buf == 'w') {
-        // A warning is not a JS call. Just acknowledge it, or unwind on a jump.
-        VALUE saved = c->exception;
-        rb_protect(log_warning, (VALUE)a->res, &a->jump_tag);
-        c->exception = saved;
-        buf_putc(a->req, a->jump_tag ? 'e' : 'c');
+        // A warning is not a JS call. Just acknowledge it; jumps unwind directly.
+        log_warning(a->res);
+        buf_reset(a->res);
+        if (call_is_active(a))
+            buf_putc(a->req, 'c');
         return NULL;
     }
     r = rb_protect(rendezvous_callback_do, (VALUE)a, &exc);
     if (exc) {
-        c->exception = callback_exception(a, exc);
+        a->exception = callback_exception(a, exc);
         goto fail;
     }
+    if (!call_is_active(a))
+        return NULL;
     ser_init1(&s, 'c'); // callback reply
     args.ser = &s;
     args.value = r;
@@ -1477,40 +1741,46 @@ static void *rendezvous_callback(void *arg)
         // A Ruby conversion hook, Check_Type(), or stack overflow escaped
         // serialize().  Keep the V8 thread waiting for a reply and turn it
         // into a normal callback exception instead.
-        c->exception = callback_exception(a, exc);
         ser_reset(&s);
+        a->exception = callback_exception(a, exc);
         goto fail;
+    }
+    if (!call_is_active(a)) {
+        ser_reset(&s);
+        return NULL;
     }
     if (NUM2INT(r)) {
         VALUE exception = rb_protect(callback_internal_error,
                                      (VALUE)s.err, &exc);
-        if (exc) {
-            c->exception = callback_exception(a, exc);
-        } else {
-            c->exception = exception;
-        }
         ser_reset(&s);
+        if (exc) {
+            a->exception = callback_exception(a, exc);
+            goto fail;
+        }
+        if (!call_is_active(a))
+            return NULL;
+        a->exception = exception;
         goto fail;
     }
 out:
     buf_move(&s.b, a->req);
     return NULL;
 fail:
-    ser_init0(&s);   // ruby exception pending
-    w_byte(&s, 'e'); // send ruby error message to v8 thread
     r = Qnil;
-    if (!NIL_P(c->exception)) {
-        VALUE original_exception = c->exception;
-        r = rb_protect(callback_exception_to_s, c->exception, &exc);
+    if (!NIL_P(a->exception)) {
+        r = rb_protect(callback_exception_to_s, a->exception, &exc);
         if (exc) {
             callback_exception(a, exc);
             r = Qnil;
         }
-        // to_s can re-enter the context and consume c->exception. Keep the
-        // original callback exception for the eventual Ruby-side re-raise.
-        c->exception = original_exception;
+        if (!call_is_active(a))
+            rb_exc_raise(a->exception);
     }
-    if (NIL_P(r)) {
+    ser_init0(&s);   // ruby exception pending
+    w_byte(&s, 'e'); // send ruby error message to v8 thread
+    // V8 strings max out just under 2^29 characters, and >= 2 GiB truncates
+    // to a negative int in V8 and aborts; fall back before copying.
+    if (NIL_P(r) || RSTRING_LEN(r) > ((1L << 29) - 24)) {
         err = "Ruby exception";
         w(&s, err, strlen(err));
     } else {
@@ -1548,17 +1818,21 @@ static int single_threaded_recover_after_fork(Context *c)
     pid = getpid();
     if (c->single_threaded_pid == pid)
         return 0;
-    if (!c->single_threaded_thr_started)
+    if (!c->single_threaded_pid)
         goto out;
-    if (c->depth || c->req.len || c->res.len)
+    if (c->calls || c->req.len || c->res.len)
         return EBUSY;
 
+    if ((r = pthread_mutex_init(&c->mtx, NULL)))
+        return r;
     if ((r = pthread_condattr_init(&cattr)))
         return r;
 #ifndef __APPLE__
     pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
 #endif
     r = pthread_cond_init(&c->cv, &cattr);
+    if (!r)
+        r = pthread_cond_init(&c->calls_cv, &cattr);
     pthread_condattr_destroy(&cattr);
     if (r)
         return r;
@@ -1592,61 +1866,248 @@ static const char *context_fork_error(Context *c)
     return r ? strerror(r) : NULL;
 }
 
-// called with |mtx| held
-static int single_threaded_runner_start(Context *c)
+static size_t v8_thread_stack_size(void)
+{
+    enum {
+        MIN_STACK_KIB = 2048, // 2 MiB
+        DEFAULT_V8_KIB = 984,
+        HEADROOM_KIB = MIN_STACK_KIB - DEFAULT_V8_KIB,
+        ALIGN_KIB = 64, // macOS rejects stack sizes that aren't page multiples
+    };
+    size_t kib;
+
+    pthread_mutex_lock(&flags_mtx);
+    kib = v8_stack_size_kib;
+    pthread_mutex_unlock(&flags_mtx);
+    if (kib <= DEFAULT_V8_KIB)
+        return (size_t)MIN_STACK_KIB << 10;
+    if (kib > (SIZE_MAX >> 10) - HEADROOM_KIB - (ALIGN_KIB - 1))
+        return (SIZE_MAX >> 16) << 16;
+    kib += HEADROOM_KIB;
+    kib = (kib + ALIGN_KIB - 1) & ~(size_t)(ALIGN_KIB - 1);
+    return kib << 10;
+}
+
+static int v8_thread_create(pthread_t *thr, void *(*start)(void *), void *arg,
+                            int detached, const char **cause)
 {
     pthread_attr_t attr;
     int r;
 
-    if (c->single_threaded_thr_started)
-        return 0;
+    if (cause)
+        *cause = "pthread_attr_init";
     if ((r = pthread_attr_init(&attr)))
         return r;
-    // V8 uses almost 1 MiB, more than the default on macOS and with musl
-    pthread_attr_setstacksize(&attr, 2<<20); // 2 MiB
-    r = pthread_create(&c->single_threaded_thr, &attr, single_threaded_runner, c);
+    // V8 uses almost 1 MiB by default (more than macOS and musl defaults),
+    // or more when --stack-size is raised.
+    if (cause)
+        *cause = "pthread_attr_setstacksize";
+    if ((r = pthread_attr_setstacksize(&attr, v8_thread_stack_size()))) {
+        pthread_attr_destroy(&attr);
+        return r;
+    }
+    if (detached)
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (cause)
+        *cause = "pthread_create";
+    r = pthread_create(thr, &attr, start, arg);
     pthread_attr_destroy(&attr);
+    return r;
+}
+
+// called with |mtx| held
+static int single_threaded_runner_start(Context *c)
+{
+    int r;
+
+    if (c->single_threaded_thr_started)
+        return 0;
+    r = v8_thread_create(&c->single_threaded_thr, single_threaded_runner, c, 0, NULL);
     if (!r)
         c->single_threaded_thr_started = 1;
     return r;
 }
 
-static void rendezvous_release(struct rendezvous_nogvl *a)
+// The innermost call that can still continue. Its thread is the only one that can
+// use |c|. Called with |c->mtx| held.
+static Operation *context_owner(Context *c)
 {
-    Context *c;
+    Operation *op;
 
-    atomic_store(&a->active, 0);
-    if (!a->has_rr_mtx)
+    for (op = c->calls; op; op = op->outer) {
+        if (!op->abandoned)
+            return op;
+    }
+    return NULL;
+}
+
+// called with |c->mtx| held
+static void context_wake_waiter(Context *c)
+{
+    if (!c->ending && !context_owner(c))
+        pthread_cond_signal(&c->calls_cv);
+}
+
+// The call has ended, and its context doesn't refer to it anymore.
+// Called with |op->context->mtx| held.
+static void operation_detach(Operation *op)
+{
+    int collected = op->collected;
+
+    op->outer = NULL;
+    // Now operation_free doesn't need the lock, so |op| can be gone after this.
+    atomic_store(&op->context, NULL);
+    if (collected)
+        free(op);
+}
+
+// called with |c->mtx| held
+static void context_pop_call(Context *c)
+{
+    Operation *op = c->calls;
+
+    assert(op != NULL);
+    c->calls = op->outer;
+    operation_detach(op);
+    c->in_callback = c->calls != NULL;
+    context_wake_waiter(c);
+}
+
+// End the innermost V8 call and pop it. Called with |c->mtx| held.
+static void context_end_call(Context *c)
+{
+    // Reply to any pending JS->Ruby callback with an 'e' marker plus message
+    // so V8 throws, unwinds, and reaches its normal termination cleanup.
+    static const uint8_t terminated[] = "eterminated";
+
+    c->ending = 1;
+    if (!atomic_load(&c->quit)) {
+        if (c->pst)
+            engine_api.v8_terminate_interrupt(c->pst);
+        if (c->in_callback) {
+            buf_reset(&c->req);
+            buf_put(&c->req, terminated, sizeof(terminated) - 1);
+        }
+        pthread_cond_broadcast(&c->cv);
+        while (!atomic_load(&c->quit)) {
+            while (!c->res_ready && !atomic_load(&c->quit))
+                pthread_cond_wait(&c->cv, &c->mtx);
+            if (!c->res_ready)
+                break;
+            if (c->res.len && !is_callback(&c->res))
+                break;
+            buf_reset(&c->res);
+            c->res_ready = 0;
+            buf_reset(&c->req);
+            buf_put(&c->req, terminated, sizeof(terminated) - 1);
+            pthread_cond_signal(&c->cv);
+        }
+        // Leave |v8_req| alone. If another thread disposed the context, v8 can still
+        // be reading it, and has to stay terminated so that the v8 thread exits.
+        buf_reset(&c->req);
+        buf_reset(&c->res);
+        c->res_ready = 0;
+        if (!atomic_load(&c->quit) && c->pst)
+            engine_api.v8_cancel_interrupt_termination(c->pst);
+        pthread_cond_broadcast(&c->cv);
+    }
+    c->ending = 0;
+    context_pop_call(c);
+}
+
+// Only the thread that started a fiber can resume it. So when that thread has ended,
+// its calls can't continue, even if something still refers to the fiber.
+// Called with GVL held.
+static void context_check_owner(Context *c)
+{
+    Operation *op;
+    VALUE thread;
+
+    pthread_mutex_lock(&c->mtx);
+    op = context_owner(c);
+    thread = op ? op->thread : Qnil;
+    pthread_mutex_unlock(&c->mtx);
+    if (NIL_P(thread) || RTEST(rb_funcall(thread, rb_intern("alive?"), 0)))
         return;
-    c = a->context;
-    c->depth--;
-    a->has_rr_mtx = 0;
-    pthread_mutex_unlock(&c->rr_mtx);
+    pthread_mutex_lock(&c->mtx);
+    for (op = c->calls; op; op = op->outer) {
+        if (op->thread == thread)
+            op->abandoned = 1;
+    }
+    context_wake_waiter(c);
+    pthread_mutex_unlock(&c->mtx);
+    RB_GC_GUARD(thread);
+}
+
+// Called with |c->mtx| held. Returns EINTR after a while if it has to wait, so that
+// the caller can call context_check_owner.
+static int context_begin_call(Context *c, struct rendezvous_nogvl *a)
+{
+    struct timespec deadline;
+    Operation *owner;
+    int r = 0;
+
+    deadline = deadline_ms(100);
+    for (;;) {
+        if (atomic_load(&c->quit))
+            return ECANCELED;
+        if (atomic_load(&a->interrupted))
+            return EINTR;
+        owner = context_owner(c);
+        if (owner ? owner->thread != a->op->thread : c->ending) {
+            if (r == ETIMEDOUT)
+                return EINTR;
+            r = pthread_cond_timedwait(&c->calls_cv, &c->mtx, &deadline);
+            continue;
+        }
+        if (owner == c->calls)
+            break;
+        context_end_call(c); // it's abandoned
+    }
+    if (owner && !c->in_callback)
+        return RENDEZVOUS_BUSY;
+    a->op->outer = c->calls;
+    c->calls = a->op;
+    atomic_store(&a->op->context, c);
+    c->in_callback = 0;
+    return 0;
 }
 
 static inline void *rendezvous_nogvl(void *arg)
 {
-    struct rendezvous_nogvl *a;
-    Context *c;
+    struct rendezvous_nogvl *a = arg;
+    Context *c = a->context;
     int r;
 
-    a = arg;
-    c = a->context;
+next:
+    pthread_mutex_lock(&c->mtx);
     if (!a->started) {
-        pthread_mutex_lock(&c->rr_mtx);
-        a->has_rr_mtx = 1;
-        c->depth++;
+        if ((r = context_begin_call(c, a))) {
+            pthread_mutex_unlock(&c->mtx);
+            if (r != EINTR) {
+                buf_reset(a->req);
+                a->finished = 1;
+            }
+            return (void *)(intptr_t)r;
+        }
         a->started = 1;
+    } else if (atomic_load(&a->op->context) != c) {
+        // Resumed after a trap yielded out of this call and an outer callback ended it.
+        pthread_mutex_unlock(&c->mtx);
+        buf_reset(a->req);
+        a->finished = 1;
+        return (void *)(intptr_t)RENDEZVOUS_CALL_ENDED;
+    } else {
+        while (c->calls != a->op)
+            context_end_call(c);
+        c->in_callback = 0;
     }
 
-next:
-    atomic_store(&a->active, 1);
-    pthread_mutex_lock(&c->mtx);
     if (atomic_load(&c->quit)) {
         buf_reset(a->req);
+        context_pop_call(c);
         pthread_mutex_unlock(&c->mtx);
         a->finished = 1;
-        rendezvous_release(a);
         return (void *)(intptr_t)ECANCELED;
     }
     if (a->req->len) {
@@ -1657,9 +2118,9 @@ next:
             r = single_threaded_runner_start(c);
             if (r) {
                 buf_move(&c->req, a->req);
+                context_pop_call(c);
                 pthread_mutex_unlock(&c->mtx);
                 a->finished = 1;
-                rendezvous_release(a);
                 return (void *)(intptr_t)r;
             }
         }
@@ -1668,121 +2129,110 @@ next:
     while (!c->res_ready && !atomic_load(&a->interrupted) && !atomic_load(&c->quit))
         pthread_cond_wait(&c->cv, &c->mtx);
     if (!c->res_ready && atomic_load(&a->interrupted)) {
-        atomic_store(&a->active, 0);
         pthread_mutex_unlock(&c->mtx);
         return (void *)(intptr_t)EINTR;
     }
     if (atomic_load(&c->quit)) { // the response can be from interrupted JS
         buf_reset(a->req);
+        context_pop_call(c);
         pthread_mutex_unlock(&c->mtx);
         a->finished = 1;
-        rendezvous_release(a);
         return (void *)(intptr_t)ECANCELED;
     }
     buf_move(&c->res, a->res);
     c->res_ready = 0;
     pthread_cond_broadcast(&c->cv);
-    pthread_mutex_unlock(&c->mtx);
-    atomic_store(&a->active, 0);
     if (is_callback(a->res)) {
+        c->in_callback = 1;
+        pthread_mutex_unlock(&c->mtx);
         rb_thread_call_with_gvl(rendezvous_callback, a);
         buf_reset(a->res);
-        if (a->jump_tag)
-            return (void *)(intptr_t)EINTR;
-        if (atomic_load(&c->quit)) {
+        if (a->op->pid != getpid()) {
             buf_reset(a->req);
             a->finished = 1;
-            rendezvous_release(a);
-            return (void *)(intptr_t)ECANCELED;
+            return (void *)(intptr_t)RENDEZVOUS_FORKED;
+        }
+        if (atomic_load(&a->op->context) != c) {
+            buf_reset(a->req);
+            a->finished = 1;
+            return (void *)(intptr_t)RENDEZVOUS_CALL_ENDED;
         }
         goto next;
     }
+    context_pop_call(c);
+    pthread_mutex_unlock(&c->mtx);
     a->finished = 1;
-    rendezvous_release(a);
     return NULL;
 }
 
 static void rendezvous_ubf(void *arg)
 {
-    struct rendezvous_nogvl *a;
-    Context *c;
+    struct rendezvous_nogvl *a = arg;
+    Context *c = a->context;
 
-    a = arg;
-    if (!atomic_load(&a->active))
-        return;
-    c = a->context;
     // without the lock, the wakeup gets lost if the thread is about to wait
     pthread_mutex_lock(&c->mtx);
     atomic_store(&a->interrupted, 1);
     pthread_cond_broadcast(&c->cv);
+    // Wake all of them, because context_wake_waiter can have picked this thread.
+    pthread_cond_broadcast(&c->calls_cv);
     pthread_mutex_unlock(&c->mtx);
 }
 
 static void *rendezvous_cancel_nogvl(void *arg)
 {
-    // Reply to any pending JS->Ruby callback with an 'e' marker plus message
-    // so V8 throws, unwinds, and reaches its normal termination cleanup.
-    static const uint8_t terminated[] = "eterminated";
-    struct rendezvous_nogvl *a;
-    Context *c;
+    struct rendezvous_nogvl *a = arg;
+    Context *c = a->context;
 
-    a = arg;
-    c = a->context;
-    atomic_store(&a->active, 0);
+    if (!call_is_active(a))
+        return NULL; // a signal handler forked
     pthread_mutex_lock(&c->mtx);
-    if (c->pst)
-        engine_api.v8_terminate_interrupt(c->pst);
-    if (a->req->len) // v8 still waits for the callback that set |jump_tag|
-        buf_move(a->req, &c->req);
-    pthread_cond_broadcast(&c->cv);
-    while (!atomic_load(&c->quit)) {
-        while (!c->res_ready && !atomic_load(&c->quit))
-            pthread_cond_wait(&c->cv, &c->mtx);
-        if (!c->res_ready)
-            break;
-        if (c->res.len && !is_callback(&c->res))
-            break;
-        buf_reset(&c->res);
-        c->res_ready = 0;
-        buf_reset(&c->req);
-        buf_put(&c->req, terminated, sizeof(terminated) - 1);
-        pthread_cond_signal(&c->cv);
-    }
-    // Leave |v8_req| alone. If another thread disposed the context, v8 can still
-    // be reading it, and has to stay terminated so that the v8 thread exits.
-    buf_reset(&c->req);
-    buf_reset(&c->res);
-    c->res_ready = 0;
-    if (!atomic_load(&c->quit))
-        engine_api.v8_cancel_interrupt_termination(c->pst);
-    pthread_cond_broadcast(&c->cv);
+    while (atomic_load(&a->op->context) == c)
+        context_end_call(c);
     pthread_mutex_unlock(&c->mtx);
-    a->finished = 1;
-    rendezvous_release(a);
+    buf_reset(a->req);
     return NULL;
 }
 
-static VALUE rendezvous_no_des_body(VALUE arg)
+static VALUE rendezvous_no_des_body1(VALUE arg)
 {
-    struct rendezvous_nogvl *a;
+    struct rendezvous_nogvl *a = (void *)arg;
+    const char *err;
     void *r;
 
-    a = (void *)arg;
-    gate_enter(&a->op, /*ends_others*/0);
+    a->op = operation_new(&a->op_holder);
+    gate_enter(a->op, /*ends_others*/0);
+    if ((err = context_fork_error(a->context)))
+        rb_raise(fork_error, "%s", err);
     for (;;) {
         // Let the UBF wake this wait without deciding why Ruby interrupted it.
         // Back under the GVL, rb_thread_check_ints() runs signal traps and
         // raises real asynchronous exceptions (Timeout, Thread#raise, kill).
         atomic_store(&a->interrupted, 0);
-        atomic_store(&a->active, 1);
         r = rb_nogvl(rendezvous_nogvl, a, rendezvous_ubf, a, RB_NOGVL_INTR_FAIL);
-        atomic_store(&a->active, 0);
-        if (a->jump_tag)
-            rb_jump_tag(a->jump_tag); // rendezvous_no_des_ensure stops v8
         if (a->finished || (r && (int)(intptr_t)r != EINTR))
             return LONG2NUM((long)(intptr_t)r);
         rb_thread_check_ints();
+        if (a->op->pid != getpid())
+            return LONG2NUM(RENDEZVOUS_FORKED);
+        if (!a->started)
+            context_check_owner(a->context);
     }
+}
+
+static VALUE rendezvous_no_des_body(VALUE arg)
+{
+    struct rendezvous_nogvl *a = (void *)arg;
+    VALUE rv;
+    int state;
+
+    rv = rb_protect(rendezvous_no_des_body1, arg, &state);
+    if (state) {
+        buf_reset(a->res);
+        a->killed = rb_errinfo() == INT2FIX(state);
+        rb_jump_tag(state);
+    }
+    return rv;
 }
 
 static VALUE rendezvous_cancel(VALUE arg)
@@ -1791,28 +2241,41 @@ static VALUE rendezvous_cancel(VALUE arg)
     return Qnil;
 }
 
+static VALUE jump(VALUE state)
+{
+    rb_jump_tag((int)state);
+    return Qnil;
+}
+
 static VALUE rendezvous_no_des_ensure(VALUE arg)
 {
-    struct rendezvous_nogvl *a;
-    int state, jump_tag;
+    struct rendezvous_nogvl *a = (void *)arg;
+    int state, jump_tag = 0;
 
-    a = (void *)arg;
-    jump_tag = 0;
     // rb_nogvl raises pending interrupts before it calls the function. Retry
-    // until it did, or |rr_mtx| stays locked, and then continue the last one.
-    while (a->started && !a->finished) {
+    // until it did, or our call stays on |c->calls|, and then continue the last one.
+    while (a->started && call_is_active(a)) {
         rb_protect(rendezvous_cancel, arg, &state);
-        if (state)
-            jump_tag = state;
+        if (!state)
+            continue;
+        if (a->killed) {
+            rb_set_errinfo(Qnil); // nothing left that it could interrupt; rb_ensure goes on with the kill
+        } else if (rb_errinfo() == INT2FIX(state)) {
+            a->killed = 1;
+            // only rb_ensure can restore a kill, so let it finish the cleanup
+            rb_ensure(jump, (VALUE)state, rendezvous_no_des_ensure, arg);
+        } else {
+            jump_tag = state; // the last one wins, like in a ruby ensure block
+        }
     }
-    gate_leave(&a->op);
+    operation_finish(&a->op_holder);
     buf_reset(a->req);
     if (jump_tag)
         rb_jump_tag(jump_tag);
     return Qnil;
 }
 
-static void rendezvous_no_des(Context *c, Buf *req, Buf *res)
+static VALUE rendezvous_no_des(Context *c, Buf *req, Buf *res)
 {
     const char *err;
     int r;
@@ -1827,46 +2290,55 @@ static void rendezvous_no_des(Context *c, Buf *req, Buf *res)
         buf_reset(req);
         rb_raise(context_disposed_error, "disposed context");
     }
-    if ((err = context_fork_error(c))) {
-        buf_reset(req);
-        rb_raise(fork_error, "%s", err);
-    }
+    buf_init(res);
     a.context = c;
     a.req = req;
     a.res = res;
-    atomic_init(&a.active, 0);
     atomic_init(&a.interrupted, 0);
     a.started = 0;
     a.finished = 0;
-    a.has_rr_mtx = 0;
-    a.jump_tag = 0;
+    a.killed = 0;
+    a.op = NULL;
+    a.op_holder = Qnil;
+    a.exception = Qnil;
     rv = rb_ensure(rendezvous_no_des_body, (VALUE)&a,
                    rendezvous_no_des_ensure, (VALUE)&a);
+    RB_GC_GUARD(a.op_holder);
     r = NUM2INT(rv);
     if (r == ECANCELED)
         rb_raise(context_disposed_error, "disposed context");
+    if (r == RENDEZVOUS_BUSY)
+        rb_raise(runtime_error, "context is busy running JavaScript");
+    if (r == RENDEZVOUS_CALL_ENDED)
+        rb_raise(runtime_error, "call ended because the callback it was made from returned first");
+    if (r == RENDEZVOUS_FORKED) {
+        err = context_fork_error(c);
+        rb_raise(fork_error, "%s",
+                 err ? err : "the context was in use when the process forked");
+    }
     if (r)
         rb_raise(runtime_error, "single-threaded runner: %s", strerror(r));
+    return a.exception;
 }
 
 // send request to & receive reply from v8 thread; takes ownership of |req|
 // can raise exceptions and longjmp away but won't leak |req|
-static VALUE rendezvous1(Context *c, Buf *req, DesCtx *d)
+static VALUE rendezvous1(Context *c, Buf *req, int transcode_latin1)
 {
     VALUE r;
-    Buf res;
+    Buf res = {0}; // clears what functions left here since clear_stack
     int exc;
 
-    rendezvous_no_des(c, req, &res); // takes ownership of |req|
-    r = c->exception;
-    c->exception = Qnil;
+    r = rendezvous_no_des(c, req, &res); // takes ownership of |req|
     // if js land didn't handle exception from ruby callback, re-raise it now
     if (res.len == 1 && *res.buf == 'e') {
+        buf_reset(&res);
         if (NIL_P(r))
             rb_raise(context_disposed_error, "disposed context");
         rb_exc_raise(r);
     }
-    r = rb_protect(deserialize, (VALUE)&(struct rendezvous_des){d, &res}, &exc);
+    r = rb_protect(deserialize,
+                   (VALUE)&(struct rendezvous_des){&res, transcode_latin1}, &exc);
     buf_reset(&res);
     // Thread#kill and throw are not exception objects. Propagate the original
     // Ruby jump after releasing the wire buffer, including for ordinary raises.
@@ -1877,10 +2349,13 @@ static VALUE rendezvous1(Context *c, Buf *req, DesCtx *d)
 
 static VALUE rendezvous(Context *c, Buf *req)
 {
-    DesCtx d;
+    return rendezvous1(c, req, /*transcode_latin1*/1);
+}
 
-    DesCtx_init(&d);
-    return rendezvous1(c, req, &d);
+static void check_response_type(VALUE v, int type)
+{
+    if (!RB_TYPE_P(v, type))
+        rb_raise(internal_error, "unexpected response");
 }
 
 static void raise_exception_with_message(VALUE klass, VALUE e, VALUE source_maps)
@@ -1957,7 +2432,6 @@ static void handle_exception(VALUE self, VALUE e)
 
 static VALUE context_alloc(VALUE klass)
 {
-    pthread_mutexattr_t mattr;
     pthread_condattr_t cattr;
     const char *cause;
     VALUE procs, self;
@@ -1977,7 +2451,6 @@ static VALUE context_alloc(VALUE klass)
     if (!c)
         rb_memerror();
     procs = rb_ary_new();
-    c->exception = Qnil;
     c->procs = procs;
     buf_init(&c->snapshot);
     buf_init(&c->req);
@@ -1989,25 +2462,20 @@ static VALUE context_alloc(VALUE klass)
 #ifndef __APPLE__
     pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
 #endif
-    cause = "pthread_mutexattr_init";
-    if ((r = pthread_mutexattr_init(&mattr)))
-        goto fail1;
-    pthread_mutexattr_settype(&mattr, PTHREAD_MUTEX_RECURSIVE);
     cause = "pthread_mutex_init";
-    r = pthread_mutex_init(&c->rr_mtx, &mattr);
-    pthread_mutexattr_destroy(&mattr);
-    if (r)
+    if ((r = pthread_mutex_init(&c->mtx, NULL)))
         goto fail1;
-    if (pthread_mutex_init(&c->mtx, NULL))
-        goto fail2;
     cause = "pthread_cond_init";
     if ((r = pthread_cond_init(&c->cv, &cattr)))
+        goto fail2;
+    cause = "pthread_cond_init";
+    if ((r = pthread_cond_init(&c->calls_cv, &cattr)))
         goto fail3;
     cause = "pthread_mutex_init";
     if ((r = pthread_mutex_init(&c->wd.mtx, NULL)))
         goto fail4;
     cause = "pthread_cond_init";
-    if (pthread_cond_init(&c->wd.cv, &cattr))
+    if ((r = pthread_cond_init(&c->wd.cv, &cattr)))
         goto fail5;
     cause = "barrier_init";
     if ((r = barrier_init(&c->early_init, 2)))
@@ -2026,17 +2494,32 @@ fail6:
 fail5:
     pthread_mutex_destroy(&c->wd.mtx);
 fail4:
-    pthread_cond_destroy(&c->cv);
+    pthread_cond_destroy(&c->calls_cv);
 fail3:
-    pthread_mutex_destroy(&c->mtx);
+    pthread_cond_destroy(&c->cv);
 fail2:
-    pthread_mutex_destroy(&c->rr_mtx);
+    pthread_mutex_destroy(&c->mtx);
 fail1:
     pthread_condattr_destroy(&cattr);
 fail0:
     free(c);
     rb_raise(runtime_error, "%s: %s", cause, strerror(r));
     return Qnil; // pacify compiler
+}
+
+// Called with |c->mtx| held when |c| is being freed.
+static void context_clear_calls(Context *c)
+{
+    Operation *op, *outer;
+
+    if (c->calls && c->pst)
+        engine_api.v8_terminate_execution(c->pst);
+    for (op = c->calls; op; op = outer) {
+        outer = op->outer;
+        operation_detach(op);
+    }
+    c->calls = NULL;
+    c->in_callback = 0;
 }
 
 static void *context_free_do(void *arg)
@@ -2052,12 +2535,15 @@ static void *context_free_do(void *arg)
         context_abandon(c);
         return NULL;
     }
+    pthread_mutex_lock(&c->mtx);
+    context_clear_calls(c);
     if (c->single_threaded_thr_started) {
-        pthread_mutex_lock(&c->mtx);
         atomic_store(&c->quit, 2);
-        pthread_cond_signal(&c->cv);
+        pthread_cond_broadcast(&c->cv);
         pthread_mutex_unlock(&c->mtx);
         pthread_join(c->single_threaded_thr, NULL);
+    } else {
+        pthread_mutex_unlock(&c->mtx);
     }
     if (c->pst)
         engine_api.v8_single_threaded_dispose(c->pst);
@@ -2085,8 +2571,9 @@ static void context_free(void *arg)
         context_free_do(c);
     } else {
         pthread_mutex_lock(&c->mtx);
-        c->quit = 2; // 2 = v8 thread frees
-        pthread_cond_signal(&c->cv);
+        context_clear_calls(c);
+        atomic_store(&c->quit, 2); // 2 = v8 thread frees
+        pthread_cond_broadcast(&c->cv);
         pthread_mutex_unlock(&c->mtx);
     }
 }
@@ -2106,6 +2593,7 @@ static void context_destroy(Context *c)
     pthread_mutex_unlock(&c->mtx);
     pthread_mutex_destroy(&c->mtx);
     pthread_cond_destroy(&c->cv);
+    pthread_cond_destroy(&c->calls_cv);
     barrier_destroy(&c->early_init);
     barrier_destroy(&c->late_init);
     pthread_mutex_destroy(&c->wd.mtx);
@@ -2123,7 +2611,6 @@ static void context_mark(void *arg)
 
     c = arg;
     rb_gc_mark(c->procs);
-    rb_gc_mark(c->exception);
 }
 
 static size_t context_size(const void *arg)
@@ -2132,10 +2619,28 @@ static size_t context_size(const void *arg)
     return sizeof(*c);
 }
 
-static VALUE context_attach(VALUE self, VALUE name, VALUE proc)
+// Ruby scans the C stack for references, even the parts that functions reserve but
+// don't write to. A pointer that an earlier call left there can keep the fiber alive
+// that this thread is going to wait for, and then it never stops waiting.
+//
+// So the methods that can wait for another thread's call do this first, and then call
+// a function that isn't inlined. That's a tail call, so its stack frame takes the place
+// of |buf|. The compiler doesn't do that if it sees that the result is a constant, or
+// without optimization, or with -fsanitize=address.
+static inline __attribute__((always_inline)) void clear_stack(void)
+{
+    volatile uintptr_t buf[513]; // odd, or the compiler leaves a gap above it
+    size_t i;
+
+    for (i = 0; i < countof(buf); i++)
+        buf[i] = 0;
+}
+
+static __attribute__((noinline))
+VALUE context_attach1(VALUE self, VALUE name, VALUE proc)
 {
     Context *c;
-    VALUE e;
+    VALUE e, r = Qnil;
     Ser s;
     long id;
 
@@ -2155,29 +2660,42 @@ static VALUE context_attach(VALUE self, VALUE name, VALUE proc)
     // response is an exception or undefined
     e = rendezvous(c, &s.b);
     handle_exception(self, e);
-    return Qnil;
+    return RB_GC_GUARD(r); // not a constant; see clear_stack
 }
+
+static VALUE context_attach(VALUE self, VALUE name, VALUE proc)
+{
+    clear_stack();
+    return context_attach1(self, name, proc);
+}
+
+struct context_dispose_arg
+{
+    Context *c;
+    Operation *op;
+};
 
 static void *context_dispose_do(void *arg)
 {
-    Context *c;
-    int busy;
+    struct context_dispose_arg *a = arg;
+    Context *c = a->c;
+    Operation *owner;
 
-    c = arg;
-    // |rr_mtx| is recursive. If we get it while |depth| > 0, then we're inside a
-    // callback of this context, and v8 can't stop before that callback returns.
-    if (!pthread_mutex_trylock(&c->rr_mtx)) {
-        busy = c->depth > 0;
-        pthread_mutex_unlock(&c->rr_mtx);
-        if (busy)
-            return (void *)(intptr_t)EBUSY;
-    }
+    if (a->op->pid != getpid())
+        return (void *)(intptr_t)EBUSY; // a signal handler forked
     pthread_mutex_lock(&c->mtx);
+    // If this thread owns an active call, V8 can't stop before that callback returns.
+    owner = context_owner(c);
+    if (owner && owner->thread == a->op->thread) {
+        pthread_mutex_unlock(&c->mtx);
+        return (void *)(intptr_t)EBUSY;
+    }
     if (!atomic_load(&c->quit)) { // else another thread got here first
         atomic_store(&c->quit, 1);
         if (c->pst)
             engine_api.v8_terminate_execution(c->pst);
         pthread_cond_broadcast(&c->cv); // both sides can be waiting
+        pthread_cond_broadcast(&c->calls_cv);
         if (c->single_threaded_thr_started) {
             pthread_mutex_unlock(&c->mtx);
             pthread_join(c->single_threaded_thr, NULL);
@@ -2195,30 +2713,39 @@ static void *context_dispose_do(void *arg)
 
 static VALUE context_dispose_body(VALUE arg)
 {
+    struct context_dispose_arg *a = (void *)arg;
+    const char *err;
     void *p;
 
+    gate_enter(a->op, /*ends_others*/1);
+    if (default_platform_inherited()) {
+        atomic_store(&a->c->quit, 1);
+        return INT2FIX(0);
+    }
+    if ((err = context_fork_error(a->c)))
+        rb_raise(fork_error, "%s", err);
     // no unblock function: it already stops v8, so it doesn't wait for long
-    p = rb_thread_call_without_gvl(context_dispose_do, (void *)arg, NULL, NULL);
+    p = rb_thread_call_without_gvl(context_dispose_do, a, NULL, NULL);
     return INT2FIX((int)(intptr_t)p);
 }
 
 static VALUE context_dispose(VALUE self)
 {
-    const char *err;
-    VALUE maps;
-    Operation op;
+    struct context_dispose_arg arg;
+    VALUE maps, op_holder = Qnil;
     Context *c;
     int r;
 
     TypedData_Get_Struct(self, Context, &context_type, c);
-    if (!c->initialized || default_platform_inherited()) {
+    if (!c->initialized) {
         atomic_store(&c->quit, 1);
         return Qnil;
     }
-    if ((err = context_fork_error(c)))
-        rb_raise(fork_error, "%s", err);
-    gate_enter(&op, /*ends_others*/1);
-    r = FIX2INT(rb_ensure(context_dispose_body, (VALUE)c, gate_leave_ensure, (VALUE)&op));
+    arg.c = c;
+    arg.op = operation_new(&op_holder);
+    r = FIX2INT(rb_ensure(context_dispose_body, (VALUE)&arg,
+                          operation_finish_ensure, (VALUE)&op_holder));
+    RB_GC_GUARD(op_holder); // or the compiler doesn't erase it
     RB_GC_GUARD(self); // other threads can run the gc while this one waits
     if (r)
         rb_raise(runtime_error, "context dispose: %s", strerror(r));
@@ -2248,7 +2775,8 @@ static VALUE context_stop(VALUE self)
     return Qnil;
 }
 
-static VALUE context_call_common(int argc, VALUE *argv, VALUE self, char op)
+static __attribute__((noinline))
+VALUE context_call_common(int argc, VALUE *argv, VALUE self, char op)
 {
     VALUE name, args;
     VALUE a, e;
@@ -2267,6 +2795,7 @@ static VALUE context_call_common(int argc, VALUE *argv, VALUE self, char op)
     }
     // response is [result, err] array
     a = rendezvous(c, &s.b); // takes ownership of |s.b|
+    check_response_type(a, T_ARRAY);
     e = rb_ary_pop(a);
     handle_exception(self, e);
     return rb_ary_pop(a);
@@ -2274,15 +2803,18 @@ static VALUE context_call_common(int argc, VALUE *argv, VALUE self, char op)
 
 static VALUE context_call(int argc, VALUE *argv, VALUE self)
 {
+    clear_stack();
     return context_call_common(argc, argv, self, 'C');
 }
 
 static VALUE context_call_await(int argc, VALUE *argv, VALUE self)
 {
+    clear_stack();
     return context_call_common(argc, argv, self, 'D');
 }
 
-static VALUE context_eval_common(int argc, VALUE *argv, VALUE self, char op)
+static __attribute__((noinline))
+VALUE context_eval_common(int argc, VALUE *argv, VALUE self, char op)
 {
     VALUE a, e, source, filename, kwargs;
     bool is_module;
@@ -2319,6 +2851,7 @@ static VALUE context_eval_common(int argc, VALUE *argv, VALUE self, char op)
     ser_array_end(&s, 3);
     // response is [result, errname] array
     a = rendezvous(c, &s.b); // takes ownership of |s.b|
+    check_response_type(a, T_ARRAY);
     e = rb_ary_pop(a);
     handle_exception(self, e);
     return rb_ary_pop(a);
@@ -2326,15 +2859,18 @@ static VALUE context_eval_common(int argc, VALUE *argv, VALUE self, char op)
 
 static VALUE context_eval(int argc, VALUE *argv, VALUE self)
 {
+    clear_stack();
     return context_eval_common(argc, argv, self, 'E');
 }
 
 static VALUE context_eval_await(int argc, VALUE *argv, VALUE self)
 {
+    clear_stack();
     return context_eval_common(argc, argv, self, 'F');
 }
 
-static VALUE context_heap_stats(VALUE self)
+static __attribute__((noinline))
+VALUE context_heap_stats1(VALUE self)
 {
     VALUE a, h, k, v;
     Context *c;
@@ -2345,6 +2881,7 @@ static VALUE context_heap_stats(VALUE self)
     buf_init(&b);
     buf_putc(&b, 'S');     // (S)tats, returns object
     h = rendezvous(c, &b); // takes ownership of |b|
+    check_response_type(h, T_HASH);
     a = rb_ary_new();
     rb_hash_foreach(h, collect, a);
     for (i = 0, n = RARRAY_LENINT(a); i < n; i += 2) {
@@ -2354,6 +2891,12 @@ static VALUE context_heap_stats(VALUE self)
         rb_hash_aset(h, rb_str_intern(k), v); // turn "key" into :key
     }
     return h;
+}
+
+static VALUE context_heap_stats(VALUE self)
+{
+    clear_stack();
+    return context_heap_stats1(self);
 }
 
 static VALUE buf_reset_ensure(VALUE arg)
@@ -2370,7 +2913,8 @@ static VALUE heap_snapshot_to_str(VALUE arg)
     return rb_utf8_str_new((char *)res->buf, res->len);
 }
 
-static VALUE context_heap_snapshot(VALUE self)
+static __attribute__((noinline))
+VALUE context_heap_snapshot1(VALUE self)
 {
     Buf req, res;
     Context *c;
@@ -2383,7 +2927,14 @@ static VALUE context_heap_snapshot(VALUE self)
                      buf_reset_ensure, (VALUE)&res);
 }
 
-static VALUE context_run_jobs(VALUE self, char op)
+static VALUE context_heap_snapshot(VALUE self)
+{
+    clear_stack();
+    return context_heap_snapshot1(self);
+}
+
+static __attribute__((noinline))
+VALUE context_run_jobs(VALUE self, char op)
 {
     Context *c;
     Buf b;
@@ -2400,25 +2951,88 @@ static VALUE context_run_jobs(VALUE self, char op)
 
 static VALUE context_perform_microtask_checkpoint(VALUE self)
 {
+    clear_stack();
     return context_run_jobs(self, 'M');
 }
 
 static VALUE context_pump_message_loop(VALUE self)
 {
+    clear_stack();
     return context_run_jobs(self, 'P');
 }
 
-static VALUE context_low_memory_notification(VALUE self)
+static __attribute__((noinline))
+VALUE context_low_memory_notification1(VALUE self)
 {
     Buf req, res;
     Context *c;
+    VALUE r = Qnil;
 
     TypedData_Get_Struct(self, Context, &context_type, c);
     buf_init(&req);
     buf_putc(&req, 'L');              // (L)ow memory notification, returns nothing
     rendezvous_no_des(c, &req, &res); // takes ownership of |req|
     buf_reset(&res);
-    return Qnil;
+    return RB_GC_GUARD(r); // not a constant; see clear_stack
+}
+
+static VALUE context_low_memory_notification(VALUE self)
+{
+    clear_stack();
+    return context_low_memory_notification1(self);
+}
+
+static bool is_flag_space(char c)
+{
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+}
+
+static bool is_stack_size_flag_name(const char *s, size_t len)
+{
+    size_t i;
+
+    if (len == 0 || s[0] != '-')
+        return false;
+    i = (len >= 2 && s[1] == '-') ? 2 : 1;
+    if (len - i >= 2 && s[i] == 'n' && s[i + 1] == 'o') {
+        i += 2;
+        if (i < len && (s[i] == '-' || s[i] == '_'))
+            i++;
+    }
+    if (len - i != 10)
+        return false;
+    return !memcmp(s + i, "stack", 5) &&
+           (s[i + 5] == '_' || s[i + 5] == '-') &&
+           !memcmp(s + i + 6, "size", 4);
+}
+
+// V8 stores (int)strtol(value, &end, 10) before rejecting trailing garbage or a
+// "no" prefix, so keep the largest value V8 may have taken. Called with |flags_mtx| held.
+static void parse_stack_size_flags(const char *s)
+{
+    while (*s) {
+        const char *tok, *eq, *val;
+        size_t tok_len, name_len;
+        char *end;
+        int kib;
+
+        while (is_flag_space(*s))
+            s++;
+        if (!*s)
+            break;
+        tok = s;
+        while (*s && !is_flag_space(*s))
+            s++;
+        tok_len = (size_t)(s - tok);
+        eq = memchr(tok, '=', tok_len);
+        name_len = eq ? (size_t)(eq - tok) : tok_len;
+        if (!is_stack_size_flag_name(tok, name_len))
+            continue;
+        val = eq ? eq + 1 : s;
+        kib = (int)strtol(val, &end, 10);
+        if (end != val && kib > 0 && (size_t)kib > v8_stack_size_kib)
+            v8_stack_size_kib = (size_t)kib;
+    }
 }
 
 static int platform_set_flag1(VALUE k, VALUE v)
@@ -2476,6 +3090,7 @@ static int platform_set_flag1(VALUE k, VALUE v)
     ok = (*flags.buf != 1);
     if (ok) {
         buf_put(&flags, p, 1+strlen(p)); // include trailing \0
+        parse_stack_size_flags(buf);
         // strip dashes and underscores to reduce the number of variant
         // spellings (--no-single-threaded, --nosingle-threaded,
         // --no_single_threaded, etc.)
@@ -2533,10 +3148,16 @@ fail:
     rb_raise(platform_init_error, "platform already initialized");
 }
 
+static void *single_threaded_init(void *arg)
+{
+    Context *c = arg;
+    return engine_api.v8_thread_init(c, c->snapshot.buf, c->snapshot.len,
+                                     c->max_memory, c->options);
+}
+
 static VALUE context_initialize(int argc, VALUE *argv, VALUE self)
 {
     VALUE kwargs, a, k, v;
-    pthread_attr_t attr;
     const char *cause, *err;
     pthread_t thr;
     Snapshot *ss;
@@ -2606,23 +3227,20 @@ init:
     if ((err = context_fork_error(c)))
         rb_raise(fork_error, "%s", err);
     if (single_threaded) {
+        void *pst = NULL;
         v8_once_init();
-        c->pst = engine_api.v8_thread_init(c, c->snapshot.buf, c->snapshot.len,
-                                           c->max_memory, c->options);
+        // Run V8 init on a real pthread stack so calling Context/Snapshot
+        // creation from a Fiber does not fail V8's central-stack check.
+        if ((r = v8_thread_create(&thr, single_threaded_init, c, 0, &cause)))
+            goto fail;
+        pthread_join(thr, &pst);
+        c->pst = pst;
         if (!c->pst)
             rb_raise(runtime_error, "Context.initialize: failed to initialize V8 state");
         c->initialized = 1;
     } else {
-        cause = "pthread_attr_init";
-        if ((r = pthread_attr_init(&attr)))
-            goto fail;
-        pthread_attr_setstacksize(&attr, 2<<20); // 2 MiB
-        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
         // v8 thread takes ownership of |c|
-        cause = "pthread_create";
-        r = pthread_create(&thr, &attr, v8_thread_start, c);
-        pthread_attr_destroy(&attr);
-        if (r)
+        if ((r = v8_thread_create(&thr, v8_thread_start, c, 1, &cause)))
             goto fail;
         c->initialized = 1;
         barrier_wait(&c->early_init);
@@ -2675,7 +3293,6 @@ static VALUE snapshot_initialize(int argc, VALUE *argv, VALUE self)
     VALUE a, e, code, cv;
     Snapshot *ss;
     Context *c;
-    DesCtx d;
     Ser s;
 
     TypedData_Get_Struct(self, Snapshot, &snapshot_type, ss);
@@ -2690,13 +3307,14 @@ static VALUE snapshot_initialize(int argc, VALUE *argv, VALUE self)
     ser_init1(&s, 'T');
     add_string(&s, code);
     // response is [arraybuffer, error]
-    DesCtx_init(&d);
-    d.transcode_latin1 = 0; // don't mangle snapshot binary data
-    a = rendezvous1(c, &s.b, &d);
-    e = rb_ary_pop(a);
+    a = rendezvous1(c, &s.b, /*transcode_latin1*/0); // don't mangle snapshot binary data
     context_dispose(cv);
+    check_response_type(a, T_ARRAY);
+    e = rb_ary_pop(a);
     raise_exception_with_message(snapshot_error, e, Qnil);
-    ss->blob = rb_ary_pop(a);
+    a = rb_ary_pop(a);
+    check_response_type(a, T_STRING);
+    ss->blob = a;
     return Qnil;
 }
 
@@ -2705,7 +3323,6 @@ static VALUE snapshot_warmup(VALUE self, VALUE arg)
     VALUE a, e, cv;
     Snapshot *ss;
     Context *c;
-    DesCtx d;
     Ser s;
 
     TypedData_Get_Struct(self, Snapshot, &snapshot_type, ss);
@@ -2720,13 +3337,14 @@ static VALUE snapshot_warmup(VALUE self, VALUE arg)
     add_string(&s, arg);
     ser_array_end(&s, 2);
     // response is [arraybuffer, error]
-    DesCtx_init(&d);
-    d.transcode_latin1 = 0; // don't mangle snapshot binary data
-    a = rendezvous1(c, &s.b, &d);
-    e = rb_ary_pop(a);
+    a = rendezvous1(c, &s.b, /*transcode_latin1*/0); // don't mangle snapshot binary data
     context_dispose(cv);
+    check_response_type(a, T_ARRAY);
+    e = rb_ary_pop(a);
     raise_exception_with_message(snapshot_error, e, Qnil);
-    ss->blob = rb_ary_pop(a);
+    a = rb_ary_pop(a);
+    check_response_type(a, T_STRING);
+    ss->blob = a;
     return self;
 }
 

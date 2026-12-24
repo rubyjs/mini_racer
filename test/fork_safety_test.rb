@@ -241,4 +241,129 @@ class MiniRacerForkSafetyTest < Minitest::Test
       MiniRacer.pause(timeout: 0) {}
     RUBY
   end
+
+  def test_child_returning_from_callback_after_plain_fork_raises_fork_error
+    [false, true].each do |single_threaded|
+      assert_fork_script <<~'RUBY', single_threaded: single_threaded
+        context = MiniRacer::Context.new
+        child_pid = nil
+        context.attach("fork_here", proc do
+          child_pid = fork
+          if child_pid.nil?
+            exit_after(5, "child")
+            "from child"
+          else
+            "from parent"
+          end
+        end)
+
+        begin
+          result = context.eval("fork_here()")
+          raise "child returned from parent call: #{result.inspect}" if child_pid.nil?
+          assert_equal "from parent", result
+          _, status = Process.wait2(child_pid)
+          raise "child failed with #{status.inspect}" unless status.success?
+        rescue MiniRacer::ForkError
+          raise unless child_pid.nil?
+          exit 0
+        end
+      RUBY
+    end
+  end
+
+  def test_child_resuming_suspended_fiber_raises_fork_error
+    [false, true].each do |single_threaded|
+      assert_fork_script <<~'RUBY', single_threaded: single_threaded
+        context = MiniRacer::Context.new
+        context.attach("yield_here", proc { Fiber.yield; "done" })
+        fiber = Fiber.new { context.eval("yield_here()") }
+        fiber.resume
+
+        assert_child do
+          assert_raises(MiniRacer::ForkError) { fiber.resume }
+        end
+
+        assert_equal "done", fiber.resume
+      RUBY
+    end
+  end
+
+  def test_child_exit_and_exception_in_callback_propagate_after_fork
+    [false, true].each do |single_threaded|
+      assert_fork_script <<~'RUBY', single_threaded: single_threaded
+        context = MiniRacer::Context.new
+
+        child_pid = nil
+        context.attach("exit_child", proc do
+          child_pid = fork
+          if child_pid.nil?
+            exit_after(5, "exit child")
+            exit 7
+          end
+          "parent_exit"
+        end)
+        assert_equal "parent_exit", context.eval("exit_child()")
+        _, status = Process.wait2(child_pid)
+        assert_equal 7, status.exitstatus
+
+        my_error = Class.new(StandardError)
+        exc_pid = nil
+        context.attach("raise_child", proc do
+          exc_pid = fork
+          if exc_pid.nil?
+            exit_after(5, "raise child")
+            raise my_error, "from child callback"
+          end
+          "parent_raise"
+        end)
+
+        begin
+          result = context.eval("raise_child()")
+          raise "child did not raise" if exc_pid.nil?
+          assert_equal "parent_raise", result
+          _, status = Process.wait2(exc_pid)
+          raise "raise child failed with #{status.inspect}" unless status.success?
+        rescue my_error => e
+          raise unless exc_pid.nil? && e.message == "from child callback"
+          exit 0
+        end
+      RUBY
+    end
+  end
+
+  def test_signal_handler_forking_while_js_runs_raises_fork_error_in_child
+    [false, true].each do |single_threaded|
+      assert_fork_script <<~'RUBY', single_threaded: single_threaded
+        context = MiniRacer::Context.new
+        started = Queue.new
+        context.attach("ready", proc { started << true; nil })
+        parent_pid = Process.pid
+        child_pid = nil
+        trap(:USR1) do
+          child_pid = fork
+          exit_after(5, "signal child") if child_pid.nil?
+        end
+        Thread.new do
+          started.pop
+          sleep 0.05
+          Process.kill(:USR1, parent_pid)
+        end
+
+        begin
+          result = context.eval("ready(); const t = Date.now(); while (Date.now() - t < 400); 'parent_ok'")
+          if Process.pid != parent_pid
+            raise "child returned from parent eval: #{result.inspect}"
+          end
+          assert_equal "parent_ok", result
+          sleep 0.01 until child_pid || Process.pid != parent_pid
+          exit 0 if Process.pid != parent_pid # late signal forked after eval returned
+          _, status = Process.wait2(child_pid)
+          raise "signal child failed with #{status.inspect}" unless status.success?
+        rescue MiniRacer::ForkError
+          raise if Process.pid == parent_pid
+          exit 0
+        end
+      RUBY
+    end
+  end
 end

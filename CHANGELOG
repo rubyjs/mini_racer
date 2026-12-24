@@ -1,3 +1,20 @@
+- Unreleased
+  - Fix `MiniRacer.pause` and calls on any context hanging or crashing CRuby after a fiber that was suspended in a Ruby callback is garbage collected. 0.23.0.pre3 introduced this
+  - Fix a context staying locked on CRuby after a fiber that was suspended in a Ruby callback is garbage collected, or after its thread has ended, which hung other threads that use the context, and process exit
+  - Waiting for a context that another thread is using can now be interrupted on CRuby by `Timeout`, `Thread#raise`, `Thread#kill` and Ctrl-C
+  - Fix garbage collection hanging (in `:single_threaded` mode) or V8 running forever on CRuby after a context is dropped while JavaScript that catches every error waits for a Ruby callback
+  - Fix `Thread#kill` getting lost on CRuby when another exception, such as `Timeout::Error`, arrives while the killed call is being cleaned up
+  - Fix a forked child hanging on CRuby when it returns into a call that was started in the parent, for example by resuming a suspended fiber or after `fork` in a callback or signal handler. That now raises `MiniRacer::ForkError`, while `exit` and other exceptions in the callback work normally
+  - Fix memory corruption, swapped results and hangs on CRuby when fibers return out of order from nested callbacks of the same context (including when a signal handler yields out of a running nested call); nested calls still in progress when their enclosing callback returns now raise `MiniRacer::RuntimeError`
+  - Fix hangs and memory corruption on CRuby when a signal handler uses a context while its JavaScript is running; it now raises `MiniRacer::RuntimeError`
+  - Fix Ruby callback exceptions on CRuby being cleared by a nested call on the same context or racing across threads, which could raise a wrong exception or a false `MiniRacer::ContextDisposedError`
+  - Fix `Context.new`, `Snapshot.new` and `Snapshot#warmup!` aborting CRuby when called from a `Fiber` or `Enumerator` in `:single_threaded` mode
+  - Fix `MiniRacer::Platform.set_flags!(stack_size: ...)` segfaulting CRuby on deep recursion when the value doesn't fit V8's 2 MiB thread stack. The thread stack now grows with it
+  - Fix Ruby callback exceptions with messages over 2 GiB aborting CRuby; overly long messages now fall back to `"Ruby exception"` on the JavaScript side while preserving the original Ruby exception
+  - Fix a JavaScript `Map` whose object keys take long to hash hanging CRuby in spite of `timeout:`. Such a `Map`, or one with several keys that contain themselves, now becomes a `Hash` that compares by identity
+  - Fix `Context#call` raising `NameError` on TruffleRuby when it is the first call on a context created from a `Snapshot`
+  - Validate decoded response types in `Context#call`, `Context#eval`, `Context#heap_stats`, `Snapshot.new` and `Snapshot#warmup!` on CRuby, raising `MiniRacer::InternalError` on an unexpected response
+
 - 0.23.0.pre4 - 23-12-2026
   - On CRuby, pass `source_maps: true` to `Context.new` to show original files, lines and columns in JavaScript exception backtraces for bundles with inline source maps. Contexts share maps and only decode them on error (#58)
   - Set `MiniRacer.logger` to redirect MiniRacer's warnings, or `nil` to silence them. The default is `Kernel.warn` (#81)
