@@ -93,6 +93,11 @@ class MiniRacerTest < Minitest::Test
     MSG
   end
 
+  def test_random_numbers_differ_between_contexts
+    numbers = Array.new(5) { MiniRacer::Context.new.eval("Math.random()") }
+    assert_equal numbers.uniq, numbers
+  end
+
   def test_locale_mx
     if RUBY_ENGINE == "truffleruby"
       skip "TruffleRuby does not have all js timezone by default"
@@ -3154,6 +3159,25 @@ class MiniRacerTest < Minitest::Test
         }
         doit();
         JS
+  end
+
+  def test_each_call_gets_the_whole_timeout
+    if RUBY_ENGINE == "truffleruby"
+      skip "TruffleRuby does not support eval after a timeout"
+    end
+
+    context = MiniRacer::Context.new(timeout: 500)
+    assert_equal 2, context.eval("1 + 1")
+    sleep 0.25 # the deadline of this call passes during the next one
+    2.times do
+      start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      assert_raises(MiniRacer::ScriptTerminatedError) do
+        context.eval("while (true) {}")
+      end
+      elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - start
+      assert_operator elapsed, :>, 0.45
+    end
+    assert_equal 2, context.eval("1 + 1")
   end
 
   def test_timeout_discards_queued_microtasks

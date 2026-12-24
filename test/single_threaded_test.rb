@@ -480,6 +480,50 @@ class MiniRacerSingleThreadedTest < Minitest::Test
     RUBY
   end
 
+  def test_fork_child_enforces_timeout
+    assert_single_threaded_script <<~'RUBY'
+      exit 0 unless Process.respond_to?(:fork)
+
+      context = MiniRacer::Context.new(timeout: 200)
+      raise "bad eval" unless context.eval("1 + 1") == 2
+
+      pid = fork do
+        Thread.new do
+          sleep 3
+          warn "child timed out"
+          exit! 99
+        end
+
+        raise "bad child eval" unless context.eval("1 + 1") == 2
+        begin
+          context.eval("while (true) {}")
+          raise "expected termination"
+        rescue MiniRacer::ScriptTerminatedError
+        end
+        raise "context unusable" unless context.eval("1 + 1") == 2
+      end
+      _, status = Process.wait2(pid)
+      raise "child failed with status #{status.inspect}" unless status.success?
+    RUBY
+  end
+
+  # It wouldn't be safe to fork otherwise.
+  def test_dispose_leaves_no_threads_behind
+    skip "needs Linux" unless File.directory?("/proc/self/task")
+
+    assert_single_threaded_script <<~'RUBY'
+      Thread.new { sleep 5; warn "timed out"; exit! 99 }
+      context = MiniRacer::Context.new(timeout: 60_000)
+      threads = -> { Dir.children("/proc/self/task") }
+      before = threads.call
+      context.eval("1 + 1")
+      raise "expected V8 to run on its own thread" if (threads.call - before).empty?
+      context.dispose
+      # A thread can still be listed for a moment after it ended.
+      sleep 0.01 until (threads.call - before).empty?
+    RUBY
+  end
+
   def test_max_memory_counts_external_buffers
     assert_single_threaded_script <<~'RUBY'
       context = MiniRacer::Context.new(max_memory: 10_000_000)

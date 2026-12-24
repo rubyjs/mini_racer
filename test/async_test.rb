@@ -683,7 +683,8 @@ class MiniRacerAsyncTest < Minitest::Test
   end
 
   def test_eval_await_preserves_max_memory_error
-    context = MiniRacer::Context.new(max_memory: 100_000)
+    # Less than an empty context uses.
+    context = MiniRacer::Context.new(max_memory: 50_000)
     forced_gc = false
     context.attach(
       "forceGc",

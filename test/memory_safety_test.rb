@@ -1156,4 +1156,133 @@ class MiniRacerMemorySafetyTest < Minitest::Test
       raise "V8 thread kept spinning after GC (#{cpu.round(3)}s CPU in 0.3s)" if cpu > 0.1
     RUBY
   end
+
+  # A process that can't start any more threads must not run JavaScript without a timeout.
+  def test_timeout_does_not_need_another_thread
+    skip "needs Linux" unless File.directory?("/proc/self/task")
+
+    assert_script <<~'RUBY'
+      threads = -> { Dir.children("/proc/self/task").size }
+      context = MiniRacer::Context.new(timeout: 60_000)
+      context.attach("threads", threads)
+      before = threads.call
+      during = context.eval("threads()")
+      raise "expected #{before} threads, got #{during}" unless during == before
+    RUBY
+  end
+
+  # The Ruby thread that waits for V8 enforces the timeout, but it can't do that meanwhile.
+  def test_timeout_that_passes_in_a_callback_or_signal_handler
+    assert_script <<~'RUBY'
+      context = MiniRacer::Context.new(timeout: 100)
+      nested = nil
+      context.attach("callback", proc { sleep 0.2; nested = (context.eval("1") rescue $!); 1 })
+      Signal.trap(:USR1) { sleep 0.2 }
+      signal = proc { Thread.new { sleep 0.02; Process.kill(:USR1, $$) }; nil }
+      context.attach("signal", signal)
+      ["callback()", "signal(); while (true) {}", "while (true) {}"].each do |source|
+        result = (context.eval(source) rescue $!)
+        unless MiniRacer::ScriptTerminatedError === result
+          raise "#{source}: expected termination, got #{result.inspect}"
+        end
+        raise "context unusable" unless context.eval("1 + 1") == 2
+      end
+      unless MiniRacer::ScriptTerminatedError === nested
+        raise "expected termination, got #{nested.inspect}"
+      end
+    RUBY
+  end
+
+  # A signal handler can switch away from the fiber that waits for V8.
+  def test_script_stops_when_its_fiber_was_collected
+    assert_script <<~'RUBY'
+      require "weakref"
+
+      context = MiniRacer::Context.new
+      started = Queue.new
+      context.attach("started", proc { started << true; nil })
+      Signal.trap(:USR1) { Fiber.yield :from_trap }
+      weak = nil
+      Fiber.new do
+        fiber = Fiber.new { context.eval("started(); while (true) {}") }
+        Thread.new { started.pop; sleep 0.05; Process.kill(:USR1, $$) }
+        raise "expected the handler to yield" unless fiber.resume == :from_trap
+        weak = WeakRef.new(fiber)
+      end.resume
+
+      20.times { GC.start if weak.weakref_alive? }
+      raise "fiber was not collected" if weak.weakref_alive?
+
+      sleep 0.05
+      cpu0 = Process.clock_gettime(Process::CLOCK_PROCESS_CPUTIME_ID)
+      sleep 0.3
+      cpu = Process.clock_gettime(Process::CLOCK_PROCESS_CPUTIME_ID) - cpu0
+      raise "V8 kept running (#{cpu.round(3)}s CPU in 0.3s)" if cpu > 0.1
+      raise "context unusable" unless context.eval("1 + 1") == 2
+    RUBY
+  end
+
+  # MiniRacer converts values that V8 can't clone in another context, which it creates
+  # when it needs it for the first time.
+  def test_first_uncloneable_value_near_the_stack_limit
+    # With the flag, V8 runs a script in each new context.
+    ["", "MiniRacer::Platform.set_flags!(:expose_gc)\n"].each do |set_flags|
+      assert_script(set_flags + <<~'RUBY')
+        [0, 400, 800].each do |frames|
+          context = MiniRacer::Context.new
+          results = []
+          convert = proc { context.eval("[1, () => {}, new Map([[2, () => {}], [3, 4]])]") }
+          context.attach("callback", proc { results << (convert.call rescue $!); nil })
+          context.eval(<<~JS)
+            let left = #{frames}; // to go back before calling Ruby
+            function recurse() {
+              try { recurse() } catch (e) { if (left-- > 0) throw e; callback() }
+            }
+            recurse();
+          JS
+          raise "callback didn't run" if results.empty?
+          results.each { |result| check([1, { 3 => 4 }], result) }
+          result = convert.call
+          raise "context unusable: #{result.inspect}" unless result == [1, { 3 => 4 }]
+          context.dispose
+        end
+      RUBY
+    end
+  end
+
+  def test_stop_before_the_first_uncloneable_value
+    assert_script <<~'RUBY'
+      5.times do
+        context = MiniRacer::Context.new
+        started = Queue.new
+        context.attach("started", proc { started << true; nil })
+        stopper = Thread.new { started.pop; sleep 0.002; context.stop }
+        # The stop usually comes while V8 copies the numbers. V8 only notices it after
+        # that, when it failed to copy |c|.
+        source = "({ get a() { started() }, b: new Array(5e6).fill(1), c: Symbol() })"
+        result = (context.eval(source) rescue $!)
+        stopper.join
+        unless MiniRacer::ScriptTerminatedError === result
+          raise "unexpected #{result.inspect}" unless Hash === result && result.key?("error")
+          (context.eval("1") rescue nil) # the stop came too late and can end this call
+        end
+        result = context.eval("[1, () => {}]")
+        raise "context unusable: #{result.inspect}" unless result == [1]
+        context.dispose
+      end
+    RUBY
+  end
+
+  def test_first_uncloneable_value_in_contexts_from_a_snapshot
+    assert_script <<~'RUBY'
+      snapshot = MiniRacer::Snapshot.new("Map = Set = Array.isArray = Object.entries = null")
+      contexts = Array.new(5) { MiniRacer::Context.new(snapshot: snapshot) }
+      snapshot = nil
+      GC.start
+      contexts.each do |context|
+        result = context.eval("[1, () => {}, { a: 2, f() {} }]")
+        raise "unexpected #{result.inspect}" unless result == [1, { "a" => 2 }]
+      end
+    RUBY
+  end
 end

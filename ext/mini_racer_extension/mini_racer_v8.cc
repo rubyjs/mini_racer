@@ -18,6 +18,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#ifdef __linux__
+#include <sys/random.h>
+#endif
 
 static_assert(v8::CurrentValueSerializerFormatVersion() ==
                   MINI_RACER_WIRE_FORMAT_VERSION,
@@ -102,13 +105,14 @@ struct State
     // declaring as Local is safe because we take special care
     // to ensure it's rooted in a HandleScope before being used
     v8::Local<v8::Context> context;
-    // extra context for when we need access to built-ins like Array
-    // and want to be sure they haven't been tampered with by JS code
-    v8::Local<v8::Context> safe_context;
-    v8::Local<v8::Function> safe_context_function;
     v8::Persistent<v8::Context> persistent_context;         // single-thread mode only
-    v8::Persistent<v8::Context> persistent_safe_context;    // single-thread mode only
-    v8::Persistent<v8::Function> persistent_safe_context_function;  // single-thread mode only
+    // extra context for when we need access to built-ins like Array
+    // and want to be sure they haven't been tampered with by JS code;
+    // creating it takes as long as creating |context| and most programs don't
+    // need it, so it's empty until the first call of get_safe_context()
+    v8::Global<v8::Context> safe_context;
+    v8::Global<v8::Function> safe_context_function; // see get_filter()
+    v8::StartupData snapshot_blob; // V8 reads it again for |safe_context|
     v8::Persistent<v8::Value> ruby_exception;
     std::vector<v8::Global<v8::Promise>> rejected_promises;
     Context *ruby_context;
@@ -499,6 +503,8 @@ bool bubble_up_ruby_exception(State& st, v8::TryCatch *try_catch)
 bool confirm_external_memory_exceeded(State& st, bool require_external_growth);
 void trigger_memory_error(State& st);
 bool throw_unhandled_rejection(State& st);
+v8::MaybeLocal<v8::Context> get_safe_context(State& st);
+v8::MaybeLocal<v8::Function> get_filter(State& st, v8::Local<v8::Context> safe_context);
 
 bool serialize_reply(State& st, v8::Local<v8::Value> v, Serialized *out)
 {
@@ -509,7 +515,11 @@ bool serialize_reply(State& st, v8::Local<v8::Value> v, Serialized *out)
     if (out->uncloneable) {
         *out = Serialized();
         auto recv = v8::Undefined(st.isolate);
-        if (st.safe_context_function->Call(st.safe_context, recv, 1, &v).ToLocal(&v))
+        v8::Local<v8::Context> safe_context;
+        v8::Local<v8::Function> filter;
+        if (get_safe_context(st).ToLocal(&safe_context) &&
+            get_filter(st, safe_context).ToLocal(&filter) &&
+            filter->Call(safe_context, recv, 1, &v).ToLocal(&v))
             *out = Serialized(st, v);
     }
     if (out->data) return true;
@@ -559,14 +569,8 @@ bool reply(State& st, v8::Local<v8::Value> result, v8::Local<v8::Value> err,
 {
     v8::TryCatch try_catch(st.isolate);
     try_catch.SetVerbose(st.verbose_exceptions);
-    v8::Local<v8::Array> response;
-    {
-        v8::Context::Scope context_scope(st.safe_context);
-        response = v8::Array::New(st.isolate, 2);
-    }
-    // Not Set(), that can call setters on Array.prototype or Object.prototype.
-    response->CreateDataProperty(st.context, 0, result).Check();
-    response->CreateDataProperty(st.context, 1, err).Check();
+    v8::Local<v8::Value> fields[] = {result, err};
+    auto response = v8::Array::New(st.isolate, fields, 2);
     bool uncloneable = false;
     if (reply(st, response, checks, &uncloneable, error_value)) return true;
     if (st.terminate_requested.load() || !try_catch.CanContinue()) {
@@ -581,16 +585,13 @@ bool reply(State& st, v8::Local<v8::Value> result, v8::Local<v8::Value> err,
     v8::String::Utf8Value s(st.isolate, try_catch.Exception());
     const char *message = *s ? *s : "unexpected failure";
     // return an {"error": "foo could not be cloned"} object
-    v8::Local<v8::Object> error;
-    {
-        v8::Context::Scope context_scope(st.safe_context);
-        error = v8::Object::New(st.isolate);
-    }
+    auto error = v8::Object::New(st.isolate);
     auto key = v8::String::NewFromUtf8Literal(st.isolate, "error");
     v8::Local<v8::String> val;
     if (!v8::String::NewFromUtf8(st.isolate, message).ToLocal(&val)) {
         val = v8::String::NewFromUtf8Literal(st.isolate, "unexpected error");
     }
+    // Not Set(), that can call setters on Array.prototype or Object.prototype.
     error->CreateDataProperty(st.context, key, val).Check();
     response->CreateDataProperty(st.context, 0, error).Check();
     if (!reply(st, response, checks)) {
@@ -710,7 +711,6 @@ v8::Local<v8::Value> to_error(State& st, v8::TryCatch *try_catch, int cause,
                     append_bytes(buf, *s + offset, slen - offset);
                     auto stack = string_from_bytes(st.isolate, buf);
                     v8::Local<v8::Value> fields[] = {error, stack};
-                    v8::Context::Scope context_scope(st.safe_context);
                     return v8::Array::New(st.isolate, fields, 2);
                 }
                 buf.push_back(static_cast<char>(cause));
@@ -725,9 +725,22 @@ v8::Local<v8::Value> to_error(State& st, v8::TryCatch *try_catch, int cause,
     return string_from_bytes(st.isolate, buf);
 }
 
+#ifdef __linux__
+// V8 needs 8 random bytes several times per context. On its own it opens /dev/urandom
+// and reads 4 kB each time, which is a noticeable part of what a new context costs.
+bool random_bytes(unsigned char *buf, size_t len)
+{
+    // V8 still does that if this fails, for example early during boot.
+    return getrandom(buf, len, GRND_NONBLOCK) == static_cast<ssize_t>(len);
+}
+#endif
+
 extern "C" void v8_global_init(const char *flags, size_t len, int is_single_threaded)
 {
     single_threaded = is_single_threaded ? 1 : 0;
+#ifdef __linux__
+    v8::V8::SetEntropySource(random_bytes);
+#endif
     // This phase can remove the interrupt check from the wrong loop, such as one
     // that creates a new Array(1000) each time around. Nothing can stop that loop
     // then: not a timeout, Context#stop or max_memory. Set before the caller's
@@ -750,7 +763,13 @@ extern "C" void v8_global_init(const char *flags, size_t len, int is_single_thre
     }
     v8::V8::InitializeICU();
     if (single_threaded) {
-        platform = v8::platform::NewSingleThreadedDefaultPlatform().release();
+        // V8's own controller locks a mutex the first time it sees each kind of trace
+        // event, even though nobody records them. If a thread runs its first script
+        // while ruby forks, the child could wait for that mutex forever.
+        platform = v8::platform::NewSingleThreadedDefaultPlatform(
+            v8::platform::IdleTaskSupport::kDisabled,
+            v8::platform::InProcessStackDumping::kDisabled,
+            std::make_unique<v8::TracingController>()).release();
     } else {
         platform = v8::platform::NewDefaultPlatform().release();
     }
@@ -901,13 +920,24 @@ v8::Local<v8::Context> new_context(v8::Isolate *isolate)
 // Where a snapshot keeps the context for new_safe_context().
 constexpr size_t kSafeContextIndex = 0;
 
-// Creates a context that no snapshot script has run in, unlike Context::New().
-v8::Local<v8::Context> new_safe_context(v8::Isolate *isolate)
+uint32_t read_le32(const uint8_t *p)
 {
-    v8::Local<v8::Context> context;
-    if (v8::Context::FromSnapshot(isolate, kSafeContextIndex).ToLocal(&context)) return context;
+    return static_cast<uint32_t>(p[0])
+         | static_cast<uint32_t>(p[1]) << 8
+         | static_cast<uint32_t>(p[2]) << 16
+         | static_cast<uint32_t>(p[3]) << 24;
+}
+
+// Creates a context that no snapshot script has run in, unlike Context::New(). Like
+// that one it returns an empty handle if it fails.
+v8::Local<v8::Context> new_safe_context(v8::Isolate *isolate, const v8::StartupData& blob)
+{
     // Not using a snapshot, or one from a version that didn't add this context.
-    return v8::Context::New(isolate);
+    if (!blob.raw_size ||
+        read_le32(reinterpret_cast<const uint8_t*>(blob.data)) <= 1 + kSafeContextIndex)
+        return v8::Context::New(isolate);
+    return v8::Context::FromSnapshot(isolate, kSafeContextIndex)
+        .FromMaybe(v8::Local<v8::Context>());
 }
 
 void is_map(const v8::FunctionCallbackInfo<v8::Value>& info)
@@ -918,6 +948,46 @@ void is_map(const v8::FunctionCallbackInfo<v8::Value>& info)
 void is_set(const v8::FunctionCallbackInfo<v8::Value>& info)
 {
     info.GetReturnValue().Set(info[0]->IsSet());
+}
+
+// This and get_filter() can run at any time, even with hardly any stack left or when
+// JS has to end. If they return nothing, an exception or a termination is pending.
+v8::MaybeLocal<v8::Context> get_safe_context(State& st)
+{
+    if (!st.safe_context.IsEmpty()) return st.safe_context.Get(st.isolate);
+    auto context = new_safe_context(st.isolate, st.snapshot_blob);
+    if (context.IsEmpty()) {
+        // V8 runs a script for flags like --expose-gc, but doesn't throw if it fails.
+        auto message = v8::String::NewFromUtf8Literal(
+            st.isolate, "Maximum call stack size exceeded");
+        st.isolate->ThrowException(v8::Exception::RangeError(message));
+        return {};
+    }
+    st.safe_context.Reset(st.isolate, context);
+    return context;
+}
+
+v8::MaybeLocal<v8::Function> get_filter(State& st, v8::Local<v8::Context> safe_context)
+{
+    if (!st.safe_context_function.IsEmpty()) return st.safe_context_function.Get(st.isolate);
+    v8::Isolate::SuppressMicrotaskExecutionScope no_microtasks(st.isolate); // of the user
+    v8::Context::Scope context_scope(safe_context);
+    auto source = v8::String::NewFromUtf8Literal(st.isolate, safe_context_script_source);
+    auto filename = v8::String::NewFromUtf8Literal(st.isolate, "safe_context_script.js");
+    v8::ScriptOrigin origin(filename);
+    v8::Local<v8::Script> script;
+    v8::Local<v8::Value> function_v;
+    v8::Local<v8::Function> functions[2];
+    if (!v8::Script::Compile(safe_context, source, &origin).ToLocal(&script) ||
+        !script->Run(safe_context).ToLocal(&function_v) ||
+        !v8::Function::New(safe_context, is_map).ToLocal(&functions[0]) ||
+        !v8::Function::New(safe_context, is_set).ToLocal(&functions[1])) return {};
+    auto recv = v8::Undefined(st.isolate);
+    v8::Local<v8::Value> args[] = {functions[0], functions[1]};
+    if (!function_v.As<v8::Function>()->Call(safe_context, recv, 2, args)
+             .ToLocal(&function_v)) return {};
+    st.safe_context_function.Reset(st.isolate, function_v.As<v8::Function>());
+    return function_v.As<v8::Function>();
 }
 
 constexpr uint32_t kStateSlot = 0;
@@ -976,13 +1046,12 @@ extern "C" State *v8_thread_init(Context *c, const uint8_t *snapshot_buf,
     } else {
         st.allocator.reset(v8::ArrayBuffer::Allocator::NewDefaultAllocator());
     }
-    v8::StartupData blob{nullptr, 0};
     v8::Isolate::CreateParams params;
     params.array_buffer_allocator = st.allocator.get();
     if (snapshot_len) {
-        blob.data = reinterpret_cast<const char*>(snapshot_buf);
-        blob.raw_size = snapshot_len;
-        params.snapshot_blob = &blob;
+        st.snapshot_blob.data = reinterpret_cast<const char*>(snapshot_buf);
+        st.snapshot_blob.raw_size = snapshot_len;
+        params.snapshot_blob = &st.snapshot_blob;
     }
     st.isolate = v8::Isolate::New(params);
     st.max_memory = max_memory;
@@ -990,42 +1059,19 @@ extern "C" State *v8_thread_init(Context *c, const uint8_t *snapshot_buf,
         v8::Locker locker(st.isolate);
         v8::Isolate::Scope isolate_scope(st.isolate);
         v8::HandleScope handle_scope(st.isolate);
-        st.safe_context = new_safe_context(st.isolate);
         st.context = new_context(st.isolate);
         v8::Context::Scope context_scope(st.context);
-        {
-            v8::Context::Scope safe_context_scope(st.safe_context);
-            auto source = v8::String::NewFromUtf8Literal(st.isolate, safe_context_script_source);
-            auto filename = v8::String::NewFromUtf8Literal(st.isolate, "safe_context_script.js");
-            v8::ScriptOrigin origin(filename);
-            auto script =
-                v8::Script::Compile(st.safe_context, source, &origin)
-                .ToLocalChecked();
-            auto function_v = script->Run(st.safe_context).ToLocalChecked();
-            auto function = v8::Function::Cast(*function_v);
-            auto recv = v8::Undefined(st.isolate);
-            v8::Local<v8::Value> args[] = {
-                v8::Function::New(st.safe_context, is_map).ToLocalChecked(),
-                v8::Function::New(st.safe_context, is_set).ToLocalChecked(),
-            };
-            function_v =
-                function->Call(st.safe_context, recv, 2, args)
-                .ToLocalChecked();
-            st.safe_context_function = v8::Local<v8::Function>::Cast(function_v);
-        }
         if (options & MINI_RACER_RAISE_ON_UNHANDLED_REJECTION) {
             st.isolate->SetData(kStateSlot, pst);
             st.isolate->SetPromiseRejectCallback(promise_rejected);
         }
         // Enable GC and allocator enforcement only after internal setup
-        // completes so oversized snapshots cannot terminate ToLocalChecked().
+        // completes so that oversized snapshots cannot terminate it.
         if (st.max_memory > 0) {
             st.isolate->AddGCEpilogueCallback(v8_gc_callback, pst);
             st.allocator_enforcing.store(true, std::memory_order_release);
         }
         if (single_threaded) {
-            st.persistent_safe_context_function.Reset(st.isolate, st.safe_context_function);
-            st.persistent_safe_context.Reset(st.isolate, st.safe_context);
             st.persistent_context.Reset(st.isolate, st.context);
             return pst; // intentionally returning early and keeping alive
         }
@@ -1051,16 +1097,11 @@ void v8_api_callback(const v8::FunctionCallbackInfo<v8::Value>& info)
     auto ext = v8::External::Cast(*info.DataV2());
     Callback *cb = static_cast<Callback*>(ext->Value(kCallbackExternalTag));
     State& st = *cb->st;
-    v8::Local<v8::Array> request;
-    {
-        v8::Context::Scope context_scope(st.safe_context);
-        request = v8::Array::New(st.isolate, 1 + info.Length());
-    }
-    for (int i = 0, n = info.Length(); i < n; i++) {
-        request->CreateDataProperty(st.context, i, sanitize(st, info[i])).Check();
-    }
-    auto id = v8::Int32::New(st.isolate, cb->id);
-    request->CreateDataProperty(st.context, info.Length(), id).Check(); // callback id
+    v8::LocalVector<v8::Value> values(st.isolate); // [args..., callback id]
+    for (int i = 0, n = info.Length(); i < n; i++)
+        values.push_back(sanitize(st, info[i]));
+    values.push_back(v8::Int32::New(st.isolate, cb->id));
+    auto request = v8::Array::New(st.isolate, values.data(), values.size());
     {
         Serialized serialized;
         serialize_callback_request(st, request, &serialized);
@@ -1315,6 +1356,7 @@ constexpr int kMaxErrorValueSize = 16 << 20;
 struct ErrorValueCopier
 {
     State& st;
+    v8::Local<v8::Context> safe_context;
     v8::Local<v8::Value> stack;           // the thrown error's, can be empty
     v8::Local<v8::Value> error_prototype; // of the user's context
     v8::Local<v8::Map> copies;            // for cycles and shared references
@@ -1357,7 +1399,7 @@ struct ErrorValueCopier
             v->IsArrayBuffer() || v->IsArrayBufferView() || v->IsBooleanObject() ||
             v->IsNumberObject() || v->IsStringObject() || v->IsBigIntObject()) return v;
         v8::Local<v8::Value> seen;
-        if (!copies->Get(st.safe_context, v).ToLocal(&seen)) return {};
+        if (!copies->Get(safe_context, v).ToLocal(&seen)) return {};
         if (seen->IsObject()) return seen;
         v8::Local<v8::Object> to;
         if (v->IsMap()) {
@@ -1367,7 +1409,7 @@ struct ErrorValueCopier
         } else {
             to = v8::Object::New(st.isolate);
         }
-        if (copies->Set(st.safe_context, v, to).IsEmpty()) return {};
+        if (copies->Set(safe_context, v, to).IsEmpty()) return {};
         bool ok;
         if (v->IsMap()) {
             ok = copy_entries(v.As<v8::Map>(), to.As<v8::Map>(), depth + 1);
@@ -1397,7 +1439,7 @@ struct ErrorValueCopier
             if (!entries->Get(st.context, i + 1).ToLocal(&value)) return false;
             if (!copy(key, depth).ToLocal(&key)) return false;
             if (!copy(value, depth).ToLocal(&value)) return false;
-            if (to->Set(st.safe_context, key, value).IsEmpty()) return false;
+            if (to->Set(safe_context, key, value).IsEmpty()) return false;
         }
         return true;
     }
@@ -1414,7 +1456,7 @@ struct ErrorValueCopier
         if (!copy_property(from, message, to, depth)) return false;
         // V8 formats a stack with a getter, so nested errors usually go without.
         if (depth == 1 && !stack.IsEmpty() && stack->IsString() &&
-            !to->CreateDataProperty(st.safe_context, stack_key, stack).FromMaybe(false)) return false;
+            !to->CreateDataProperty(safe_context, stack_key, stack).FromMaybe(false)) return false;
         for (auto key : {stack_key, cause, errors}) {
             if (from->HasRealNamedProperty(st.context, key).FromMaybe(false) &&
                 !copy_property(from, key, to, depth)) return false;
@@ -1451,7 +1493,7 @@ struct ErrorValueCopier
             value = v8::Undefined(st.isolate); // keeps the elements after it in place
         }
         return copy(value, depth).ToLocal(&value) &&
-            to->CreateDataProperty(st.safe_context, key, value).FromMaybe(false);
+            to->CreateDataProperty(safe_context, key, value).FromMaybe(false);
     }
 };
 
@@ -1466,8 +1508,11 @@ void capture_error_value(State& st, v8::Local<v8::Value> exception,
     v8::Isolate::SuppressMicrotaskExecutionScope no_microtasks(st.isolate);
     v8::HandleScope handle_scope(st.isolate);
     auto error = v8::Exception::Error(v8::String::Empty(st.isolate)).As<v8::Object>();
-    v8::Context::Scope context_scope(st.safe_context);
-    ErrorValueCopier copier{st, stack, error->GetPrototype(), v8::Map::New(st.isolate)};
+    v8::Local<v8::Context> safe_context;
+    if (!get_safe_context(st).ToLocal(&safe_context)) return;
+    v8::Context::Scope context_scope(safe_context);
+    ErrorValueCopier copier{st, safe_context, stack, error->GetPrototype(),
+                            v8::Map::New(st.isolate)};
     v8::Local<v8::Value> copy;
     if (copier.copy(exception, 0).ToLocal(&copy))
         *out = Serialized(st, copy, kMaxErrorValueSize);
@@ -1857,14 +1902,6 @@ fail:
     reply_retry(st, result);
 }
 
-static uint32_t read_le32(const uint8_t *p)
-{
-    return static_cast<uint32_t>(p[0])
-         | static_cast<uint32_t>(p[1]) << 8
-         | static_cast<uint32_t>(p[2]) << 16
-         | static_cast<uint32_t>(p[3]) << 24;
-}
-
 static uint32_t snapshot_adler32(const uint8_t *data, size_t n)
 {
     uint32_t s1 = 0, s2 = 0;
@@ -2139,7 +2176,8 @@ int snapshot(bool is_warmup, bool verbose_exceptions,
         : v8::SnapshotCreator::FunctionCodeHandling::kClear;
     {
         v8::HandleScope handle_scope(isolate);
-        size_t index = snapshot_creator.AddContext(new_safe_context(isolate));
+        auto context = new_safe_context(isolate, blob);
+        size_t index = snapshot_creator.AddContext(context);
         assert(index == kSafeContextIndex);
         (void)index;
     }
@@ -2371,14 +2409,10 @@ extern "C" void v8_single_threaded_enter(State *pst, Context *c, void (*f)(Conte
     if (st.terminate_requested.load())
         st.isolate->TerminateExecution();
     {
-        st.safe_context_function = v8::Local<v8::Function>::New(st.isolate, st.persistent_safe_context_function);
-        st.safe_context = v8::Local<v8::Context>::New(st.isolate, st.persistent_safe_context);
         st.context = v8::Local<v8::Context>::New(st.isolate, st.persistent_context);
         v8::Context::Scope context_scope(st.context);
         f(c);
         st.context = v8::Local<v8::Context>();
-        st.safe_context = v8::Local<v8::Context>();
-        st.safe_context_function = v8::Local<v8::Function>();
     }
 }
 
@@ -2397,8 +2431,8 @@ State::~State()
     {
         v8::Locker locker(isolate);
         v8::Isolate::Scope isolate_scope(isolate);
-        persistent_safe_context_function.Reset();
-        persistent_safe_context.Reset();
+        safe_context_function.Reset();
+        safe_context.Reset();
         persistent_context.Reset();
         ruby_exception.Reset();
         rejected_promises.clear();

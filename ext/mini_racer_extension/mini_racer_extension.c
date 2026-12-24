@@ -107,6 +107,20 @@ static inline int barrier_wait(Barrier *b)
     return last;
 }
 
+// Where one side of a context waits for the other one. V8 always runs on its own
+// thread, so each call wakes that thread, and then the ruby thread again.
+//
+// Waking a thread that sleeps takes longer than many scripts run. So a thread first
+// watches |count| for a few microseconds, unless that didn't help the last times.
+typedef struct Wakeup
+{
+    pthread_cond_t cv;
+    atomic_uint count; // goes up with each wakeup
+    // protected by |Context.mtx|
+    unsigned misses;   // times in a row that watching didn't help
+    unsigned skip;     // don't watch the next |skip| times
+} Wakeup;
+
 typedef struct Context
 {
     // Stack of active calls, innermost first; protected by |mtx|. It keeps other
@@ -131,7 +145,7 @@ typedef struct Context
     // check for NULL; in single-threaded mode it lasts as long as the ruby object
     struct State *pst;
     VALUE procs;       // array of js -> ruby callbacks
-    Buf req, res;      // ruby->v8 request/response, mediated by |mtx| and |cv|
+    Buf req, res;      // ruby->v8 request/response, mediated by |mtx| and the wakeups
     Buf v8_req;        // stable v8-side copy of a request returned by v8_roundtrip
     int res_ready;     // protected by |mtx|; response may be filled before ready
     Buf snapshot;
@@ -139,16 +153,16 @@ typedef struct Context
     pid_t single_threaded_pid; // to detect forks; protected by the GVL
     int single_threaded_thr_started; // protected by |mtx|
     pthread_mutex_t mtx;
-    pthread_cond_t cv;
+    Wakeup to_v8;            // |req| or |quit| changed
+    Wakeup to_ruby;          // |res_ready| or |quit| changed, or ruby interrupts the call
     pthread_cond_t calls_cv; // for ruby threads that wait until |calls| has no owner
     struct {
-        pthread_mutex_t mtx;
-        pthread_cond_t cv;
-        pthread_t thread;
-        bool active; // dispatch thread only
-        bool pump_recovery; // dispatch thread only
-        int cancel; // protected by |mtx|
-    } wd; // watchdog
+        // protected by |mtx|, but only the dispatch thread changes |active|
+        bool active;             // JS has to end before |deadline|
+        bool expired;            // it didn't
+        struct timespec deadline;
+        bool pump_recovery;      // dispatch thread only
+    } wd; // watchdog; see context_enforce_timeout
     Barrier early_init, late_init;
 } Context;
 
@@ -344,6 +358,9 @@ static void operation_free(void *arg)
         pthread_mutex_lock(&c->mtx);
         if (atomic_load(&op->context) == c) {
             op->abandoned = op->collected = 1; // V8 still waits for the callback's result
+            // Or it still runs, if a signal handler switched fibers. Nobody else stops it.
+            if (op == c->calls && !c->in_callback && !c->res_ready && c->pst)
+                engine_api.v8_terminate_interrupt(c->pst);
             context_wake_waiter(c);
             pthread_mutex_unlock(&c->mtx);
             return;
@@ -1251,63 +1268,109 @@ static int deadline_exceeded(struct timespec deadline)
     return timespec_le(deadline, deadline_ms(0));
 }
 
-enum Warning { WARN_WATCHDOG, WARN_BAD_REQUEST, WARN_RECURSION };
+static int wakeup_init(Wakeup *w, const pthread_condattr_t *cattr)
+{
+    atomic_init(&w->count, 0);
+    w->misses = 0;
+    w->skip = 0;
+    return pthread_cond_init(&w->cv, cattr);
+}
+
+// Called after a change that the other side waits for, with |mtx| held or just released.
+static void wakeup_send(Wakeup *w)
+{
+    atomic_fetch_add(&w->count, 1);
+    pthread_cond_broadcast(&w->cv);
+}
+
+// Same, but releases |mtx| for a moment. Otherwise the thread that wakes up can go
+// right back to sleep, because it has to wait for |mtx|.
+static void hand_over(Context *c, Wakeup *w)
+{
+    pthread_mutex_unlock(&c->mtx);
+    wakeup_send(w);
+    pthread_mutex_lock(&c->mtx);
+}
+
+static inline void cpu_relax(void)
+{
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    __asm__ __volatile__("yield");
+#endif
+}
+
+// Called with |c->mtx| held. Releases it while it waits. Like pthread_cond_wait it can
+// return early, so call it in a loop. |deadline| can be NULL.
+static void wakeup_wait(Context *c, Wakeup *w, const struct timespec *deadline)
+{
+    enum { MAX_MISSES = 7 }; // so at least 1 in 128 times
+    unsigned count;
+    double end;
+
+    if (w->skip > 0) {
+        w->skip--;
+        if (deadline)
+            pthread_cond_timedwait(&w->cv, &c->mtx, deadline);
+        else
+            pthread_cond_wait(&w->cv, &c->mtx);
+        return;
+    }
+    count = atomic_load(&w->count);
+    pthread_mutex_unlock(&c->mtx);
+    // about what it costs to sleep and wake up
+    end = monotonic_now() + 5e-6;
+    while (count == atomic_load(&w->count) && monotonic_now() < end)
+        cpu_relax();
+    pthread_mutex_lock(&c->mtx);
+    if (count != atomic_load(&w->count)) {
+        w->misses = 0;
+        return;
+    }
+    if (w->misses < MAX_MISSES)
+        w->misses++;
+    w->skip = (1u << w->misses) - 1;
+}
+
+enum Warning { WARN_BAD_REQUEST, WARN_RECURSION };
 
 static void host_v8_reply(Context *c, const uint8_t *p, size_t n);
 static void v8_warn(Context *c, enum Warning kind, int value);
 
-static void *v8_watchdog(void *arg)
+// Ends JS that runs for longer than the timeout. The ruby thread that waits for V8 calls
+// this with |c->mtx| held, so that timeouts don't need another thread.
+static void context_enforce_timeout(Context *c)
 {
-    struct timespec deadline;
-    Context *c;
-
-    c = arg;
-    deadline = deadline_ms(c->timeout);
-    pthread_mutex_lock(&c->wd.mtx);
-    for (;;) {
-        if (c->wd.cancel)
-            break;
-        pthread_cond_timedwait(&c->wd.cv, &c->wd.mtx, &deadline);
-        if (c->wd.cancel)
-            break;
-        if (deadline_exceeded(deadline)) {
-            engine_api.v8_terminate_watchdog(c->pst);
-            pthread_mutex_unlock(&c->wd.mtx);
-            return c; // deadline expired
-        }
+    if (c->wd.active && !c->wd.expired && deadline_exceeded(c->wd.deadline)) {
+        engine_api.v8_terminate_watchdog(c->pst);
+        c->wd.expired = true;
     }
-    pthread_mutex_unlock(&c->wd.mtx);
-    return NULL;
 }
 
 static bool v8_start_watchdog(Context *c)
 {
-    int r;
-
     if (c->timeout <= 0 || c->wd.active) return false;
-    r = pthread_create(&c->wd.thread, NULL, v8_watchdog, c);
-    if (r) {
-        v8_warn(c, WARN_WATCHDOG, r);
-        return false;
-    }
+    pthread_mutex_lock(&c->mtx);
+    c->wd.deadline = deadline_ms(c->timeout);
     c->wd.active = true;
+    c->wd.expired = false;
+    pthread_mutex_unlock(&c->mtx);
     return true;
 }
 
-static bool v8_join_watchdog(Context *c)
+// returns true if the deadline passed
+static bool v8_stop_watchdog(Context *c)
 {
-    void *expired = NULL;
+    bool expired;
 
-    pthread_mutex_lock(&c->wd.mtx);
-    c->wd.cancel = 1;
-    pthread_cond_signal(&c->wd.cv);
-    pthread_mutex_unlock(&c->wd.mtx);
-    pthread_join(c->wd.thread, &expired);
+    pthread_mutex_lock(&c->mtx);
+    expired = c->wd.expired;
+    c->wd.active = false;
+    pthread_mutex_unlock(&c->mtx);
     if (expired)
         engine_api.v8_cancel_watchdog_termination(c->pst);
-    c->wd.cancel = 0;
-    c->wd.active = false;
-    return expired != NULL;
+    return expired;
 }
 
 static void v8_timedwait(Context *c, const uint8_t *p, size_t n,
@@ -1315,9 +1378,9 @@ static void v8_timedwait(Context *c, const uint8_t *p, size_t n,
 {
     bool owns_watchdog = v8_start_watchdog(c);
     func(c->pst, p, n);
-    if (owns_watchdog && v8_join_watchdog(c) && c->wd.pump_recovery) {
+    if (owns_watchdog && v8_stop_watchdog(c) && c->wd.pump_recovery) {
         // Give the callback and the rest of the pump one fresh timeout window.
-        // The enclosing pump joins this watchdog, not the nested eval/call.
+        // The enclosing pump stops this watchdog, not the nested eval/call.
         v8_start_watchdog(c);
     }
 }
@@ -1328,7 +1391,7 @@ static void v8_dispatch_pump(Context *c)
     if (owns_recovery) c->wd.pump_recovery = true;
     engine_api.v8_pump_message_loop(c->pst);
     if (owns_recovery) {
-        if (c->wd.active) v8_join_watchdog(c);
+        if (c->wd.active) v8_stop_watchdog(c);
         c->wd.pump_recovery = false;
     }
 }
@@ -1380,8 +1443,7 @@ static void dispatch_buf(Context *c, Buf *req)
     c->dispatch_depth--;
     pthread_mutex_lock(&c->mtx);
     buf_reset(&local_req);
-    c->res_ready = 1;
-    pthread_cond_signal(&c->cv);
+    c->res_ready = 1; // the caller wakes ruby
 }
 
 static void dispatch(Context *c)
@@ -1402,7 +1464,7 @@ static void host_v8_thread_main(Context *c, struct State *pst)
         if (!c->req.len) {
             if (c->idle_gc > 0) {
                 deadline = deadline_ms(c->idle_gc);
-                pthread_cond_timedwait(&c->cv, &c->mtx, &deadline);
+                wakeup_wait(c, &c->to_v8, &deadline);
                 // |res_ready| means that a ruby thread can still access |pst|
                 if (deadline_exceeded(deadline) && !issued_idle_gc && !c->res_ready) {
                     pthread_mutex_unlock(&c->mtx); // can take long
@@ -1411,13 +1473,13 @@ static void host_v8_thread_main(Context *c, struct State *pst)
                     issued_idle_gc = true;
                 }
             } else {
-                pthread_cond_wait(&c->cv, &c->mtx);
+                wakeup_wait(c, &c->to_v8, NULL);
             }
             continue; // new request, spurious wakeup or quit signal
         }
         dispatch(c);
         issued_idle_gc = false;
-        pthread_cond_signal(&c->cv);
+        hand_over(c, &c->to_ruby);
     }
     c->pst = NULL; // the caller frees it next
     pthread_mutex_unlock(&c->mtx);
@@ -1429,6 +1491,7 @@ static void host_v8_dispatch(Context *c)
     pthread_mutex_lock(&c->mtx);
     dispatch_buf(c, &c->v8_req);
     pthread_mutex_unlock(&c->mtx);
+    wakeup_send(&c->to_ruby);
 }
 
 // Called for a JS -> Ruby callback or a native diagnostic.
@@ -1438,9 +1501,9 @@ static void host_v8_roundtrip(Context *c, const uint8_t **p, size_t *n)
     buf_reset(&c->v8_req);
     if (c->res.len)
         c->res_ready = 1;
-    pthread_cond_signal(&c->cv);
+    hand_over(c, &c->to_ruby);
     while (!c->req.len && !atomic_load(&c->quit))
-        pthread_cond_wait(&c->cv, &c->mtx);
+        wakeup_wait(c, &c->to_v8, NULL);
     if (!c->req.len && atomic_load(&c->quit)) {
         static const uint8_t disposed[] = "edisposed context";
         *p = disposed;
@@ -1456,21 +1519,18 @@ static void host_v8_roundtrip(Context *c, const uint8_t **p, size_t *n)
     pthread_mutex_unlock(&c->mtx);
 }
 
-// Dispatch threads can't call Ruby. Use the existing callback path so even a
-// failed watchdog is reported before running JS, and a logger can re-enter.
+// Dispatch threads can't call Ruby. Use the existing callback path so a logger can
+// re-enter. Only call this before V8 replies.
 static void v8_warn(Context *c, enum Warning kind, int value)
 {
     const uint8_t *p;
     size_t n;
-    Buf saved;
 
     // Re-entering this context from the logger can hit the same failure.
     if (c->warning_active) return;
     c->warning_active = true;
 
-    // Restarting the watchdog during pump recovery may already have a reply.
     pthread_mutex_lock(&c->mtx);
-    buf_move(&c->res, &saved);
     buf_putc(&c->res, 'w');
     buf_putc(&c->res, kind);
     buf_put(&c->res, &value, sizeof(value));
@@ -1483,7 +1543,6 @@ static void v8_warn(Context *c, enum Warning kind, int value)
     }
     pthread_mutex_lock(&c->mtx);
     buf_reset(&c->res);
-    buf_move(&saved, &c->res);
     pthread_mutex_unlock(&c->mtx);
     c->warning_active = false;
 }
@@ -1537,7 +1596,7 @@ static void *v8_thread_start(void *arg)
     engine_api.v8_thread_init(c, c->snapshot.buf, c->snapshot.len, c->max_memory, c->options);
     pthread_mutex_lock(&c->mtx);
     while (c->quit < 2)
-        pthread_cond_wait(&c->cv, &c->mtx);
+        wakeup_wait(c, &c->to_v8, NULL);
     context_destroy(c);
     return NULL;
 }
@@ -1708,9 +1767,6 @@ static void log_warning(Buf *b)
     assert(b->len == 2 + sizeof(value));
     memcpy(&value, b->buf+2, sizeof(value));
     switch (b->buf[1]) {
-    case WARN_WATCHDOG:
-        message = rb_sprintf("mini_racer: watchdog: pthread_create: %s", strerror(value));
-        break;
     case WARN_BAD_REQUEST:
         message = rb_sprintf("mini_racer: bad request %02x", value);
         break;
@@ -1815,11 +1871,12 @@ static void *single_threaded_runner(void *arg)
     pthread_mutex_lock(&c->mtx);
     for (;;) {
         while (!c->req.len && atomic_load(&c->quit) < 1)
-            pthread_cond_wait(&c->cv, &c->mtx);
+            wakeup_wait(c, &c->to_v8, NULL);
         if (atomic_load(&c->quit) >= 1)
             break;
         engine_api.v8_single_threaded_enter(c->pst, c, dispatch);
-        pthread_cond_signal(&c->cv);
+        // Only now, because ruby can fork as soon as it has the response.
+        hand_over(c, &c->to_ruby);
     }
     pthread_mutex_unlock(&c->mtx);
     return NULL;
@@ -1847,7 +1904,9 @@ static int single_threaded_recover_after_fork(Context *c)
 #ifndef __APPLE__
     pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
 #endif
-    r = pthread_cond_init(&c->cv, &cattr);
+    r = wakeup_init(&c->to_v8, &cattr);
+    if (!r)
+        r = wakeup_init(&c->to_ruby, &cattr);
     if (!r)
         r = pthread_cond_init(&c->calls_cv, &cattr);
     pthread_condattr_destroy(&cattr);
@@ -2005,10 +2064,10 @@ static void context_end_call(Context *c)
             buf_reset(&c->req);
             buf_put(&c->req, terminated, sizeof(terminated) - 1);
         }
-        pthread_cond_broadcast(&c->cv);
+        wakeup_send(&c->to_v8);
         while (!atomic_load(&c->quit)) {
             while (!c->res_ready && !atomic_load(&c->quit))
-                pthread_cond_wait(&c->cv, &c->mtx);
+                wakeup_wait(c, &c->to_ruby, NULL);
             if (!c->res_ready)
                 break;
             if (c->res.len && !is_callback(&c->res))
@@ -2017,7 +2076,7 @@ static void context_end_call(Context *c)
             c->res_ready = 0;
             buf_reset(&c->req);
             buf_put(&c->req, terminated, sizeof(terminated) - 1);
-            pthread_cond_signal(&c->cv);
+            wakeup_send(&c->to_v8);
         }
         // Leave |v8_req| alone. If another thread disposed the context, v8 can still
         // be reading it, and has to stay terminated so that the v8 thread exits.
@@ -2026,7 +2085,6 @@ static void context_end_call(Context *c)
         c->res_ready = 0;
         if (!atomic_load(&c->quit) && c->pst)
             engine_api.v8_cancel_interrupt_termination(c->pst);
-        pthread_cond_broadcast(&c->cv);
     }
     c->ending = 0;
     context_pop_call(c);
@@ -2090,6 +2148,24 @@ static int context_begin_call(Context *c, struct rendezvous_nogvl *a)
     return 0;
 }
 
+// Waits until V8 needs this ruby thread, or it's time to look at the timeout. Can return
+// early. Called with |c->mtx| held.
+static void context_wait_for_v8(Context *c)
+{
+    struct timespec deadline;
+
+    if (c->timeout <= 0) {
+        wakeup_wait(c, &c->to_ruby, NULL);
+        return;
+    }
+    if (c->wd.active && !c->wd.expired)
+        deadline = c->wd.deadline;
+    else // V8 sets a later one if it's about to run JS
+        deadline = deadline_ms(c->timeout);
+    wakeup_wait(c, &c->to_ruby, &deadline);
+    context_enforce_timeout(c);
+}
+
 static inline void *rendezvous_nogvl(void *arg)
 {
     struct rendezvous_nogvl *a = arg;
@@ -2127,6 +2203,8 @@ next:
         a->finished = 1;
         return (void *)(intptr_t)ECANCELED;
     }
+    // It can have passed during a callback or signal handler. JS must not continue then.
+    context_enforce_timeout(c);
     if (a->req->len) {
         assert(c->req.len == 0);
         assert(!c->res_ready);
@@ -2141,10 +2219,10 @@ next:
                 return (void *)(intptr_t)r;
             }
         }
-        pthread_cond_signal(&c->cv);
+        hand_over(c, &c->to_v8);
     }
     while (!c->res_ready && !atomic_load(&a->interrupted) && !atomic_load(&c->quit))
-        pthread_cond_wait(&c->cv, &c->mtx);
+        context_wait_for_v8(c);
     if (!c->res_ready && atomic_load(&a->interrupted)) {
         pthread_mutex_unlock(&c->mtx);
         return (void *)(intptr_t)EINTR;
@@ -2158,7 +2236,6 @@ next:
     }
     buf_move(&c->res, a->res);
     c->res_ready = 0;
-    pthread_cond_broadcast(&c->cv);
     if (is_callback(a->res)) {
         c->in_callback = 1;
         pthread_mutex_unlock(&c->mtx);
@@ -2190,7 +2267,7 @@ static void rendezvous_ubf(void *arg)
     // without the lock, the wakeup gets lost if the thread is about to wait
     pthread_mutex_lock(&c->mtx);
     atomic_store(&a->interrupted, 1);
-    pthread_cond_broadcast(&c->cv);
+    wakeup_send(&c->to_ruby);
     // Wake all of them, because context_wake_waiter can have picked this thread.
     pthread_cond_broadcast(&c->calls_cv);
     pthread_mutex_unlock(&c->mtx);
@@ -2483,37 +2560,32 @@ static VALUE context_alloc(VALUE klass)
     if ((r = pthread_mutex_init(&c->mtx, NULL)))
         goto fail1;
     cause = "pthread_cond_init";
-    if ((r = pthread_cond_init(&c->cv, &cattr)))
+    if ((r = wakeup_init(&c->to_v8, &cattr)))
         goto fail2;
     cause = "pthread_cond_init";
-    if ((r = pthread_cond_init(&c->calls_cv, &cattr)))
+    if ((r = wakeup_init(&c->to_ruby, &cattr)))
         goto fail3;
-    cause = "pthread_mutex_init";
-    if ((r = pthread_mutex_init(&c->wd.mtx, NULL)))
-        goto fail4;
     cause = "pthread_cond_init";
-    if ((r = pthread_cond_init(&c->wd.cv, &cattr)))
-        goto fail5;
+    if ((r = pthread_cond_init(&c->calls_cv, &cattr)))
+        goto fail4;
     cause = "barrier_init";
     if ((r = barrier_init(&c->early_init, 2)))
-        goto fail6;
+        goto fail5;
     cause = "barrier_init";
     if ((r = barrier_init(&c->late_init, 2)))
-        goto fail7;
+        goto fail6;
     pthread_condattr_destroy(&cattr);
     self = TypedData_Wrap_Struct(klass, &context_type, c);
     RB_GC_GUARD(procs); // allocating |self| can run the gc, which can't see |c| yet
     return self;
-fail7:
-    barrier_destroy(&c->early_init);
 fail6:
-    pthread_cond_destroy(&c->wd.cv);
+    barrier_destroy(&c->early_init);
 fail5:
-    pthread_mutex_destroy(&c->wd.mtx);
-fail4:
     pthread_cond_destroy(&c->calls_cv);
+fail4:
+    pthread_cond_destroy(&c->to_ruby.cv);
 fail3:
-    pthread_cond_destroy(&c->cv);
+    pthread_cond_destroy(&c->to_v8.cv);
 fail2:
     pthread_mutex_destroy(&c->mtx);
 fail1:
@@ -2556,7 +2628,7 @@ static void *context_free_do(void *arg)
     context_clear_calls(c);
     if (c->single_threaded_thr_started) {
         atomic_store(&c->quit, 2);
-        pthread_cond_broadcast(&c->cv);
+        wakeup_send(&c->to_v8);
         pthread_mutex_unlock(&c->mtx);
         pthread_join(c->single_threaded_thr, NULL);
     } else {
@@ -2590,7 +2662,7 @@ static void context_free(void *arg)
         pthread_mutex_lock(&c->mtx);
         context_clear_calls(c);
         atomic_store(&c->quit, 2); // 2 = v8 thread frees
-        pthread_cond_broadcast(&c->cv);
+        wakeup_send(&c->to_v8);
         pthread_mutex_unlock(&c->mtx);
     }
 }
@@ -2609,12 +2681,11 @@ static void context_destroy(Context *c)
 {
     pthread_mutex_unlock(&c->mtx);
     pthread_mutex_destroy(&c->mtx);
-    pthread_cond_destroy(&c->cv);
+    pthread_cond_destroy(&c->to_v8.cv);
+    pthread_cond_destroy(&c->to_ruby.cv);
     pthread_cond_destroy(&c->calls_cv);
     barrier_destroy(&c->early_init);
     barrier_destroy(&c->late_init);
-    pthread_mutex_destroy(&c->wd.mtx);
-    pthread_cond_destroy(&c->wd.cv);
     buf_reset(&c->snapshot);
     buf_reset(&c->req);
     buf_reset(&c->res);
@@ -2711,19 +2782,20 @@ static void *context_dispose_do(void *arg)
         atomic_store(&c->quit, 1);
         if (c->pst)
             engine_api.v8_terminate_execution(c->pst);
-        pthread_cond_broadcast(&c->cv); // both sides can be waiting
+        wakeup_send(&c->to_v8); // both sides can be waiting
+        wakeup_send(&c->to_ruby);
         pthread_cond_broadcast(&c->calls_cv);
         if (c->single_threaded_thr_started) {
             pthread_mutex_unlock(&c->mtx);
             pthread_join(c->single_threaded_thr, NULL);
             pthread_mutex_lock(&c->mtx);
             c->single_threaded_thr_started = 0;
-            pthread_cond_broadcast(&c->cv);
+            wakeup_send(&c->to_ruby);
         }
     }
     // no thread may be left when this returns, or it's not safe to fork
     while (c->single_threaded_thr_started)
-        pthread_cond_wait(&c->cv, &c->mtx);
+        wakeup_wait(c, &c->to_ruby, NULL);
     pthread_mutex_unlock(&c->mtx);
     return NULL;
 }

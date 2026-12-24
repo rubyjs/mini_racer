@@ -18,7 +18,12 @@ Multiple Ruby threads can concurrently access the `MiniRacer::Context`.
 MiniRacer ensures mutual exclusion. Ruby threads won't trample each other.
 
 Ruby threads communicate with the V8 thread through a mutex-and-condition-variable
-protected request/response memory buffer.
+protected request/response memory buffer. Waking a thread that sleeps takes longer
+than many scripts run, so a thread that waits for the other side first watches for
+its answer for a few microseconds. It does that less often while it doesn't help.
+
+With a `timeout`, the Ruby thread that waits for the response also terminates JS that
+runs past the deadline. JS can run for longer while that thread runs a signal handler.
 
 The wire format is V8's native (de)serialization format. An encoder/decoder
 has been added to MiniRacer.
