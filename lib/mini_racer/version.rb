@@ -2,5 +2,5 @@
 
 module MiniRacer
   # CI releases a new version once it's on main, see tools/v8/README.md.
-  VERSION = "0.23.0.pre5"
+  VERSION = "0.23.0.pre6"
 end

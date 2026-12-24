@@ -1,4 +1,4 @@
-- Unreleased
+- 0.23.0.pre6 - 24-12-2026
   - Make short `Context#eval` and `Context#call` calls and Ruby callbacks more than twice as fast on CRuby, and about 7 times as fast with `timeout:` (on x86-64 Linux). The Ruby and V8 threads now briefly watch for each other's answer before they sleep, and the waiting Ruby thread enforces the timeout, instead of a new thread for each call
   - Create contexts in about 30% less time on CRuby (25% with a snapshot), and with about 90 KB less memory, which also counts less toward `max_memory`. The second V8 context that MiniRacer needs for values V8 can't clone, and for `capture_error_values: true`, is now only created when it's needed
   - Fix JavaScript running without its `timeout:` on CRuby, with only a warning, if the process can't start any more threads
