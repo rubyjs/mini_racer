@@ -1,4 +1,5 @@
 - Unreleased
+  - Convert ASCII strings and `Hash` keys from JavaScript with fewer allocations on CRuby, which makes returning many small objects about twice as fast
   - Fix `MiniRacer.pause` and calls on any context hanging or crashing CRuby after a fiber that was suspended in a Ruby callback is garbage collected. 0.23.0.pre3 introduced this
   - Fix a context staying locked on CRuby after a fiber that was suspended in a Ruby callback is garbage collected, or after its thread has ended, which hung other threads that use the context, and process exit
   - Waiting for a context that another thread is using can now be interrupted on CRuby by `Timeout`, `Thread#raise`, `Thread#kill` and Ctrl-C
