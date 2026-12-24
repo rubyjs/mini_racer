@@ -10,6 +10,7 @@ require_relative "../resolver"
 class V8ResolverTest < Minitest::Test
   S111, S112, SBAD, S160 = "1" * 40, "2" * 40, "9" * 40, "3" * 40
   S113 = "4d0da82b9233131707db95a3a965a30e653f2688"
+  S114 = "4" * 40
   SB0 = "f24caf2b208024b2e2c6b5beb47d7bdb18803832"
   SB4 = "ad0155d108f066b65cc1a87105f33f7c9e10adc0"
 
@@ -123,6 +124,30 @@ class V8ResolverTest < Minitest::Test
     assert_equal(S113, res["commit"])
   end
 
+  def test_waits_for_a_patch_that_is_only_on_the_branch
+    ahead = ref("refs/branch-heads/15.6", S114)
+    ahead[l_u(S114, S113)] = gj("log" => [])
+    with_lock do |p|
+      res = mk(routes.merge(ahead)).update_lock(p)
+      assert_equal(false, res["changed"])
+      assert_equal("15.6.75.113", res["version"])
+    end
+  end
+
+  def test_rejects_a_channel_off_its_branch_or_behind_chrome
+    diverged = ref("refs/branch-heads/15.6", S114)
+    diverged[l_u(S114, S113)] = gj("log" => [{ "commit" => S113 }])
+    behind = ref("refs/heads/extended", S112)
+    behind[l_u(S112, S113)] = gj("log" => [{ "commit" => S113 }])
+    {
+      diverged => "Channel/branch mismatch",
+      behind => "Shipped V8 not in history"
+    }.each do |rt, message|
+      err = assert_raises(V8Resolver::Error) { mk(routes.merge(rt)).resolve }
+      assert_equal(message, err.message)
+    end
+  end
+
   def test_exact_version_and_beta
     rt = routes.merge(d_u("Extended") => extended([156, S111]))
     with_lock("15.6.75.111", S111) do |p|
@@ -140,7 +165,6 @@ class V8ResolverTest < Minitest::Test
 
   def test_fail_closed_and_cli
     bad = [
-      routes.merge(ref("refs/heads/extended", S112)),
       routes.merge(h_u(S113) => hdr(15, 6, 75, 113, cand: 1)),
       routes.merge(ref("refs/tags/15.6.75.113", S112)),
       routes.merge(d_u("Extended") => extended([160, S160])),

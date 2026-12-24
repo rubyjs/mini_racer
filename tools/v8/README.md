@@ -181,7 +181,8 @@ bumping again if you need each prerelease to ship.
   release tag, version header and ancestry and writes only `v8.lock`. It never
   moves to an older version. ChromiumDash has no Extended releases for Linux
   and lists early releases of the next milestone too, so the resolver uses the
-  newest Mac release from the active branch. An optional
+  newest Mac release from the active branch. V8 adds patches to the branch before it
+  moves `refs/heads/extended` to them, and the resolver waits for that. An optional
   exact version must be on the active branch and include the shipped revision.
   `bin/v8 beta` **replaces the local pin** for compatibility testing only;
   use a disposable checkout. Keep `engines.lock` generated, not hand-edited.

@@ -111,8 +111,9 @@ class V8Resolver
     must(CH.key?(channel), "Bad channel")
     tip = fetch_ref("refs/heads/#{channel}")
     br = fetch_header(tip)[:br]
-    ok = fetch_ref("refs/branch-heads/#{br}") == tip
-    must(ok, "Channel/branch mismatch")
+    # V8 adds patches to the branch before it moves the channel to them.
+    head = fetch_ref("refs/branch-heads/#{br}")
+    must(ancestor?(tip, head), "Channel/branch mismatch")
     ship = fetch_shipped(channel, br)
     if version
       t = V8Resolver.parse_version(version)
