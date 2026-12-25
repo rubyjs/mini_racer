@@ -37,18 +37,30 @@ class MiniRacerPauseTest < Minitest::Test
     threads = nil
     result =
       MiniRacer.pause(timeout: 1) do
-        # nested, and this thread can still use MiniRacer
-        MiniRacer.pause(timeout: 1) { assert_equal 2, @context.eval("1 + 1") }
+        # nested, and this thread can still use MiniRacer and create Contexts
+        MiniRacer.pause(timeout: 1) do
+          assert_equal 2, @context.eval("1 + 1")
+          c = MiniRacer::Context.new
+          assert_equal 3, c.eval("1 + 2")
+          c.dispose
+        end
         threads = [
           Thread.new { @context.eval("20 + 22") },
-          Thread.new { other.dispose }
+          Thread.new { other.dispose },
+          Thread.new do
+            c = MiniRacer::Context.new
+            val = c.eval("2 + 3")
+            c.dispose
+            val
+          end,
+          Thread.new { MiniRacer::Snapshot.new("var s = 1").size > 0 }
         ]
         sleep 0.1
         assert threads.all?(&:alive?), "operations did not wait"
         :result
       end
     assert_equal :result, result
-    assert_equal [42, nil], threads.map(&:value)
+    assert_equal [42, nil, 5, true], threads.map(&:value)
   end
 
   def test_exception_ends_the_pause
@@ -145,7 +157,8 @@ class MiniRacerPauseTest < Minitest::Test
     MiniRacer.pause do
       [
         proc { @context.eval("1") },
-        proc { @context.dispose }
+        proc { @context.dispose },
+        proc { MiniRacer::Context.new }
       ].each do |operation|
         Thread
           .new do

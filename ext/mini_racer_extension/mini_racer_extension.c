@@ -132,6 +132,7 @@ typedef struct Context
     int dispatch_depth; // dispatch thread only
     bool warning_active; // dispatch thread only
     int initialized;
+    int initializing; // protected by the GVL; guards against reentrant initialize
     // protected by |mtx|; RW for ruby threads, RO for v8 thread;
     // atomic because ruby threads also read it without holding |mtx|
     // 1=shut down v8, 2=the ruby object is gone too; outside of single-threaded
@@ -173,7 +174,6 @@ typedef struct Context
         bool active;             // JS has to end before |deadline|
         bool expired;            // it didn't
         struct timespec deadline;
-        bool pump_recovery;      // dispatch thread only
     } wd; // watchdog; see context_enforce_timeout
     Barrier early_init, late_init;
 } Context;
@@ -249,8 +249,9 @@ static void ensure_engine_loaded(void)
 // MiniRacer.pause keeps other threads out of V8, so that it's safe to fork.
 //
 // This needs no locks because the GVL protects it. Fork happens with the GVL held,
-// and so does everything that isn't an Operation, like Context.new. Operations
-// release the GVL, but start and end with it.
+// and Context.new holds the GVL while initializing V8 so plain fork() cannot run
+// mid-initialization, while still entering the gate so it waits during MiniRacer.pause.
+// Other operations release the GVL, but start and end with it.
 //
 // Operations and pauses can't be on the C stack, because a suspended fiber can be
 // garbage collected, and that doesn't run ensure blocks. So each one belongs to a
@@ -273,6 +274,7 @@ typedef struct Operation
     // These are for calls. They're protected by |context->mtx|.
     struct Context *_Atomic context; // NULL if it's not in |context->calls|
     struct Operation *outer; // next one in |context->calls|
+    int v8_pending;          // request sent to V8 and final reply not yet received
     int abandoned;           // can't continue, because its fiber or thread is gone
     int collected;           // its ruby object is gone, so whoever ends the call frees it
 } Operation;
@@ -529,7 +531,7 @@ static void operation_free(void *arg)
         if (atomic_load(&op->context) == c) {
             op->abandoned = op->collected = 1; // V8 still waits for the callback's result
             // Or it still runs, if a signal handler switched fibers. Nobody else stops it.
-            if (op == c->calls && !c->in_callback && !c->res_ready && c->pst)
+            if (op == c->calls && op->v8_pending && !c->in_callback && !c->res_ready && c->pst)
                 engine_api.v8_terminate_interrupt(c->pst);
             context_wake_waiter(c);
             gate_add_abandoned(c);
@@ -744,6 +746,16 @@ enum {
     RENDEZVOUS_CALL_ENDED = -1,
     RENDEZVOUS_BUSY = -2,
     RENDEZVOUS_FORKED = -3,
+    RENDEZVOUS_GVL_JUMP = -4,
+};
+
+struct source_map_args
+{
+    VALUE maps;     // Context's @source_maps, or Qnil
+    VALUE name;     // pending commit filename (and own filename for snapshot), or Qnil
+    VALUE key;      // pending commit cache key (and own key for snapshot), or Qnil (delete)
+    VALUE snapshot; // out: immutable snapshot captured before popping call
+    int committed;
 };
 
 struct rendezvous_nogvl
@@ -752,10 +764,12 @@ struct rendezvous_nogvl
     Buf *req, *res;
     atomic_int interrupted;
     int started, finished, killed;
+    int gvl_jump_tag; // non-zero if a GVL helper caught a Ruby jump/exception
     int32_t attach_id; // >= 0 for attach calls, -1 otherwise
     Operation *op;
     VALUE op_holder;
     VALUE exception; // pending callback exception for this call, or Qnil
+    struct source_map_args *source_maps; // optional, stack-allocated in caller
 };
 
 struct rendezvous_des
@@ -1095,10 +1109,16 @@ static VALUE str_to_utf8(VALUE v)
     return rb_str_encode(v, rb_enc_from_encoding(rb_utf8_encoding()), 0, Qnil);
 }
 
+static VALUE str_to_utf8_replace(VALUE v)
+{
+    return rb_str_encode(v, rb_enc_from_encoding(rb_utf8_encoding()),
+                         ECONV_INVALID_REPLACE | ECONV_UNDEF_REPLACE, Qnil);
+}
+
 // Ruby loads encodings and converters on first use, inside whatever call needs
 // them. An interrupt (Timeout, Thread#raise) landing in that load gets lost and
 // can abort the process with a "cfp consistency error". Load the ones needed by
-// des_string8 and des_string16 up front, with interrupts deferred.
+// des_string8, des_string16, and des_error_end up front, with interrupts deferred.
 static VALUE load_encodings(RB_BLOCK_CALL_FUNC_ARGLIST(yielded, data))
 {
     latin1_encoding = rb_enc_find("ISO-8859-1");
@@ -1106,6 +1126,7 @@ static VALUE load_encodings(RB_BLOCK_CALL_FUNC_ARGLIST(yielded, data))
     // non-ASCII because Ruby skips the converter for plain ASCII strings
     str_to_utf8(rb_enc_str_new("\xE9", 1, latin1_encoding));
     str_to_utf8(rb_enc_str_new("\xE9\0", 2, utf16le_encoding));
+    str_to_utf8_replace(rb_enc_str_new("\x00\xD8", 2, utf16le_encoding));
     return Qnil;
 }
 
@@ -1335,7 +1356,7 @@ static void des_error_begin(void *arg)
 
 static void des_error_end(void *arg)
 {
-    VALUE error, h, message, stack, cause, newline;
+    VALUE error, h, message, stack, cause;
     DesCtx *c;
 
     c = arg;
@@ -1350,11 +1371,16 @@ static void des_error_end(void *arg)
     message = rb_hash_aref(h, rb_str_new_cstr("message"));
     stack = rb_hash_aref(h, rb_str_new_cstr("stack"));
     cause = rb_hash_aref(h, rb_str_new_cstr("cause"));
-    if (NIL_P(message))
-        message = rb_str_new_cstr("JS exception");
-    if (!NIL_P(stack)) {
-        newline = rb_str_new_cstr("\n");
-        message = rb_funcall(message, rb_intern("concat"), 2, newline, stack);
+    if (!RB_TYPE_P(message, T_STRING)) {
+        message = rb_utf8_str_new_literal("JS exception");
+    } else if (rb_enc_get(message) != rb_utf8_encoding()) {
+        message = str_to_utf8_replace(message);
+    }
+    if (RB_TYPE_P(stack, T_STRING)) {
+        if (rb_enc_get(stack) != rb_utf8_encoding())
+            stack = str_to_utf8_replace(stack);
+        rb_str_cat_cstr(message, "\n");
+        rb_str_append(message, stack);
     }
     rb_obj_call_init(error, 1, &message);
     if (!NIL_P(cause))
@@ -1379,13 +1405,37 @@ static void add_string(Ser *s, VALUE v)
     e = rb_enc_get(v);
     p = RSTRING_PTR(v);
     n = RSTRING_LEN(v);
-    if (e) {
-        if (!strcmp(e->name, "ISO-8859-1"))
-            return ser_string8(s, p, n);
-        if (!strcmp(e->name, "UTF-16LE"))
-            return ser_string16(s, p, n);
+    if (e == latin1_encoding)
+        return ser_string8(s, p, n);
+    if (e == utf16le_encoding) {
+        if (n & 1) {
+            bail(&s->err, "invalid UTF-16LE string");
+            return;
+        }
+        return ser_string16(s, p, n);
     }
-    return ser_string(s, p, n);
+    if (e && e != rb_utf8_encoding() &&
+        e != rb_usascii_encoding() &&
+        e != rb_ascii8bit_encoding()) {
+        int state;
+        VALUE utf8 = rb_protect(str_to_utf8, v, &state);
+        if (state) {
+            VALUE err = rb_errinfo();
+            if (RB_TYPE_P(err, T_OBJECT) && rb_obj_is_kind_of(err, rb_eEncodingError)) {
+                rb_set_errinfo(Qnil);
+                bail(&s->err, "cannot convert string to UTF-8");
+                return;
+            }
+            ser_reset(s);
+            rb_jump_tag(state);
+        }
+        p = RSTRING_PTR(utf8);
+        n = RSTRING_LEN(utf8);
+        ser_string(s, p, n);
+        RB_GC_GUARD(utf8);
+        return;
+    }
+    ser_string(s, p, n);
 }
 
 // Keep small values allocation-free while allowing large values up to a
@@ -1470,6 +1520,172 @@ static VALUE to_time(Ser *s, VALUE v)
     return v;
 }
 
+static VALUE str_scrub_utf8(VALUE v)
+{
+    return rb_funcall(v, rb_intern("scrub"), 0);
+}
+
+// Normalizes a Ruby String key to match the JS String value V8 produces after
+// deserialization, so duplicate canonical Map keys can be collapsed before
+// emitting V8's JSMap wire format (which forbids duplicate keys).
+static int canonical_map_key_string(Ser *s, VALUE v, VALUE *out)
+{
+    rb_encoding *e;
+    int state;
+
+    Check_Type(v, T_STRING);
+    e = rb_enc_get(v);
+    if (e == latin1_encoding) {
+        VALUE utf8 = rb_protect(str_to_utf8, v, &state);
+        if (state) {
+            VALUE err = rb_errinfo();
+            if (RB_TYPE_P(err, T_OBJECT) && rb_obj_is_kind_of(err, rb_eEncodingError)) {
+                rb_set_errinfo(Qnil);
+                return bail(&s->err, "cannot convert string to UTF-8");
+            }
+            ser_reset(s);
+            rb_jump_tag(state);
+        }
+        *out = utf8;
+        return 0;
+    }
+    if (e == utf16le_encoding) {
+        VALUE utf8;
+        if (RSTRING_LEN(v) & 1)
+            return bail(&s->err, "invalid UTF-16LE string");
+        utf8 = rb_protect(str_to_utf8, v, &state);
+        if (!state) {
+            *out = utf8;
+            return 0;
+        }
+        VALUE err = rb_errinfo();
+        if (RB_TYPE_P(err, T_OBJECT) && rb_obj_is_kind_of(err, rb_eEncodingError)) {
+            rb_set_errinfo(Qnil);
+            *out = v; // unpaired surrogate: stays UTF-16LE, cannot match any valid UTF-8
+            return 0;
+        }
+        ser_reset(s);
+        rb_jump_tag(state);
+    }
+    if (!e || e == rb_utf8_encoding() || e == rb_usascii_encoding() ||
+        e == rb_ascii8bit_encoding()) {
+        VALUE u;
+        if ((e == rb_utf8_encoding() || e == rb_usascii_encoding()) &&
+            rb_enc_str_coderange(v) != ENC_CODERANGE_BROKEN) {
+            *out = v;
+            return 0;
+        }
+        u = rb_utf8_str_new(RSTRING_PTR(v), RSTRING_LEN(v));
+        if (rb_enc_str_coderange(u) == ENC_CODERANGE_BROKEN) {
+            u = rb_protect(str_scrub_utf8, u, &state);
+            if (state) {
+                ser_reset(s);
+                rb_jump_tag(state);
+            }
+        }
+        *out = u;
+        return 0;
+    }
+    VALUE utf8 = rb_protect(str_to_utf8, v, &state);
+    if (state) {
+        VALUE err = rb_errinfo();
+        if (RB_TYPE_P(err, T_OBJECT) && rb_obj_is_kind_of(err, rb_eEncodingError)) {
+            rb_set_errinfo(Qnil);
+            return bail(&s->err, "cannot convert string to UTF-8");
+        }
+        ser_reset(s);
+        rb_jump_tag(state);
+    }
+    *out = utf8;
+    return 0;
+}
+
+// Computes the canonical JS SameValueZero key for a Ruby Hash key serialized
+// as a JS Map entry. Sets |*out = Qundef| for values that always produce a
+// distinct fresh JS object (Date, Uint8Array). Sets |*is_obj = true| for
+// reference-tracked containers (Array, Hash) whose canonical key is rb_obj_id.
+static int canonical_map_key(Ser *s, VALUE *kp, VALUE nan_key, VALUE *out, bool *is_obj)
+{
+    VALUE k = *kp, t;
+
+    *is_obj = false;
+    switch (TYPE(k)) {
+    case T_NIL:
+    case T_UNDEF:
+    case T_TRUE:
+    case T_FALSE:
+    case T_BIGNUM:
+        *out = k;
+        return 0;
+    case T_FIXNUM:
+        {
+            int64_t iv = FIX2LONG(k);
+            if (iv > INT64_MIN/1024 && iv <= INT64_MAX/1024)
+                *out = DBL2NUM((double)iv); // JS Number (matches Float keys)
+            else
+                *out = k; // JS BigInt (distinct from Number)
+        }
+        return 0;
+    case T_FLOAT:
+        {
+            double d = RFLOAT_VALUE(k);
+            if (isnan(d))
+                *out = nan_key;
+            else if (d == 0.0)
+                *out = DBL2NUM(0.0); // canonicalizes +0.0, -0.0, and integer 0
+            else
+                *out = k;
+        }
+        return 0;
+    case T_SYMBOL:
+        return canonical_map_key_string(s, rb_sym2str(k), out);
+    case T_STRING:
+        return canonical_map_key_string(s, k, out);
+    case T_ARRAY:
+    case T_HASH:
+        *is_obj = true;
+        *out = rb_obj_id(k);
+        return 0;
+    case T_DATA:
+        if (NIL_P(date_time_class) && rb_const_defined(rb_cObject, rb_intern("DateTime")))
+            date_time_class = rb_const_get(rb_cObject, rb_intern("DateTime"));
+        if (NIL_P(date_class) && rb_const_defined(rb_cObject, rb_intern("Date")))
+            date_class = rb_const_get(rb_cObject, rb_intern("Date"));
+        if (date_time_class == CLASS_OF(k) || date_class == CLASS_OF(k)) {
+            t = to_time(s, k);
+            if (t != Qundef)
+                k = t;
+        }
+        if (rb_obj_is_kind_of(k, rb_cTime)) {
+            *kp = k;
+            *out = Qundef;
+            return 0;
+        }
+        *out = rb_utf8_str_new_literal("Undefined Conversion");
+        return 0;
+    case T_OBJECT:
+        t = to_time(s, k);
+        if (t != Qundef) {
+            if (rb_obj_is_kind_of(t, rb_cTime)) {
+                *kp = t;
+                *out = Qundef;
+                return 0;
+            }
+            snprintf(s->err, sizeof(s->err), "unsupported type %s", rb_class2name(CLASS_OF(t)));
+            return -1;
+        }
+        if (!NIL_P(binary_class) && rb_obj_is_kind_of(k, binary_class)) {
+            *out = Qundef;
+            return 0;
+        }
+        snprintf(s->err, sizeof(s->err), "unsupported type %s", rb_class2name(CLASS_OF(k)));
+        return -1;
+    default:
+        snprintf(s->err, sizeof(s->err), "unsupported type %x", TYPE(k));
+        return -1;
+    }
+}
+
 static int serialize1(Ser *s, VALUE refs, VALUE v, int depth)
 {
     VALUE a, t, id;
@@ -1502,6 +1718,7 @@ static int serialize1(Ser *s, VALUE refs, VALUE v, int depth)
             VALUE obj_id = rb_obj_id(v);
             id = rb_hash_lookup(refs, obj_id);
             if (NIL_P(id)) {
+                bool as_object = true;
                 a = rb_ary_new();
                 n = rb_hash_size_num(v);
                 rb_hash_aset(refs, obj_id, LONG2FIX(s->next_id));
@@ -1509,14 +1726,23 @@ static int serialize1(Ser *s, VALUE refs, VALUE v, int depth)
                 for (i = 0; i < 2*n; i += 2) {
                     t = rb_ary_entry(a, i);
                     switch (TYPE(t)) {
-                    case T_FIXNUM:
                     case T_STRING:
                     case T_SYMBOL:
                         continue;
+                    case T_FIXNUM:
+                        {
+                            int64_t iv = FIX2LONG(t);
+                            if (iv > INT64_MIN/1024 && iv <= INT64_MAX/1024)
+                                continue;
+                        }
+                        break;
                     }
+                    as_object = false;
                     break;
                 }
-                if (i == 2*n) {
+                if (as_object) {
+                    if (n > UINT32_MAX)
+                        return bail(&s->err, "hash too big");
                     ser_object_begin(s);
                     for (i = 0; i < 2*n; i += 2) {
                         if (serialize1(s, refs, rb_ary_entry(a, i+0), depth + 1))
@@ -1524,9 +1750,54 @@ static int serialize1(Ser *s, VALUE refs, VALUE v, int depth)
                         if (serialize1(s, refs, rb_ary_entry(a, i+1), depth + 1))
                             return -1;
                     }
-                    ser_object_end(s, n);
+                    ser_object_end(s, (uint32_t)n);
                 } else {
-                    return bail(&s->err, "TODO serialize as Map");
+                    // V8's ValueDeserializer::ReadJSMap assumes serialized Map
+                    // keys are already canonical and duplicate-free. Collapse
+                    // canonical collisions with last-write-wins (preserving
+                    // insertion order like JS Map#set).
+                    if (n > UINT32_MAX / 2)
+                        return bail(&s->err, "hash too big");
+                    VALUE seen = rb_hash_new();
+                    VALUE seen_objs = rb_hash_new();
+                    VALUE nan_key = rb_obj_alloc(rb_cObject);
+                    VALUE dedup = rb_ary_new_capa(2*n);
+                    size_t out_n = 0;
+
+                    for (i = 0; i < 2*n; i += 2) {
+                        VALUE k = rb_ary_entry(a, i+0);
+                        VALUE val = rb_ary_entry(a, i+1);
+                        VALUE ckey = Qundef;
+                        bool is_obj = false;
+                        if (canonical_map_key(s, &k, nan_key, &ckey, &is_obj))
+                            return -1;
+                        if (ckey != Qundef) {
+                            VALUE table = is_obj ? seen_objs : seen;
+                            VALUE slot = rb_hash_lookup(table, ckey);
+                            if (!NIL_P(slot)) {
+                                rb_ary_store(dedup, FIX2LONG(slot) + 1, val);
+                                continue;
+                            }
+                            rb_hash_aset(table, ckey, LONG2FIX(2*out_n));
+                        }
+                        rb_ary_push(dedup, k);
+                        rb_ary_push(dedup, val);
+                        out_n++;
+                    }
+                    ser_map_begin(s);
+                    for (i = 0; i < 2*out_n; i += 2) {
+                        t = rb_ary_entry(dedup, i+0);
+                        // V8's CanonicalizeCollectionKey CHECKs that a HeapNumber
+                        // Map key is not 0.0 (neither +0.0 nor -0.0); emit Smi 0.
+                        if (RB_TYPE_P(t, T_FLOAT) && RFLOAT_VALUE(t) == 0.0) {
+                            ser_int(s, 0);
+                        } else if (serialize1(s, refs, t, depth + 1)) {
+                            return -1;
+                        }
+                        if (serialize1(s, refs, rb_ary_entry(dedup, i+1), depth + 1))
+                            return -1;
+                    }
+                    ser_map_end(s, (uint32_t)out_n);
                 }
             } else {
                 ser_object_ref(s, FIX2LONG(id));
@@ -1544,7 +1815,7 @@ static int serialize1(Ser *s, VALUE refs, VALUE v, int depth)
             if (t != Qundef)
                 v = t;
         }
-        if (rb_cTime == CLASS_OF(v)) {
+        if (rb_obj_is_kind_of(v, rb_cTime)) {
             struct timeval tv = rb_time_timeval(v);
             ser_date(s, tv.tv_sec*1e3 + tv.tv_usec/1e3);
         } else {
@@ -1759,22 +2030,16 @@ static void v8_timedwait(Context *c, const uint8_t *p, size_t n,
 {
     bool owns_watchdog = v8_start_watchdog(c);
     func(c->pst, p, n);
-    if (owns_watchdog && v8_stop_watchdog(c) && c->wd.pump_recovery) {
-        // Give the callback and the rest of the pump one fresh timeout window.
-        // The enclosing pump stops this watchdog, not the nested eval/call.
-        v8_start_watchdog(c);
-    }
+    if (owns_watchdog)
+        v8_stop_watchdog(c);
 }
 
-static void v8_dispatch_pump(Context *c)
+static void v8_timedwait0(Context *c, void (*func)(struct State *pst))
 {
-    bool owns_recovery = !c->wd.active && !c->wd.pump_recovery;
-    if (owns_recovery) c->wd.pump_recovery = true;
-    engine_api.v8_pump_message_loop(c->pst);
-    if (owns_recovery) {
-        if (c->wd.active) v8_stop_watchdog(c);
-        c->wd.pump_recovery = false;
-    }
+    bool owns_watchdog = v8_start_watchdog(c);
+    func(c->pst);
+    if (owns_watchdog)
+        v8_stop_watchdog(c);
 }
 
 static void dispatch1(Context *c, const uint8_t *p, size_t n)
@@ -1783,14 +2048,14 @@ static void dispatch1(Context *c, const uint8_t *p, size_t n)
 
     assert(n > 0);
     switch (*p) {
-    case 'A': return engine_api.v8_attach(c->pst, p+1, n-1);
+    case 'A': return v8_timedwait(c, p+1, n-1, engine_api.v8_attach);
     case 'C': return v8_timedwait(c, p+1, n-1, engine_api.v8_call);
     case 'D': return v8_timedwait(c, p+1, n-1, engine_api.v8_call_await);
     case 'E': return v8_timedwait(c, p+1, n-1, engine_api.v8_eval);
     case 'F': return v8_timedwait(c, p+1, n-1, engine_api.v8_eval_await);
     case 'H': return engine_api.v8_heap_snapshot(c->pst);
-    case 'M': return engine_api.v8_perform_microtask_checkpoint(c->pst);
-    case 'P': return v8_dispatch_pump(c);
+    case 'M': return v8_timedwait0(c, engine_api.v8_perform_microtask_checkpoint);
+    case 'P': return v8_timedwait0(c, engine_api.v8_pump_message_loop);
     case 'S': return engine_api.v8_heap_stats(c->pst);
     case 'T': return engine_api.v8_snapshot(c->pst, p+1, n-1);
     case 'W': return engine_api.v8_warmup(c->pst, p+1, n-1);
@@ -2041,6 +2306,8 @@ VALUE deserialize1(const uint8_t *p, size_t n, int transcode_latin1)
         rb_raise(runtime_error, "%s", d.err);
     if (d.tos != d.stack) // should not happen
         rb_raise(runtime_error, "parse stack not empty");
+    if (d.tos->a == Qundef)
+        rb_raise(runtime_error, "input too short");
     return d.tos->a;
 }
 
@@ -2279,6 +2546,40 @@ fail:
         if (!call_is_active(a))
             rb_exc_raise(a->exception);
     }
+    if (!NIL_P(r)) {
+        rb_encoding *e = rb_enc_get(r);
+        if (e && e != rb_utf8_encoding() && e != rb_usascii_encoding()) {
+            VALUE utf8 = rb_protect(str_to_utf8, r, &exc);
+            if (!exc) {
+                r = utf8;
+            } else {
+                VALUE cerr = rb_errinfo();
+                if (RB_TYPE_P(cerr, T_OBJECT) && rb_obj_is_kind_of(cerr, rb_eEncodingError)) {
+                    rb_set_errinfo(Qnil);
+                    if (e != rb_ascii8bit_encoding()) {
+                        utf8 = rb_protect(str_to_utf8_replace, r, &exc);
+                        if (!exc) {
+                            r = utf8;
+                        } else {
+                            cerr = rb_errinfo();
+                            if (RB_TYPE_P(cerr, T_OBJECT) && rb_obj_is_kind_of(cerr, rb_eEncodingError)) {
+                                rb_set_errinfo(Qnil);
+                                r = Qnil;
+                            } else {
+                                a->exception = callback_exception(a, exc);
+                                r = Qnil;
+                            }
+                        }
+                    }
+                } else {
+                    a->exception = callback_exception(a, exc);
+                    r = Qnil;
+                }
+            }
+            if (!call_is_active(a))
+                rb_exc_raise(a->exception);
+        }
+    }
     ser_init0(&s);   // ruby exception pending
     w_byte(&s, 'e'); // send ruby error message to v8 thread
     // V8 strings max out just under 2^29 characters, and >= 2 GiB truncates
@@ -2497,7 +2798,12 @@ static void context_end_call(Context *c)
     // Reply to any pending JS->Ruby callback with an 'e' marker plus message
     // so V8 throws, unwinds, and reaches its normal termination cleanup.
     static const uint8_t terminated[] = "eterminated";
+    Operation *op = c->calls;
 
+    if (!op->v8_pending) {
+        context_pop_call(c);
+        return;
+    }
     c->ending = 1;
     if (!atomic_load(&c->quit)) {
         if (c->pst)
@@ -2613,10 +2919,55 @@ static int context_begin_call(Context *c, struct rendezvous_nogvl *a)
     if (owner && !c->in_callback)
         return RENDEZVOUS_BUSY;
     a->op->outer = c->calls;
+    a->op->v8_pending = 0;
     c->calls = a->op;
     atomic_store(&a->op->context, c);
     c->in_callback = 0;
     return 0;
+}
+
+static VALUE source_map_commit_do(VALUE arg)
+{
+    struct source_map_args *sm = (void *)arg;
+    return rb_funcall(sm->maps, rb_intern("commit"), 2, sm->name, sm->key);
+}
+
+static void *rendezvous_source_map_commit(void *arg)
+{
+    struct rendezvous_nogvl *a = arg;
+    int state;
+
+    a->source_maps->committed = 1;
+    if (!call_is_active(a) || atomic_load(&a->context->quit))
+        return NULL;
+    rb_protect(source_map_commit_do, (VALUE)a->source_maps, &state);
+    if (state)
+        a->gvl_jump_tag = state;
+    return NULL;
+}
+
+static VALUE source_map_snapshot_do(VALUE arg)
+{
+    struct source_map_args *sm = (void *)arg;
+    if (!NIL_P(sm->name))
+        return rb_funcall(sm->maps, rb_intern("snapshot"), 2, sm->name, sm->key);
+    return rb_funcall(sm->maps, rb_intern("snapshot"), 0);
+}
+
+static void *rendezvous_source_map_snapshot(void *arg)
+{
+    struct rendezvous_nogvl *a = arg;
+    int state;
+    VALUE snap;
+
+    if (!call_is_active(a))
+        return NULL;
+    snap = rb_protect(source_map_snapshot_do, (VALUE)a->source_maps, &state);
+    if (state)
+        a->gvl_jump_tag = state;
+    else
+        a->source_maps->snapshot = snap;
+    return NULL;
 }
 
 // Waits until V8 needs this ruby thread, or it's time to look at the timeout. Can return
@@ -2674,6 +3025,39 @@ next:
         a->finished = 1;
         return (void *)(intptr_t)ECANCELED;
     }
+    if (a->source_maps && !NIL_P(a->source_maps->maps) &&
+        !NIL_P(a->source_maps->name) && !a->source_maps->committed) {
+        // Commit source map changes only after this call owns the context so
+        // waiting threads cannot overwrite maps used by an in-flight eval.
+        pthread_mutex_unlock(&c->mtx);
+        rb_thread_call_with_gvl(rendezvous_source_map_commit, a);
+        if (a->op->pid != getpid()) {
+            buf_reset(a->req);
+            a->finished = 1;
+            return (void *)(intptr_t)RENDEZVOUS_FORKED;
+        }
+        pthread_mutex_lock(&c->mtx);
+        if (atomic_load(&a->op->context) != c) {
+            buf_reset(a->req);
+            pthread_mutex_unlock(&c->mtx);
+            a->finished = 1;
+            return (void *)(intptr_t)RENDEZVOUS_CALL_ENDED;
+        }
+        if (a->gvl_jump_tag) {
+            buf_reset(a->req);
+            context_pop_call(c);
+            pthread_mutex_unlock(&c->mtx);
+            a->finished = 1;
+            return (void *)(intptr_t)RENDEZVOUS_GVL_JUMP;
+        }
+        if (atomic_load(&c->quit)) {
+            buf_reset(a->req);
+            context_pop_call(c);
+            pthread_mutex_unlock(&c->mtx);
+            a->finished = 1;
+            return (void *)(intptr_t)ECANCELED;
+        }
+    }
     // It can have passed during a callback or signal handler. JS must not continue then.
     context_enforce_timeout(c);
     if (a->req->len) {
@@ -2692,6 +3076,7 @@ next:
         }
         if (a->attach_id >= 0)
             atomic_store(&a->op->attach_sent, 1);
+        a->op->v8_pending = 1;
         hand_over(c, &c->to_v8);
     }
     while (!c->res_ready && !atomic_load(&a->interrupted) && !atomic_load(&c->quit))
@@ -2725,6 +3110,32 @@ next:
             return (void *)(intptr_t)RENDEZVOUS_CALL_ENDED;
         }
         goto next;
+    }
+    a->op->v8_pending = 0;
+    if (a->source_maps && !NIL_P(a->source_maps->maps)) {
+        // Capture an immutable snapshot before releasing c->calls so a waiting
+        // eval or dispose cannot mutate @source_maps before error resolution.
+        pthread_mutex_unlock(&c->mtx);
+        rb_thread_call_with_gvl(rendezvous_source_map_snapshot, a);
+        if (a->op->pid != getpid()) {
+            buf_reset(a->res);
+            a->finished = 1;
+            return (void *)(intptr_t)RENDEZVOUS_FORKED;
+        }
+        pthread_mutex_lock(&c->mtx);
+        if (atomic_load(&a->op->context) != c) {
+            buf_reset(a->res);
+            pthread_mutex_unlock(&c->mtx);
+            a->finished = 1;
+            return (void *)(intptr_t)RENDEZVOUS_CALL_ENDED;
+        }
+        if (a->gvl_jump_tag) {
+            buf_reset(a->res);
+            context_pop_call(c);
+            pthread_mutex_unlock(&c->mtx);
+            a->finished = 1;
+            return (void *)(intptr_t)RENDEZVOUS_GVL_JUMP;
+        }
     }
     context_pop_call(c);
     pthread_mutex_unlock(&c->mtx);
@@ -2781,8 +3192,11 @@ static VALUE rendezvous_no_des_body1(VALUE arg)
         // raises real asynchronous exceptions (Timeout, Thread#raise, kill).
         atomic_store(&a->interrupted, 0);
         r = rb_nogvl(rendezvous_nogvl, a, rendezvous_ubf, a, RB_NOGVL_INTR_FAIL);
-        if (a->finished || (r && (int)(intptr_t)r != EINTR))
+        if (a->finished || (r && (int)(intptr_t)r != EINTR)) {
+            if (a->gvl_jump_tag)
+                rb_jump_tag(a->gvl_jump_tag);
             return LONG2NUM((long)(intptr_t)r);
+        }
         rb_thread_check_ints();
         if (a->op->pid != getpid())
             return LONG2NUM(RENDEZVOUS_FORKED);
@@ -2862,7 +3276,8 @@ static VALUE rendezvous_no_des_ensure(VALUE arg)
     return Qnil;
 }
 
-static VALUE rendezvous_no_des(Context *c, Buf *req, Buf *res, int32_t attach_id)
+static VALUE rendezvous_no_des_ex(Context *c, Buf *req, Buf *res, int32_t attach_id,
+                                  struct source_map_args *source_maps)
 {
     const char *err;
     int r;
@@ -2889,10 +3304,12 @@ static VALUE rendezvous_no_des(Context *c, Buf *req, Buf *res, int32_t attach_id
     a.started = 0;
     a.finished = 0;
     a.killed = 0;
+    a.gvl_jump_tag = 0;
     a.attach_id = attach_id;
     a.op = NULL;
     a.op_holder = Qnil;
     a.exception = Qnil;
+    a.source_maps = source_maps;
     rv = rb_ensure(rendezvous_no_des_body, (VALUE)&a,
                    rendezvous_no_des_ensure, (VALUE)&a);
     RB_GC_GUARD(a.op_holder);
@@ -2915,6 +3332,11 @@ static VALUE rendezvous_no_des(Context *c, Buf *req, Buf *res, int32_t attach_id
     return a.exception;
 }
 
+static VALUE rendezvous_no_des(Context *c, Buf *req, Buf *res, int32_t attach_id)
+{
+    return rendezvous_no_des_ex(c, req, res, attach_id, NULL);
+}
+
 static void check_response_size(Buf *res)
 {
     if (!is_too_big(res))
@@ -2925,13 +3347,14 @@ static void check_response_size(Buf *res)
 
 // send request to & receive reply from v8 thread; takes ownership of |req|
 // can raise exceptions and longjmp away but won't leak |req|
-static VALUE rendezvous2(Context *c, Buf *req, int transcode_latin1, int32_t attach_id)
+static VALUE rendezvous_ex(Context *c, Buf *req, int transcode_latin1, int32_t attach_id,
+                           struct source_map_args *source_maps)
 {
     VALUE r;
     Buf res = {0}; // clears what functions left here since clear_stack
     int exc;
 
-    r = rendezvous_no_des(c, req, &res, attach_id); // takes ownership of |req|
+    r = rendezvous_no_des_ex(c, req, &res, attach_id, source_maps); // takes ownership of |req|
     check_response_size(&res);
     // if js land didn't handle exception from ruby callback, re-raise it now
     if (res.len == 1 && *res.buf == 'e') {
@@ -2952,7 +3375,7 @@ static VALUE rendezvous2(Context *c, Buf *req, int transcode_latin1, int32_t att
 
 static VALUE rendezvous1(Context *c, Buf *req, int transcode_latin1)
 {
-    return rendezvous2(c, req, transcode_latin1, -1);
+    return rendezvous_ex(c, req, transcode_latin1, -1, NULL);
 }
 
 static VALUE rendezvous(Context *c, Buf *req)
@@ -2966,10 +3389,19 @@ static void check_response_type(VALUE v, int type)
         rb_raise(internal_error, "unexpected response");
 }
 
-static void raise_exception_with_message(VALUE klass, VALUE e, VALUE source_maps)
+static void source_maps_release(struct source_map_args *sm)
+{
+    if (sm && !NIL_P(sm->maps) && !NIL_P(sm->snapshot)) {
+        rb_funcall(sm->maps, rb_intern("release_snapshot"), 1, sm->snapshot);
+        sm->snapshot = Qnil;
+    }
+}
+
+static void raise_exception_with_message(VALUE klass, VALUE e, struct source_map_args *sm)
 {
     long n;
     VALUE exc, message, stack = Qnil, value = Qundef;
+    VALUE source_maps = sm ? sm->snapshot : Qnil;
 
     if (RB_TYPE_P(e, T_ARRAY)) {
         if (RARRAY_LEN(e) > 2) // see add_error_value
@@ -2995,27 +3427,33 @@ static void raise_exception_with_message(VALUE klass, VALUE e, VALUE source_maps
         }
         exc = rb_exc_new_str(klass, message);
     }
+    source_maps_release(sm);
     if (value != Qundef)
         rb_iv_set(exc, "@error_value", value);
     rb_exc_raise(exc);
 }
 
-static void handle_exception(VALUE self, VALUE e)
+static void handle_exception(VALUE e, struct source_map_args *sm)
 {
     const char *s;
     VALUE klass, message;
     long n;
 
-    if (NIL_P(e))
+    if (NIL_P(e)) {
+        source_maps_release(sm);
         return;
+    }
     message = RB_TYPE_P(e, T_ARRAY) ? rb_ary_entry(e, 0) : e;
     message = StringValue(message);
     n = RSTRING_LEN(message);
-    if (n == 0)
+    if (n == 0) {
+        source_maps_release(sm);
         return;
+    }
     s = RSTRING_PTR(message);
     switch ((unsigned char)*s) {
     case NO_ERROR:
+        source_maps_release(sm);
         return;
     case INTERNAL_ERROR:
         klass = internal_error;
@@ -3033,9 +3471,10 @@ static void handle_exception(VALUE self, VALUE e)
         klass = terminated_error;
         break;
     default:
+        source_maps_release(sm);
         rb_raise(internal_error, "bad error class %02x", (unsigned char)*s);
     }
-    raise_exception_with_message(klass, e, rb_ivar_get(self, rb_intern("@source_maps")));
+    raise_exception_with_message(klass, e, sm);
 }
 
 static VALUE context_alloc(VALUE klass)
@@ -3328,21 +3767,27 @@ VALUE context_attach1(VALUE self, VALUE name, VALUE proc)
     if ((err = context_fork_error(c)))
         rb_raise(fork_error, "%s", err);
     Check_Type(name, T_STRING);
-    context_collect_procs(c);
-    id = (int32_t)context_add_proc(c, proc);
+    struct source_map_args sm = {
+        rb_ivar_get(self, rb_intern("@source_maps")),
+        Qnil, Qnil, Qnil, 0,
+    };
+    // Serialize name before reserving a callback id so any transcoding error
+    // or async jump cannot leak the proc slot in c->procs.
     // request is (A)ttach, native-endian id, name
     ser_init0(&s);
     w_byte(&s, 'A');
-    w(&s, &id, sizeof(id));
+    w(&s, &id, sizeof(id)); // patched below once name serialization succeeds
     ser_header(&s);
     add_string(&s, name);
-    if (*s.err) {
-        context_free_proc(c, id);
-        check_request(&s);
-    }
-    // response is an exception or undefined; rendezvous2 owns |s.b| and |id| until sent
-    e = rendezvous2(c, &s.b, /*transcode_latin1*/1, id);
-    handle_exception(self, e);
+    check_request(&s);
+    context_collect_procs(c);
+    id = (int32_t)context_add_proc(c, proc);
+    memcpy(s.b.buf + 1, &id, sizeof(id));
+    // response is an exception or undefined; rendezvous_ex owns |s.b| and |id| until sent
+    e = rendezvous_ex(c, &s.b, /*transcode_latin1*/1, id, &sm);
+    handle_exception(e, &sm);
+    RB_GC_GUARD(sm.maps);
+    RB_GC_GUARD(sm.snapshot);
     return RB_GC_GUARD(r); // not a constant; see clear_stack
 }
 
@@ -3498,10 +3943,16 @@ VALUE context_call_common(int argc, VALUE *argv, VALUE self, char op)
         rb_raise(runtime_error, "Context.call: %s", s.err);
     }
     // response is [result, err] array
-    a = rendezvous(c, &s.b); // takes ownership of |s.b|
+    struct source_map_args sm = {
+        rb_ivar_get(self, rb_intern("@source_maps")),
+        Qnil, Qnil, Qnil, 0,
+    };
+    a = rendezvous_ex(c, &s.b, /*transcode_latin1*/1, -1, &sm); // takes ownership of |s.b|
     check_response_type(a, T_ARRAY);
     e = rb_ary_pop(a);
-    handle_exception(self, e);
+    handle_exception(e, &sm);
+    RB_GC_GUARD(sm.maps);
+    RB_GC_GUARD(sm.snapshot);
     return rb_ary_pop(a);
 }
 
@@ -3520,7 +3971,8 @@ static VALUE context_call_await(int argc, VALUE *argv, VALUE self)
 static __attribute__((noinline))
 VALUE context_eval_common(int argc, VALUE *argv, VALUE self, char op)
 {
-    VALUE a, e, source, filename, kwargs;
+    VALUE a, e, source, filename, orig_filename, kwargs, prepared;
+    struct source_map_args sm = { Qnil, Qnil, Qnil, Qnil, 0 };
     bool is_module;
     Context *c;
     Ser s;
@@ -3537,14 +3989,23 @@ VALUE context_eval_common(int argc, VALUE *argv, VALUE self, char op)
     if (is_module && op != 'F')
         rb_raise(rb_eArgError, "module: true requires eval_await");
     if (NIL_P(filename)) {
+        orig_filename = Qnil;
         filename = rb_str_new_cstr("<eval>");
     } else {
-        VALUE maps = rb_ivar_get(self, rb_intern("@source_maps"));
         Check_Type(filename, T_STRING);
-        if (!NIL_P(maps) && !atomic_load(&c->quit)) {
-            source = rb_funcall(maps, rb_intern("register"), 2, filename, source);
-            Check_Type(source, T_STRING);
-        }
+        // Snapshot mutable filenames once so V8 serialization and source-map
+        // preparation/commit always observe the exact same string.
+        filename = rb_str_new_frozen(filename);
+        orig_filename = filename;
+    }
+    sm.maps = rb_ivar_get(self, rb_intern("@source_maps"));
+    if (!NIL_P(sm.maps) && !atomic_load(&c->quit)) {
+        prepared = rb_funcall(sm.maps, rb_intern("prepare"), 2, orig_filename, source);
+        Check_Type(prepared, T_ARRAY);
+        source = rb_ary_entry(prepared, 0);
+        Check_Type(source, T_STRING);
+        sm.name = rb_ary_entry(prepared, 1);
+        sm.key = rb_ary_entry(prepared, 2);
     }
     // request is (E)val or (F) eval_await, [filename, source, is_module] array
     ser_init1(&s, op);
@@ -3555,10 +4016,14 @@ VALUE context_eval_common(int argc, VALUE *argv, VALUE self, char op)
     ser_array_end(&s, 3);
     check_request(&s);
     // response is [result, errname] array
-    a = rendezvous(c, &s.b); // takes ownership of |s.b|
+    a = rendezvous_ex(c, &s.b, /*transcode_latin1*/1, -1, &sm); // takes ownership of |s.b|
     check_response_type(a, T_ARRAY);
     e = rb_ary_pop(a);
-    handle_exception(self, e);
+    handle_exception(e, &sm);
+    RB_GC_GUARD(sm.maps);
+    RB_GC_GUARD(sm.name);
+    RB_GC_GUARD(sm.key);
+    RB_GC_GUARD(sm.snapshot);
     return rb_ary_pop(a);
 }
 
@@ -3642,6 +4107,10 @@ static VALUE context_heap_snapshot(VALUE self)
 static __attribute__((noinline))
 VALUE context_run_jobs(VALUE self, char op)
 {
+    struct source_map_args sm = {
+        rb_ivar_get(self, rb_intern("@source_maps")),
+        Qnil, Qnil, Qnil, 0,
+    };
     Context *c;
     Buf b;
     VALUE result;
@@ -3649,11 +4118,15 @@ VALUE context_run_jobs(VALUE self, char op)
     TypedData_Get_Struct(self, Context, &context_type, c);
     buf_init(&b);
     buf_putc(&b, op);
-    result = rendezvous(c, &b); // nil or bool, [result, err] on error
+    result = rendezvous_ex(c, &b, /*transcode_latin1*/1, -1, &sm); // nil or bool, [result, err] on error
     if (RB_TYPE_P(result, T_ARRAY)) {
-        handle_exception(self, rb_ary_pop(result));
+        handle_exception(rb_ary_pop(result), &sm);
         result = rb_ary_pop(result);
+    } else {
+        source_maps_release(&sm);
     }
+    RB_GC_GUARD(sm.maps);
+    RB_GC_GUARD(sm.snapshot);
     return result;
 }
 
@@ -3863,103 +4336,187 @@ static void *single_threaded_init(void *arg)
                                      c->max_memory, c->options);
 }
 
-static VALUE context_initialize(int argc, VALUE *argv, VALUE self)
+struct context_init_body_arg
 {
-    VALUE kwargs, a, k, v;
-    const char *cause, *err;
-    pthread_t thr;
-    Snapshot *ss;
+    VALUE self;
     Context *c;
-    char *s;
+    Operation *op;
+    VALUE op_holder;
+    long idle_gc;
+    long max_memory;
+    long timeout;
+    int options;
+    bool source_maps;
+    VALUE snapshot_blob;
+    VALUE maps;
+};
+
+static VALUE context_initialize_ensure(VALUE arg)
+{
+    struct context_init_body_arg *a = (void *)arg;
+
+    a->c->initializing = 0;
+    if (!NIL_P(a->op_holder))
+        operation_finish(&a->op_holder);
+    return Qnil;
+}
+
+static VALUE context_initialize_body(VALUE arg)
+{
+    struct context_init_body_arg *a = (void *)arg;
+    const char *cause = NULL, *err;
+    pthread_t thr;
+    Context *c = a->c;
     int r;
 
-    TypedData_Get_Struct(self, Context, &context_type, c);
+    // Run all potentially reentrant Ruby preparation before entering the gate
+    // and performing the final native state checks.
+    if (a->source_maps) {
+        VALUE klass = rb_const_get(context_class, rb_intern("SourceMaps"));
+        a->maps = rb_class_new_instance(0, NULL, klass);
+    }
+    a->op = operation_new(&a->op_holder);
+    gate_enter(a->op, /*ends_others*/0);
+    // No arbitrary Ruby calls after this point until V8 startup completes.
     if (c->initialized)
         rb_raise(mini_racer_error, "context already initialized");
     if (atomic_load(&c->quit))
         rb_raise(context_disposed_error, "disposed context");
-    rb_scan_args(argc, argv, ":", &kwargs);
-    if (NIL_P(kwargs))
-        goto init;
-    a = rb_ary_new();
-    rb_hash_foreach(kwargs, collect, a);
-    while (RARRAY_LENINT(a)) {
-        v = rb_ary_pop(a);
-        k = rb_ary_pop(a);
-        Check_Type(k, T_SYMBOL); // Context.new(**{"timeout" => 1}) is valid ruby
-        k = rb_sym2str(k);
-        s = RSTRING_PTR(k);
-        if (!strcmp(s, "ensure_gc_after_idle")) {
-            Check_Type(v, T_FIXNUM);
-            c->idle_gc = FIX2LONG(v);
-            if (c->idle_gc < 0 || c->idle_gc > INT32_MAX)
-                rb_raise(rb_eArgError, "bad ensure_gc_after_idle");
-        } else if (!strcmp(s, "max_memory")) {
-            Check_Type(v, T_FIXNUM);
-            c->max_memory = FIX2LONG(v);
-            if (c->max_memory < 0 || c->max_memory >= UINT32_MAX)
-                rb_raise(rb_eArgError, "bad max_memory");
-        } else if (!strcmp(s, "marshal_stack_depth")) { // backcompat, ignored
-            Check_Type(v, T_FIXNUM);
-        } else if (!strcmp(s, "timeout")) {
-            Check_Type(v, T_FIXNUM);
-            c->timeout = FIX2LONG(v);
-            if (c->timeout < 0 || c->timeout > INT32_MAX)
-                rb_raise(rb_eArgError, "bad timeout");
-        } else if (!strcmp(s, "snapshot")) {
-            if (NIL_P(v))
-                continue;
-            TypedData_Get_Struct(v, Snapshot, &snapshot_type, ss);
-            if (buf_put(&c->snapshot, RSTRING_PTR(ss->blob), RSTRING_LENINT(ss->blob)))
-                rb_raise(runtime_error, "out of memory");
-        } else if (!strcmp(s, "verbose_exceptions")) {
-            if (RTEST(v)) c->options |= MINI_RACER_VERBOSE_EXCEPTIONS;
-        } else if (!strcmp(s, "raise_on_unhandled_rejection")) {
-            if (RTEST(v)) c->options |= MINI_RACER_RAISE_ON_UNHANDLED_REJECTION;
-        } else if (!strcmp(s, "capture_error_values")) {
-            if (v != Qtrue && v != Qfalse)
-                rb_raise(rb_eArgError, "capture_error_values must be true or false");
-            if (v == Qtrue) c->options |= MINI_RACER_CAPTURE_ERROR_VALUES;
-        } else if (!strcmp(s, "source_maps")) {
-            if (v != Qtrue && v != Qfalse)
-                rb_raise(rb_eArgError, "source_maps must be true or false");
-            if (v == Qtrue) {
-                VALUE klass = rb_const_get(context_class, rb_intern("SourceMaps"));
-                rb_ivar_set(self, rb_intern("@source_maps"), rb_class_new_instance(0, NULL, klass));
-            }
-        } else {
-            rb_raise(runtime_error, "bad keyword: %s", s);
-        }
-    }
-init:
     if ((err = context_fork_error(c)))
         rb_raise(fork_error, "%s", err);
+
+    buf_reset(&c->snapshot);
+    atomic_store(&c->snapshot_size, 0);
+    if (!NIL_P(a->snapshot_blob)) {
+        if (buf_put(&c->snapshot, RSTRING_PTR(a->snapshot_blob),
+                    RSTRING_LENINT(a->snapshot_blob)))
+            rb_raise(runtime_error, "out of memory");
+    }
+    c->idle_gc = a->idle_gc;
+    c->max_memory = a->max_memory;
+    c->timeout = a->timeout;
+    c->options = a->options;
     atomic_store(&c->snapshot_size, c->snapshot.len);
+
+    // Keep the GVL held across V8 initialization so a concurrent plain fork()
+    // in another Ruby thread cannot split V8/platform startup mid-flight.
     if (single_threaded) {
         void *pst = NULL;
         v8_once_init();
         // Run V8 init on a real pthread stack so calling Context/Snapshot
         // creation from a Fiber does not fail V8's central-stack check.
-        if ((r = v8_thread_create(&thr, single_threaded_init, c, 0, &cause)))
-            goto fail;
+        if ((r = v8_thread_create(&thr, single_threaded_init, c, 0, &cause))) {
+            buf_reset(&c->snapshot);
+            atomic_store(&c->snapshot_size, 0);
+            rb_raise(runtime_error, "Context.initialize: %s: %s",
+                     cause, strerror(r));
+        }
         pthread_join(thr, &pst);
         c->pst = pst;
-        if (!c->pst)
+        if (!c->pst) {
+            buf_reset(&c->snapshot);
+            atomic_store(&c->snapshot_size, 0);
             rb_raise(runtime_error, "Context.initialize: failed to initialize V8 state");
+        }
         c->initialized = 1;
     } else {
-        // v8 thread takes ownership of |c|
-        if ((r = v8_thread_create(&thr, v8_thread_start, c, 1, &cause)))
-            goto fail;
+        // v8 thread takes ownership of |c| once created
+        if ((r = v8_thread_create(&thr, v8_thread_start, c, 1, &cause))) {
+            buf_reset(&c->snapshot);
+            atomic_store(&c->snapshot_size, 0);
+            rb_raise(runtime_error, "Context.initialize: %s: %s",
+                     cause, strerror(r));
+        }
         c->initialized = 1;
         barrier_wait(&c->early_init);
         barrier_wait(&c->late_init);
         default_platform_pid = getpid();
     }
+    if (a->source_maps)
+        rb_ivar_set(a->self, rb_intern("@source_maps"), a->maps);
     return Qnil;
-fail:
-    rb_raise(runtime_error, "Context.initialize: %s: %s", cause, strerror(r));
-    return Qnil; // pacify compiler
+}
+
+static VALUE context_initialize(int argc, VALUE *argv, VALUE self)
+{
+    struct context_init_body_arg arg;
+    VALUE kwargs, a, k, v;
+    Snapshot *ss;
+    Context *c;
+    char *s;
+
+    TypedData_Get_Struct(self, Context, &context_type, c);
+    if (c->initialized || c->initializing)
+        rb_raise(mini_racer_error, "context already initialized");
+    if (atomic_load(&c->quit))
+        rb_raise(context_disposed_error, "disposed context");
+    memset(&arg, 0, sizeof(arg));
+    arg.self = self;
+    arg.c = c;
+    arg.op_holder = Qnil;
+    arg.snapshot_blob = Qnil;
+    arg.maps = Qnil;
+    rb_scan_args(argc, argv, ":", &kwargs);
+    if (!NIL_P(kwargs)) {
+        a = rb_ary_new();
+        rb_hash_foreach(kwargs, collect, a);
+        while (RARRAY_LENINT(a)) {
+            v = rb_ary_pop(a);
+            k = rb_ary_pop(a);
+            Check_Type(k, T_SYMBOL); // Context.new(**{"timeout" => 1}) is valid ruby
+            k = rb_sym2str(k);
+            s = RSTRING_PTR(k);
+            if (!strcmp(s, "ensure_gc_after_idle")) {
+                Check_Type(v, T_FIXNUM);
+                arg.idle_gc = FIX2LONG(v);
+                if (arg.idle_gc < 0 || arg.idle_gc > INT32_MAX)
+                    rb_raise(rb_eArgError, "bad ensure_gc_after_idle");
+            } else if (!strcmp(s, "max_memory")) {
+                Check_Type(v, T_FIXNUM);
+                arg.max_memory = FIX2LONG(v);
+                if (arg.max_memory < 0 || arg.max_memory >= UINT32_MAX)
+                    rb_raise(rb_eArgError, "bad max_memory");
+            } else if (!strcmp(s, "marshal_stack_depth")) { // backcompat, ignored
+                Check_Type(v, T_FIXNUM);
+            } else if (!strcmp(s, "timeout")) {
+                Check_Type(v, T_FIXNUM);
+                arg.timeout = FIX2LONG(v);
+                if (arg.timeout < 0 || arg.timeout > INT32_MAX)
+                    rb_raise(rb_eArgError, "bad timeout");
+            } else if (!strcmp(s, "snapshot")) {
+                if (NIL_P(v))
+                    continue;
+                TypedData_Get_Struct(v, Snapshot, &snapshot_type, ss);
+                arg.snapshot_blob = ss->blob;
+            } else if (!strcmp(s, "verbose_exceptions")) {
+                if (RTEST(v)) arg.options |= MINI_RACER_VERBOSE_EXCEPTIONS;
+            } else if (!strcmp(s, "raise_on_unhandled_rejection")) {
+                if (RTEST(v)) arg.options |= MINI_RACER_RAISE_ON_UNHANDLED_REJECTION;
+            } else if (!strcmp(s, "capture_error_values")) {
+                if (v != Qtrue && v != Qfalse)
+                    rb_raise(rb_eArgError, "capture_error_values must be true or false");
+                if (v == Qtrue) arg.options |= MINI_RACER_CAPTURE_ERROR_VALUES;
+            } else if (!strcmp(s, "source_maps")) {
+                if (v != Qtrue && v != Qfalse)
+                    rb_raise(rb_eArgError, "source_maps must be true or false");
+                arg.source_maps = (v == Qtrue);
+            } else {
+                rb_raise(runtime_error, "bad keyword: %s", s);
+            }
+        }
+    }
+    if (c->initialized || c->initializing)
+        rb_raise(mini_racer_error, "context already initialized");
+    if (atomic_load(&c->quit))
+        rb_raise(context_disposed_error, "disposed context");
+    c->initializing = 1;
+    rb_ensure(context_initialize_body, (VALUE)&arg,
+              context_initialize_ensure, (VALUE)&arg);
+    RB_GC_GUARD(arg.op_holder);
+    RB_GC_GUARD(arg.snapshot_blob);
+    RB_GC_GUARD(arg.maps);
+    RB_GC_GUARD(self);
+    return Qnil;
 }
 
 static VALUE snapshot_alloc(VALUE klass)
@@ -3997,12 +4554,120 @@ static size_t snapshot_size(const void *arg)
     return sizeof(*ss) + RSTRING_LENINT(ss->blob);
 }
 
+struct snapshot_run_arg
+{
+    VALUE cv;
+    Context *c;
+    VALUE blob; // Qnil for Snapshot.new, ss->blob for Snapshot#warmup!
+    VALUE code;
+    int completed;
+    int killed;
+};
+
+static VALUE snapshot_dispose_ensure(VALUE arg)
+{
+    struct snapshot_run_arg *a = (void *)arg;
+    VALUE saved_exc = Qnil;
+    int state, jump_tag = 0;
+
+    // Retry disposal if an async interrupt lands in gate_wait or before
+    // rb_nogvl, and preserve async exceptions, throws, and Thread#kill.
+    for (;;) {
+        if (!a->completed && context_fork_error(a->c))
+            break;
+        rb_protect(context_dispose, a->cv, &state);
+        if (!state)
+            break;
+        if (a->killed) {
+            VALUE err = rb_errinfo();
+            bool fatal = context_fork_error(a->c) != NULL ||
+                (RB_TYPE_P(err, T_OBJECT) &&
+                 (rb_obj_is_kind_of(err, fork_error) ||
+                  rb_obj_is_kind_of(err, runtime_error)));
+            rb_set_errinfo(Qnil);
+            if (fatal)
+                break;
+            continue;
+        }
+        if (rb_errinfo() == INT2FIX(state)) {
+            a->killed = 1;
+            rb_ensure(jump, (VALUE)state, snapshot_dispose_ensure, arg);
+            return Qnil;
+        }
+        VALUE err = rb_errinfo();
+        if (RB_TYPE_P(err, T_OBJECT) &&
+            (rb_obj_is_kind_of(err, fork_error) ||
+             rb_obj_is_kind_of(err, runtime_error))) {
+            if (!jump_tag) {
+                if (a->completed) {
+                    jump_tag = state;
+                    saved_exc = err;
+                } else {
+                    rb_set_errinfo(Qnil);
+                }
+            } else if (!NIL_P(saved_exc)) {
+                rb_set_errinfo(saved_exc);
+            }
+            break;
+        }
+        jump_tag = state;
+        saved_exc = RB_TYPE_P(err, T_OBJECT) ? err : Qnil;
+    }
+    if (jump_tag)
+        rb_jump_tag(jump_tag);
+    return Qnil;
+}
+
+static VALUE snapshot_init_body(VALUE arg)
+{
+    struct snapshot_run_arg *a = (void *)arg;
+    Ser s;
+
+    // request is snapsho(T), "code"
+    ser_init1(&s, 'T');
+    add_string(&s, a->code);
+    check_request(&s);
+    // response is [arraybuffer, error]
+    return rendezvous1(a->c, &s.b, /*transcode_latin1*/0); // don't mangle snapshot binary data
+}
+
+static VALUE snapshot_warmup_body(VALUE arg)
+{
+    struct snapshot_run_arg *a = (void *)arg;
+    Ser s;
+
+    // request is (W)armup, [snapshot, "warmup code"]
+    ser_init1(&s, 'W');
+    ser_array_begin(&s, 2);
+    ser_string8(&s, (const uint8_t *)RSTRING_PTR(a->blob), RSTRING_LENINT(a->blob));
+    add_string(&s, a->code);
+    ser_array_end(&s, 2);
+    check_request(&s);
+    // response is [arraybuffer, error]
+    return rendezvous1(a->c, &s.b, /*transcode_latin1*/0); // don't mangle snapshot binary data
+}
+
+static VALUE snapshot_run_body(VALUE arg)
+{
+    struct snapshot_run_arg *a = (void *)arg;
+    VALUE rv;
+    int state;
+
+    rv = rb_protect(NIL_P(a->blob) ? snapshot_init_body : snapshot_warmup_body, arg, &state);
+    if (state) {
+        a->killed = (rb_errinfo() == INT2FIX(state));
+        rb_jump_tag(state);
+    }
+    a->completed = 1;
+    return rv;
+}
+
 static VALUE snapshot_initialize(int argc, VALUE *argv, VALUE self)
 {
+    struct snapshot_run_arg run_arg;
     VALUE a, e, code, cv;
     Snapshot *ss;
     Context *c;
-    Ser s;
 
     TypedData_Get_Struct(self, Snapshot, &snapshot_type, ss);
     rb_scan_args(argc, argv, "01", &code);
@@ -4012,16 +4677,18 @@ static VALUE snapshot_initialize(int argc, VALUE *argv, VALUE self)
     cv = context_alloc(context_class);
     context_initialize(0, NULL, cv);
     TypedData_Get_Struct(cv, Context, &context_type, c);
-    // request is snapsho(T), "code"
-    ser_init1(&s, 'T');
-    add_string(&s, code);
-    check_request(&s);
-    // response is [arraybuffer, error]
-    a = rendezvous1(c, &s.b, /*transcode_latin1*/0); // don't mangle snapshot binary data
-    context_dispose(cv);
+    run_arg.cv = cv;
+    run_arg.c = c;
+    run_arg.blob = Qnil;
+    run_arg.code = code;
+    run_arg.completed = 0;
+    run_arg.killed = 0;
+    a = rb_ensure(snapshot_run_body, (VALUE)&run_arg,
+                  snapshot_dispose_ensure, (VALUE)&run_arg);
+    RB_GC_GUARD(cv);
     check_response_type(a, T_ARRAY);
     e = rb_ary_pop(a);
-    raise_exception_with_message(snapshot_error, e, Qnil);
+    raise_exception_with_message(snapshot_error, e, NULL);
     a = rb_ary_pop(a);
     check_response_type(a, T_STRING);
     ss->blob = a;
@@ -4030,29 +4697,28 @@ static VALUE snapshot_initialize(int argc, VALUE *argv, VALUE self)
 
 static VALUE snapshot_warmup(VALUE self, VALUE arg)
 {
+    struct snapshot_run_arg run_arg;
     VALUE a, e, cv;
     Snapshot *ss;
     Context *c;
-    Ser s;
 
     TypedData_Get_Struct(self, Snapshot, &snapshot_type, ss);
     Check_Type(arg, T_STRING);
     cv = context_alloc(context_class);
     context_initialize(0, NULL, cv);
     TypedData_Get_Struct(cv, Context, &context_type, c);
-    // request is (W)armup, [snapshot, "warmup code"]
-    ser_init1(&s, 'W');
-    ser_array_begin(&s, 2);
-    ser_string8(&s, (const uint8_t *)RSTRING_PTR(ss->blob), RSTRING_LENINT(ss->blob));
-    add_string(&s, arg);
-    ser_array_end(&s, 2);
-    check_request(&s);
-    // response is [arraybuffer, error]
-    a = rendezvous1(c, &s.b, /*transcode_latin1*/0); // don't mangle snapshot binary data
-    context_dispose(cv);
+    run_arg.cv = cv;
+    run_arg.c = c;
+    run_arg.blob = ss->blob;
+    run_arg.code = arg;
+    run_arg.completed = 0;
+    run_arg.killed = 0;
+    a = rb_ensure(snapshot_run_body, (VALUE)&run_arg,
+                  snapshot_dispose_ensure, (VALUE)&run_arg);
+    RB_GC_GUARD(cv);
     check_response_type(a, T_ARRAY);
     e = rb_ary_pop(a);
-    raise_exception_with_message(snapshot_error, e, Qnil);
+    raise_exception_with_message(snapshot_error, e, NULL);
     a = rb_ary_pop(a);
     check_response_type(a, T_STRING);
     ss->blob = a;

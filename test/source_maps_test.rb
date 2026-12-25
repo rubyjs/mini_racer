@@ -5,6 +5,7 @@ require "json"
 require "open3"
 require "rbconfig"
 require "tempfile"
+require "timeout"
 
 class MiniRacerSourceMapsTest < Minitest::Test
   THROW = "throw new Error('bundle.js:1:7')"
@@ -381,7 +382,272 @@ class MiniRacerSourceMapsTest < Minitest::Test
     end
   end
 
+  def test_trailing_and_preceding_source_url_directives
+    # //# sourceMappingURL= followed by //# sourceURL= (with filename:, without filename:, and via load)
+    trailing_with_filename =
+      "#{mapped(THROW, "trailing.ts")}\n//# sourceURL=virtual.js\n"
+    error = eval_error(trailing_with_filename)
+    assert_equal "JavaScript at trailing.ts:7:3", error.backtrace.first
+
+    error =
+      assert_raises(MiniRacer::RuntimeError) do
+        context.eval(
+          "#{mapped(THROW, "no_filename.ts")}\n//# sourceURL=virtual2.js"
+        )
+      end
+    assert_equal "JavaScript at no_filename.ts:7:3", error.backtrace.first
+
+    Tempfile.create(%w[bundle .js]) do |file|
+      file.write(
+        "#{mapped(FUNCTION, "loaded_trailing.ts")}\n//# sourceURL=loaded_virtual.js\n"
+      )
+      file.close
+      assert_nil context.load(file.path)
+      error = assert_raises(MiniRacer::RuntimeError) { context.call("fail") }
+      assert_equal "JavaScript at fail (loaded_trailing.ts:7:3)",
+                   error.backtrace.first
+    end
+
+    # //# sourceURL= placed directly above //# sourceMappingURL=
+    preceding =
+      "#{THROW}\n//# sourceURL=preceding.js\n//# sourceMappingURL=data:application/json;base64,#{[source_map("preceding.ts")].pack("m0")}"
+    error = assert_raises(MiniRacer::RuntimeError) { context.eval(preceding) }
+    assert_equal "JavaScript at preceding.ts:7:3", error.backtrace.first
+
+    # Shift_JIS filename is transcoded to match V8's frame
+    sjis_filename = "dist/日本語.js".encode(Encoding::Shift_JIS)
+    error =
+      assert_raises(MiniRacer::RuntimeError) do
+        context.eval(mapped(THROW, "src/日本語.ts"), filename: sjis_filename)
+      end
+    assert_equal "JavaScript at src/日本語.ts:7:3", error.backtrace.first
+
+    # Leading-newline sourceURL directives must not loop infinitely in prepare.
+    [
+      "\n//# sourceURL=virtual.js",
+      "\n//# sourceURL=virtual.js\n",
+      "\n//# sourceURL=one.js\n//# sourceURL=two.js"
+    ].each { |script| Timeout.timeout(2) { assert_nil context.eval(script) } }
+
+    # V8 magic-comment parser rejects missing space, extra space, trailing
+    # non-whitespace, and lets an empty trailing sourceURL override earlier ones.
+    [
+      "#{THROW}\n//#sourceURL=ignored.js\n//# sourceMappingURL=data:application/json;base64,#{[source_map("bad_no_space.ts")].pack("m0")}",
+      "#{THROW}\n//#  sourceURL=ignored.js\n//# sourceMappingURL=data:application/json;base64,#{[source_map("bad_two_spaces.ts")].pack("m0")}",
+      "#{mapped(THROW, "bad_trailing.ts")}\n//# sourceURL=ignored.js trailing",
+      "#{mapped(THROW, "empty_override.ts")}\n//# sourceURL=first.js\n//# sourceURL="
+    ].each do |script|
+      error =
+        assert_raises(MiniRacer::RuntimeError) do
+          context.eval(script, filename: "fallback.js")
+        end
+      assert_includes error.backtrace.first, ".ts:7:3"
+    end
+  end
+
+  def test_concurrent_evals_and_dispose_resolve_against_their_own_source_maps
+    entered = Queue.new
+    release = Queue.new
+    context.attach(
+      "pauseHere",
+      proc do
+        entered << true
+        release.pop
+      end
+    )
+
+    first_source = mapped("pauseHere(); #{THROW}", "first.ts", mappings: "AASE")
+    second_source = mapped(THROW, "second.ts")
+
+    t1 =
+      Thread.new do
+        context.eval(first_source, filename: "shared.js")
+      rescue MiniRacer::RuntimeError => e
+        e
+      end
+    entered.pop
+
+    # While t1 is paused inside a callback, t2 queues an eval for the SAME
+    # filename with a different source map. t2 must not clobber t1's map.
+    t2 =
+      Thread.new do
+        context.eval(second_source, filename: "shared.js")
+      rescue MiniRacer::RuntimeError => e
+        e
+      end
+    wait_until_sleeping(t2)
+    release << true
+
+    err1 = t1.value
+    err2 = t2.value
+    assert_instance_of MiniRacer::RuntimeError, err1
+    assert_instance_of MiniRacer::RuntimeError, err2
+    assert_includes err1.backtrace.first, "first.ts:"
+    assert_equal "JavaScript at second.ts:7:3", err2.backtrace.first
+
+    # Clearing a filename in a queued eval also must not strip an in-flight eval's map.
+    t3 =
+      Thread.new do
+        context.eval(first_source, filename: "shared.js")
+      rescue MiniRacer::RuntimeError => e
+        e
+      end
+    entered.pop
+    t4 = Thread.new { context.eval("42", filename: "shared.js") }
+    wait_until_sleeping(t4)
+    release << true
+
+    err3 = t3.value
+    assert_instance_of MiniRacer::RuntimeError, err3
+    assert_includes err3.backtrace.first, "first.ts:"
+    assert_equal 42, t4.value
+
+    # Mutating a mutable filename string while queued must not skew map registration.
+    t5 =
+      Thread.new do
+        context.eval(first_source, filename: "shared.js")
+      rescue MiniRacer::RuntimeError => e
+        e
+      end
+    entered.pop
+    mutable_name = +"queued_first.js"
+    t6 =
+      Thread.new do
+        context.eval(mapped(THROW, "mutable.ts"), filename: mutable_name)
+      rescue MiniRacer::RuntimeError => e
+        e
+      end
+    wait_until_sleeping(t6)
+    mutable_name.replace("mutated_second.js")
+    release << true
+    t5.value
+    err6 = t6.value
+    assert_instance_of MiniRacer::RuntimeError, err6
+    assert_equal "JavaScript at mutable.ts:7:3", err6.backtrace.first
+
+    # Concurrent dispose clearing @source_maps while an error resolves against its snapshot.
+    script = <<~'RUBY'
+      require "json"
+      require "mini_racer"
+
+      ctx = MiniRacer::Context.new(source_maps: true)
+      snap_cls = MiniRacer::Context.const_get(:SourceMaps)::Snapshot
+      resolving = Queue.new
+      disposed = Queue.new
+      snap_cls.prepend(Module.new do
+        define_method(:resolve) do |frame|
+          resolving << true
+          disposed.pop
+          super(frame)
+        end
+      end)
+
+      map = [JSON.generate(version: 3, sources: ["disposed.ts"], mappings: "AAME")].pack("m0")
+      code = "throw new Error('boom')\n//# sourceMappingURL=data:application/json;base64,#{map}"
+      t = Thread.new do
+        ctx.eval(code, filename: "d.js")
+      rescue MiniRacer::RuntimeError => e
+        e
+      end
+      resolving.pop
+      ctx.dispose
+      disposed << true
+      err = t.value
+      abort "unexpected backtrace: #{err.backtrace.first}" unless err.backtrace.first == "JavaScript at disposed.ts:7:3"
+    RUBY
+    _stdout, stderr, status =
+      Open3.capture3(
+        RbConfig.ruby,
+        "-I#{File.expand_path("../lib", __dir__)}",
+        "-e",
+        script
+      )
+    assert status.success?, "dispose snapshot race failed: #{stderr}"
+  end
+
+  def test_nested_eval_same_filename_preserves_outer_source_map
+    nested_source = nil
+    context.attach(
+      "runNested",
+      proc { context.eval(nested_source, filename: "shared.js") }
+    )
+
+    outer_source = mapped("runNested(); #{THROW}", "outer.ts", mappings: "AASE")
+
+    # Nested eval replacing the same filename with a different map.
+    nested_source = mapped("function fromNested() { #{THROW} }; 1", "nested.ts")
+    error =
+      assert_raises(MiniRacer::RuntimeError) do
+        context.eval(outer_source, filename: "shared.js")
+      end
+    assert_includes error.backtrace.first, "outer.ts:"
+    nested_err =
+      assert_raises(MiniRacer::RuntimeError) { context.call("fromNested") }
+    assert_includes nested_err.backtrace.first, "nested.ts:"
+
+    # Nested eval deleting the same filename's map (eval without map).
+    nested_source = "42"
+    error =
+      assert_raises(MiniRacer::RuntimeError) do
+        context.eval(outer_source, filename: "shared.js")
+      end
+    assert_includes error.backtrace.first, "outer.ts:"
+  end
+
+  def test_source_maps_context_works_inside_signal_trap
+    skip "V8 only" unless RUBY_ENGINE == "ruby"
+    skip "USR1 trap not supported" unless Signal.list.key?("USR1")
+
+    script = <<~'RUBY'
+      require "json"
+      require "mini_racer"
+
+      ctx = MiniRacer::Context.new(source_maps: true)
+      map = [JSON.generate(version: 3, sources: ["trap.ts"], mappings: "AAME")].pack("m0")
+      ctx.eval("function f() { return 7 }\n//# sourceMappingURL=data:application/json;base64,#{map}", filename: "t.js")
+
+      trap_error = nil
+      trap_done = false
+      trap(:USR1) do
+        begin
+          val = ctx.eval("1 + 2", filename: "other.js")
+          raise "bad eval #{val}" unless val == 3
+          val = ctx.call("f")
+          raise "bad call #{val}" unless val == 7
+          ctx.dispose
+        rescue Exception => e
+          trap_error = e
+        ensure
+          trap_done = true
+        end
+      end
+
+      Process.kill(:USR1, Process.pid)
+      sleep 0.01 until trap_done
+      raise trap_error if trap_error
+    RUBY
+
+    _stdout, stderr, status =
+      Open3.capture3(
+        RbConfig.ruby,
+        "-I#{File.expand_path("../lib", __dir__)}",
+        "-e",
+        script
+      )
+    assert status.success?, "trap handler failed: #{stderr}"
+  end
+
   private
+
+  def wait_until_sleeping(thread)
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 2
+    until thread.status == "sleep"
+      if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+        flunk "thread did not enter sleep state (status=#{thread.status.inspect})"
+      end
+      sleep 0.005
+    end
+  end
 
   def context
     skip "V8 only" unless RUBY_ENGINE == "ruby"

@@ -8,6 +8,7 @@
 #include "mini_racer_wire.h"
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <utility>
 #include <vector>
 #include <cassert>
@@ -33,49 +34,64 @@ static_assert(kCallbackExternalTag < v8::kFirstInternalExternalPointerTypeTag,
 
 // note: the filter function gets called inside the safe context,
 // i.e., the context that has not been tampered with by user JS
-// isMap and isSet are native functions that also work on objects from the
-// user JS context, without looking at anything that user JS can change
+// isMap, isSet, and isPassthrough are native functions that also work on
+// objects from the user JS context, without looking at anything that user JS
+// can change
 static const char safe_context_script_source[] = R"js(
-;(function(isMap, isSet) {
+;(function(isMap, isSet, isPassthrough) {
     const sentinel = {}
-    return function filter(v) {
-        if (typeof v === "function")
-            return sentinel
-        if (typeof v !== "object" || v === null)
-            return v
-        if (isMap(v)) {
-            const m = new Map()
-            for (let [k, t] of Map.prototype.entries.call(v)) {
-                t = filter(t)
-                if (t !== sentinel)
-                    m.set(k, t)
-            }
-            return m
-        } else if (isSet(v)) {
-            const s = new Set()
-            for (let t of Set.prototype.values.call(v)) {
-                t = filter(t)
-                if (t !== sentinel)
-                    s.add(t)
-            }
-            return s
-        } else {
-            const o = Array.isArray(v) ? [] : {}
-            const pds = Object.getOwnPropertyDescriptors(v)
-            for (const [k, d] of Object.entries(pds)) {
-                if (!d.enumerable)
-                    continue
-                let t = d.value
-                if (d.get) {
-                    // *not* d.get.call(...), may have been tampered with
-                    t = Function.prototype.call.call(d.get, v, k)
+    return function filter(root) {
+        const seen = new WeakMap()
+        return (function walk(v) {
+            if (typeof v === "function")
+                return sentinel
+            if (typeof v !== "object" || v === null)
+                return v
+            if (isPassthrough(v))
+                return v
+            if (seen.has(v))
+                return seen.get(v)
+            if (isMap(v)) {
+                const m = new Map()
+                seen.set(v, m)
+                for (let [k, t] of Map.prototype.entries.call(v)) {
+                    // Walk object keys so nested functions and cycles are filtered;
+                    // function keys themselves remain uncloneable.
+                    if (typeof k === "object" && k !== null)
+                        k = walk(k)
+                    t = walk(t)
+                    if (t !== sentinel)
+                        m.set(k, t)
                 }
-                t = filter(t)
-                if (t !== sentinel)
-                    Object.defineProperty(o, k, {value: t, enumerable: true})
+                return m
+            } else if (isSet(v)) {
+                const s = new Set()
+                seen.set(v, s)
+                for (let t of Set.prototype.values.call(v)) {
+                    t = walk(t)
+                    if (t !== sentinel)
+                        s.add(t)
+                }
+                return s
+            } else {
+                const o = Array.isArray(v) ? [] : {}
+                seen.set(v, o)
+                const pds = Object.getOwnPropertyDescriptors(v)
+                for (const [k, d] of Object.entries(pds)) {
+                    if (!d.enumerable)
+                        continue
+                    let t = d.value
+                    if (d.get) {
+                        // *not* d.get.call(...), may have been tampered with
+                        t = Function.prototype.call.call(d.get, v, k)
+                    }
+                    t = walk(t)
+                    if (t !== sentinel)
+                        Object.defineProperty(o, k, {value: t, enumerable: true})
+                }
+                return o
             }
-            return o
-        }
+        })(root)
     }
 })
 )js";
@@ -140,6 +156,7 @@ struct State
     bool capture_error_values;
     bool memory_error_raised; // and the last GC found that the heap is still too large
     bool in_external_memory_check;
+    int near_heap_limit_bumps;
     uint64_t external_memory_check_gen;
     uint64_t pending_external_memory_check_gen;
     std::atomic<bool> allocator_enforcing;
@@ -148,8 +165,12 @@ struct State
     std::atomic<uint64_t> gc_epoch;
     std::atomic<uint64_t> rejected_alloc_gc_epoch;
     std::atomic<bool> external_allocation_oom;
+    std::atomic<bool> external_allocation_rejected;
     uint64_t checked_external_alloc_count;
     uint64_t checked_v8_external_memory;
+    uint64_t checked_heap_bytes;
+    std::mutex snapshot_isolate_mtx;
+    v8::Isolate *snapshot_isolate;
     std::vector<Callback*> callbacks;
     // Destroyed after the isolate and before the external-memory atomics above.
     std::unique_ptr<v8::ArrayBuffer::Allocator> allocator;
@@ -257,12 +278,17 @@ private:
             return true;
         }
         // Single buffer > max_memory (e.g. when a snapshot raised MaxAllocationSize):
-        // reject without setting external_allocation_oom so V8 throws RangeError.
-        if (length > memory_limit_) return false;
+        // reject without setting external_allocation_oom so V8 throws RangeError
+        // for JS allocations, while deserialization checks external_allocation_rejected.
+        if (length > memory_limit_) {
+            st_->external_allocation_rejected.store(true, std::memory_order_relaxed);
+            return false;
+        }
 
         size_t cur = st_->allocated_external_bytes.load(std::memory_order_relaxed);
         for (;;) {
             if (cur > memory_limit_ - length) {
+                st_->external_allocation_rejected.store(true, std::memory_order_relaxed);
                 uint64_t epoch = st_->gc_epoch.load(std::memory_order_acquire);
                 uint64_t prev_epoch =
                     st_->rejected_alloc_gc_epoch.exchange(epoch, std::memory_order_acq_rel);
@@ -846,6 +872,29 @@ void trigger_memory_error(State& st)
     st.isolate->TerminateExecution();
 }
 
+// V8 calls this right before aborting the process with a fatal OOM ("Reached
+// heap limit" or "Ineffective mark-compacts near heap limit"). Grant temporary
+// headroom and terminate JS so Ruby receives V8OutOfMemoryError instead of
+// SIGTRAP. Cap the bumps so an uninterruptible native loop cannot grow the
+// heap without bound.
+size_t v8_near_heap_limit_callback(void *data,
+                                   size_t current_heap_limit,
+                                   size_t initial_heap_limit)
+{
+    State& st = *static_cast<State*>(data);
+    trigger_memory_error(st);
+    constexpr int kMaxNearHeapLimitBumps = 4;
+    if (st.near_heap_limit_bumps >= kMaxNearHeapLimitBumps)
+        return current_heap_limit;
+    st.near_heap_limit_bumps++;
+    size_t bump = initial_heap_limit / 4;
+    if (bump < (32ULL << 20)) bump = 32ULL << 20;
+    if (bump > (256ULL << 20)) bump = 256ULL << 20;
+    if (current_heap_limit > std::numeric_limits<size_t>::max() - bump)
+        return std::numeric_limits<size_t>::max();
+    return current_heap_limit + bump;
+}
+
 bool confirm_external_memory_exceeded(State& st, bool require_external_growth)
 {
     if (st.max_memory <= 0 ||
@@ -859,20 +908,40 @@ bool confirm_external_memory_exceeded(State& st, bool require_external_growth)
     }
     MemoryUsage usage = measure_memory(st);
     uint64_t alloc_count = st.external_alloc_count.load(std::memory_order_relaxed);
+    uint64_t cap = static_cast<uint64_t>(st.max_memory);
     if (!usage.exceeds(st.max_memory)) {
+        st.memory_error_raised = false;
         st.checked_external_alloc_count = alloc_count;
         st.checked_v8_external_memory = usage.v8_external;
+        st.checked_heap_bytes = usage.heap;
         return false;
     }
-    if (usage.external == 0)
-        return false;
-    // Skip LowMemoryNotification at reply time when heap alone is over limit
-    // and external memory did not grow (avoids GC cliffs on pure-heap churn).
-    if (require_external_growth &&
-        usage.heap > static_cast<uint64_t>(st.max_memory) &&
-        alloc_count == st.checked_external_alloc_count &&
-        usage.v8_external <= st.checked_v8_external_memory) {
-        return false;
+    // Permit a small fixed heap margin for script compilation during post-OOM
+    // recovery or tiny-max_memory / oversized-snapshot evals, without allowing
+    // large or repeated stair-step growth while already over limit.
+    constexpr uint64_t kRecoveryHeapAllowance = 1ULL << 20;
+    auto pure_heap_grew = [&]() {
+        if (usage.heap <= st.checked_heap_bytes) return false;
+        if ((st.memory_error_raised || st.checked_heap_bytes > cap) &&
+            usage.heap - st.checked_heap_bytes <= kRecoveryHeapAllowance)
+            return false;
+        return true;
+    };
+    if (usage.external == 0) {
+        // Pure-heap growth that bypassed GC (e.g. a single large Large Object
+        // Space allocation). Skip after a prior OOM (to allow recovery evals)
+        // or when heap has not grown past the baseline/cap (tiny max_memory
+        // and oversized snapshot baselines).
+        if (!pure_heap_grew())
+            return false;
+    } else if (require_external_growth &&
+               usage.heap > cap &&
+               alloc_count == st.checked_external_alloc_count &&
+               usage.v8_external <= st.checked_v8_external_memory) {
+        // Skip LowMemoryNotification at reply time when heap alone is over limit
+        // and neither external memory nor pure heap grew materially.
+        if (!pure_heap_grew())
+            return false;
     }
     st.external_memory_check_gen++;
     st.in_external_memory_check = true;
@@ -881,10 +950,16 @@ bool confirm_external_memory_exceeded(State& st, bool require_external_growth)
     usage = measure_memory(st);
     alloc_count = st.external_alloc_count.load(std::memory_order_relaxed);
     if (!usage.exceeds(st.max_memory)) {
+        st.memory_error_raised = false;
+        st.checked_heap_bytes = usage.heap;
         st.checked_external_alloc_count = alloc_count;
         st.checked_v8_external_memory = usage.v8_external;
         return false;
     }
+    // Set the post-GC baseline on the first OOM or if memory decreased, but
+    // never ratchet it upward while already over limit.
+    if (!st.memory_error_raised || usage.heap < st.checked_heap_bytes)
+        st.checked_heap_bytes = usage.heap;
     return true;
 }
 
@@ -906,9 +981,12 @@ void v8_gc_callback(v8::Isolate*, v8::GCType, v8::GCCallbackFlags, void *data)
     if (st.in_external_memory_check)
         return;
     MemoryUsage usage = measure_memory(st);
+    uint64_t cap = static_cast<uint64_t>(st.max_memory);
+    if (usage.heap <= cap || usage.heap < st.checked_heap_bytes)
+        st.checked_heap_bytes = usage.heap;
     if (usage.v8_external < st.checked_v8_external_memory)
         st.checked_v8_external_memory = usage.v8_external;
-    if (usage.heap > static_cast<uint64_t>(st.max_memory)) {
+    if (usage.heap > cap) {
         // While idle, this ends the next evaluation. That could be the one that frees
         // the memory, so don't do it if there was an error already. Attach can run JS
         // too, in getters and setters.
@@ -981,6 +1059,34 @@ void is_set(const v8::FunctionCallbackInfo<v8::Value>& info)
     info.GetReturnValue().Set(info[0]->IsSet());
 }
 
+void is_passthrough(const v8::FunctionCallbackInfo<v8::Value>& info)
+{
+    v8::Local<v8::Value> v = info[0];
+    bool ok = v->IsDate() || v->IsRegExp() || v->IsBooleanObject() ||
+              v->IsNumberObject() || v->IsStringObject() ||
+              v->IsBigIntObject();
+    if (!ok && v->IsNativeError()) {
+        auto isolate = info.GetIsolate();
+        auto ctx = isolate->GetCurrentContext();
+        auto cause_key = v8::String::NewFromUtf8Literal(isolate, "cause");
+        ok = !v.As<v8::Object>()->HasRealNamedProperty(ctx, cause_key).FromMaybe(true);
+    } else if (!ok && v->IsArrayBuffer()) {
+        auto buf = v.As<v8::ArrayBuffer>();
+        ok = !buf->WasDetached() &&
+             buf->ByteLength() <= std::numeric_limits<uint32_t>::max();
+    } else if (!ok && v->IsArrayBufferView()) {
+        auto view = v.As<v8::ArrayBufferView>();
+        if (!view->HasBuffer()) {
+            ok = true;
+        } else {
+            auto buf = view->Buffer();
+            ok = !buf->IsSharedArrayBuffer() && !buf->WasDetached() &&
+                 buf->ByteLength() <= std::numeric_limits<uint32_t>::max();
+        }
+    }
+    info.GetReturnValue().Set(ok);
+}
+
 // This and get_filter() can run at any time, even with hardly any stack left or when
 // JS has to end. If they return nothing, an exception or a termination is pending.
 v8::MaybeLocal<v8::Context> get_safe_context(State& st)
@@ -1008,14 +1114,15 @@ v8::MaybeLocal<v8::Function> get_filter(State& st, v8::Local<v8::Context> safe_c
     v8::ScriptOrigin origin(filename);
     v8::Local<v8::Script> script;
     v8::Local<v8::Value> function_v;
-    v8::Local<v8::Function> functions[2];
+    v8::Local<v8::Function> functions[3];
     if (!v8::Script::Compile(safe_context, source, &origin).ToLocal(&script) ||
         !script->Run(safe_context).ToLocal(&function_v) ||
         !v8::Function::New(safe_context, is_map).ToLocal(&functions[0]) ||
-        !v8::Function::New(safe_context, is_set).ToLocal(&functions[1])) return {};
+        !v8::Function::New(safe_context, is_set).ToLocal(&functions[1]) ||
+        !v8::Function::New(safe_context, is_passthrough).ToLocal(&functions[2])) return {};
     auto recv = v8::Undefined(st.isolate);
-    v8::Local<v8::Value> args[] = {functions[0], functions[1]};
-    if (!function_v.As<v8::Function>()->Call(safe_context, recv, 2, args)
+    v8::Local<v8::Value> args[] = {functions[0], functions[1], functions[2]};
+    if (!function_v.As<v8::Function>()->Call(safe_context, recv, 3, args)
              .ToLocal(&function_v)) return {};
     st.safe_context_function.Reset(st.isolate, function_v.As<v8::Function>());
     return function_v.As<v8::Function>();
@@ -1098,6 +1205,7 @@ extern "C" State *v8_thread_init(Context *c, const uint8_t *snapshot_buf,
     st.verbose_exceptions = options & MINI_RACER_VERBOSE_EXCEPTIONS;
     st.capture_error_values = options & MINI_RACER_CAPTURE_ERROR_VALUES;
     st.ruby_context = c;
+    v8::Isolate::CreateParams params;
     if (max_memory > 0) {
         size_t size_max = std::numeric_limits<size_t>::max();
         uint64_t mm = static_cast<uint64_t>(max_memory);
@@ -1105,10 +1213,19 @@ extern "C" State *v8_thread_init(Context *c, const uint8_t *snapshot_buf,
         size_t alloc_limit = snapshot_len > memory_limit ? snapshot_len : memory_limit;
         st.allocator.reset(
             new BoundedArrayBufferAllocator(alloc_limit, memory_limit, pst));
+        // V8's default old-generation limit can be smaller than a large
+        // max_memory (e.g. >1 GiB); raise it while keeping headroom in the
+        // 4 GiB pointer-compression cage for NearHeapLimitCallback recovery.
+        constexpr uint64_t kLargeMaxMemoryThreshold = 1ULL << 30;
+        constexpr size_t kMaxConfiguredOldGen = 3ULL << 30;
+        if (mm > kLargeMaxMemoryThreshold) {
+            size_t old_gen = memory_limit < kMaxConfiguredOldGen
+                ? memory_limit : kMaxConfiguredOldGen;
+            params.constraints.set_max_old_generation_size_in_bytes(old_gen);
+        }
     } else {
         st.allocator.reset(v8::ArrayBuffer::Allocator::NewDefaultAllocator());
     }
-    v8::Isolate::CreateParams params;
     params.array_buffer_allocator = st.allocator.get();
     if (snapshot_len) {
         st.snapshot_blob.data = reinterpret_cast<const char*>(snapshot_buf);
@@ -1130,9 +1247,12 @@ extern "C" State *v8_thread_init(Context *c, const uint8_t *snapshot_buf,
         // Enable GC and allocator enforcement only after internal setup
         // completes so that oversized snapshots cannot terminate it.
         if (st.max_memory > 0) {
+            st.checked_heap_bytes = measure_memory(st).heap;
             st.isolate->AddGCEpilogueCallback(v8_gc_callback, pst);
             st.allocator_enforcing.store(true, std::memory_order_release);
         }
+        st.isolate->AddNearHeapLimitCallback(v8_near_heap_limit_callback, pst);
+        st.isolate->AutomaticallyRestoreInitialHeapLimit(0.5);
         if (single_threaded) {
             st.persistent_context.Reset(st.isolate, st.context);
             return pst; // intentionally returning early and keeping alive
@@ -1150,7 +1270,7 @@ extern "C" State *v8_thread_init(Context *c, const uint8_t *snapshot_buf,
                                                   Serialized *out)
 {
     char reserved[32 << 10];
-    *out = Serialized(st, v);
+    serialize_reply(st, v, out);
     asm volatile("" : : "r"(reserved) : "memory"); // else it's optimized out
 }
 
@@ -1187,7 +1307,10 @@ void v8_api_callback(const v8::FunctionCallbackInfo<v8::Value>& info)
         if (*p == 'e') { // ruby exception pending
             v8::Local<v8::String> message;
             auto type = v8::NewStringType::kNormal;
-            if (!v8::String::NewFromOneByte(st.isolate, p+1, type, n-1).ToLocal(&message)) {
+            if (n - 1 > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+                !v8::String::NewFromUtf8(st.isolate,
+                                         reinterpret_cast<const char*>(p+1),
+                                         type, static_cast<int>(n-1)).ToLocal(&message)) {
                 message = v8::String::NewFromUtf8Literal(st.isolate, "Ruby exception");
             }
             auto exception = v8::Exception::Error(message);
@@ -1197,10 +1320,18 @@ void v8_api_callback(const v8::FunctionCallbackInfo<v8::Value>& info)
         }
         v8_dispatch(st.ruby_context);
     }
+    st.external_allocation_rejected.store(false, std::memory_order_relaxed);
     v8::ValueDeserializer des(st.isolate, p+1, n-1);
     des.ReadHeader(st.context).Check();
     v8::Local<v8::Value> result;
-    if (!des.ReadValue(st.context).ToLocal(&result)) return; // exception pending
+    if (!des.ReadValue(st.context).ToLocal(&result)) {
+        if (st.max_memory > 0 &&
+            (st.external_allocation_rejected.exchange(false, std::memory_order_relaxed) ||
+             (n - 1) > static_cast<size_t>(st.max_memory))) {
+            trigger_memory_error(st);
+        }
+        return; // exception or termination pending
+    }
     info.GetReturnValue().Set(result);
 }
 
@@ -1242,7 +1373,9 @@ struct OutermostEvalMemoryScope
         if (!active) return;
         if (st.pending_external_memory_check_gen)
             st.external_memory_check_gen++;
+        st.near_heap_limit_bumps = 0;
         st.external_allocation_oom.store(false, std::memory_order_relaxed);
+        st.external_allocation_rejected.store(false, std::memory_order_relaxed);
         st.rejected_alloc_gc_epoch.store(0, std::memory_order_relaxed);
     }
 };
@@ -1770,8 +1903,16 @@ void v8_call_impl(State *pst, const uint8_t *data, size_t size, bool await)
         goto fail;
     }
     {
+        st.external_allocation_rejected.store(false, std::memory_order_relaxed);
         v8::Local<v8::Value> request_v;
-        if (!des.ReadValue(st.context).ToLocal(&request_v)) goto fail;
+        if (!des.ReadValue(st.context).ToLocal(&request_v)) {
+            if (st.max_memory > 0 &&
+                (st.external_allocation_rejected.exchange(false, std::memory_order_relaxed) ||
+                 size > static_cast<size_t>(st.max_memory))) {
+                cause = MEMORY_ERROR;
+            }
+            goto fail;
+        }
         v8::Local<v8::Object> request;
         if (!request_v->ToObject(st.context).ToLocal(&request)) goto fail;
         v8::Local<v8::Value> name_v;
@@ -2024,30 +2165,14 @@ extern "C" void v8_heap_snapshot(State *pst)
 
 // Keep the normal nil/bool reply for job runners. On rejection use the same
 // [result, error] reply as eval, including Ruby callback exception handling.
-bool reply_unhandled_rejection(State& st, v8::TryCatch *try_catch)
+bool reply_unhandled_rejection(State& st, v8::TryCatch *try_catch, bool nested)
 {
-    if (try_catch->HasCaught() || !throw_unhandled_rejection(st)) return false;
-    finish_evaluation(st, try_catch, /*nested=*/false, RUNTIME_ERROR, {});
+    if (try_catch->HasCaught() ||
+        st.terminate_requested.load() ||
+        st.isolate->IsExecutionTerminating() ||
+        !throw_unhandled_rejection(st)) return false;
+    finish_evaluation(st, try_catch, nested, RUNTIME_ERROR, {});
     return true;
-}
-
-extern "C" void v8_perform_microtask_checkpoint(State *pst)
-{
-    State& st = *pst;
-    bool nested = is_nested(st);
-    JavascriptCallScope call_scope(st);
-    v8::TryCatch try_catch(st.isolate);
-    try_catch.SetVerbose(st.verbose_exceptions);
-    v8::HandleScope handle_scope(st.isolate);
-    v8::MicrotasksScope::PerformCheckpoint(st.isolate);
-    if (!nested && (st.terminate_requested.load() || st.isolate->IsExecutionTerminating()))
-        return finish_evaluation(st, &try_catch, nested, NO_ERROR, v8::Undefined(st.isolate));
-    // Leave any termination active so the enclosing v8_call/v8_eval frame
-    // surfaces OOM (set by v8_gc_callback) or watchdog termination to Ruby.
-    rearm_termination(st, nested);
-    if (bubble_up_ruby_exception(st, &try_catch)) return;
-    if (reply_unhandled_rejection(st, &try_catch)) return;
-    reply_retry(st, v8::Undefined(st.isolate), nested);
 }
 
 // V8 runs FinalizationRegistry callbacks in a task that reports exceptions here instead of
@@ -2089,6 +2214,44 @@ struct PumpScope
     }
 };
 
+extern "C" void v8_perform_microtask_checkpoint(State *pst)
+{
+    State& st = *pst;
+    bool nested = is_nested(st);
+    JavascriptCallScope call_scope(st);
+    OutermostEvalMemoryScope eval_memory_scope(st, !nested);
+    v8::TryCatch try_catch(st.isolate);
+    try_catch.SetVerbose(st.verbose_exceptions);
+    v8::HandleScope handle_scope(st.isolate);
+    PumpScope pump_scope(st);
+    v8::MicrotasksScope::PerformCheckpoint(st.isolate);
+    if (!st.pump_exception.IsEmpty()) {
+        if (!st.terminate_requested.load() && !st.isolate->IsExecutionTerminating())
+            st.isolate->ThrowException(st.pump_exception.Get(st.isolate));
+        return finish_evaluation(st, &try_catch, nested, RUNTIME_ERROR, {});
+    }
+    if (!nested &&
+        !st.terminate_requested.load() &&
+        !st.isolate->IsExecutionTerminating() &&
+        confirm_external_memory_exceeded(st, /*require_external_growth=*/false)) {
+        trigger_memory_error(st);
+    }
+    if (!nested &&
+        (st.terminate_requested.load() || st.isolate->IsExecutionTerminating() ||
+         st.external_allocation_oom.load(std::memory_order_acquire))) {
+        return finish_evaluation(st, &try_catch, nested, NO_ERROR, v8::Undefined(st.isolate));
+    }
+    if (bubble_up_ruby_exception(st, &try_catch)) return;
+    if (try_catch.HasCaught() && !try_catch.HasTerminated()) {
+        return finish_evaluation(st, &try_catch, nested, RUNTIME_ERROR, {});
+    }
+    if (reply_unhandled_rejection(st, &try_catch, nested)) return;
+    // Leave any termination active so the enclosing v8_call/v8_eval frame
+    // surfaces OOM (set by v8_gc_callback) or watchdog termination to Ruby.
+    rearm_termination(st, nested);
+    reply_retry(st, v8::Undefined(st.isolate), nested);
+}
+
 extern "C" void v8_pump_message_loop(State *pst)
 {
     State& st = *pst;
@@ -2099,29 +2262,48 @@ extern "C" void v8_pump_message_loop(State *pst)
     try_catch.SetVerbose(st.verbose_exceptions);
     v8::HandleScope handle_scope(st.isolate);
     PumpScope pump_scope(st);
-    bool ran_task = v8::platform::PumpMessageLoop(platform, st.isolate);
-    if (!st.pump_exception.IsEmpty()) {
-        if (!st.isolate->IsExecutionTerminating())
+    auto finish_pump_exception = [&]() {
+        if (st.pump_exception.IsEmpty()) return false;
+        if (!st.terminate_requested.load() && !st.isolate->IsExecutionTerminating())
             st.isolate->ThrowException(st.pump_exception.Get(st.isolate));
-        return finish_evaluation(st, &try_catch, nested, RUNTIME_ERROR, {});
-    }
-    if (st.isolate->IsExecutionTerminating()) goto fail;
+        finish_evaluation(st, &try_catch, nested, RUNTIME_ERROR, {});
+        return true;
+    };
+    bool ran_task = v8::platform::PumpMessageLoop(platform, st.isolate);
+    if (finish_pump_exception()) return;
+    if (st.terminate_requested.load() || st.isolate->IsExecutionTerminating()) goto fail;
     if (try_catch.HasCaught()) goto fail;
-    if (ran_task) v8::MicrotasksScope::PerformCheckpoint(st.isolate);
-    if (st.isolate->IsExecutionTerminating()) goto fail;
+    if (ran_task) {
+        v8::MicrotasksScope::PerformCheckpoint(st.isolate);
+        if (finish_pump_exception()) return;
+        if (st.terminate_requested.load() || st.isolate->IsExecutionTerminating()) goto fail;
+        if (try_catch.HasCaught()) goto fail;
+    }
     if (platform->IdleTasksEnabled(st.isolate)) {
         double idle_time_in_seconds = 1.0 / 50;
         v8::platform::RunIdleTasks(platform, st.isolate, idle_time_in_seconds);
-        if (st.isolate->IsExecutionTerminating()) goto fail;
+        if (finish_pump_exception()) return;
+        if (st.terminate_requested.load() || st.isolate->IsExecutionTerminating()) goto fail;
         if (try_catch.HasCaught()) goto fail;
     }
+    if (!nested && confirm_external_memory_exceeded(st, /*require_external_growth=*/false)) {
+        trigger_memory_error(st);
+        goto fail;
+    }
 fail:
-    if (reply_unhandled_rejection(st, &try_catch)) return;
-    // A nested pump must leave termination active for the enclosing call/eval.
-    int cause = NO_ERROR;
-    if (!nested) suspend_termination(st, false, cause);
-    rearm_termination(st, nested);
+    if (!nested &&
+        (st.terminate_requested.load() || st.isolate->IsExecutionTerminating() ||
+         st.external_allocation_oom.load(std::memory_order_acquire))) {
+        return finish_evaluation(st, &try_catch, nested, NO_ERROR,
+                                 v8::Boolean::New(st.isolate, ran_task));
+    }
     if (bubble_up_ruby_exception(st, &try_catch)) return;
+    if (try_catch.HasCaught() && !try_catch.HasTerminated()) {
+        return finish_evaluation(st, &try_catch, nested, RUNTIME_ERROR, {});
+    }
+    if (reply_unhandled_rejection(st, &try_catch, nested)) return;
+    // A nested pump must leave termination active for the enclosing call/eval.
+    rearm_termination(st, nested);
     auto result = v8::Boolean::New(st.isolate, ran_task);
     reply_retry(st, result, nested);
 }
@@ -2313,12 +2495,59 @@ v8::MaybeLocal<v8::Function> install_snapshot_guard(v8::Isolate *isolate,
     return finish.As<v8::Function>();
 }
 
+struct SnapshotNearHeapLimitState
+{
+    v8::Isolate *isolate = nullptr;
+    bool oom = false;
+    int bumps = 0;
+};
+
+size_t snapshot_near_heap_limit_callback(void *data,
+                                         size_t current_heap_limit,
+                                         size_t initial_heap_limit)
+{
+    auto *s = static_cast<SnapshotNearHeapLimitState*>(data);
+    s->oom = true;
+    s->isolate->TerminateExecution();
+    constexpr int kMaxBumps = 4;
+    if (s->bumps >= kMaxBumps)
+        return current_heap_limit;
+    s->bumps++;
+    size_t bump = initial_heap_limit / 4;
+    if (bump < (32ULL << 20)) bump = 32ULL << 20;
+    if (bump > (256ULL << 20)) bump = 256ULL << 20;
+    if (current_heap_limit > std::numeric_limits<size_t>::max() - bump)
+        return std::numeric_limits<size_t>::max();
+    return current_heap_limit + bump;
+}
+
+struct SnapshotIsolateScope
+{
+    State& st;
+    v8::Isolate *isolate;
+
+    SnapshotIsolateScope(State& st, v8::Isolate *isolate) : st(st), isolate(isolate)
+    {
+        std::lock_guard<std::mutex> lock(st.snapshot_isolate_mtx);
+        st.snapshot_isolate = isolate;
+        if (st.terminate_requested.load())
+            isolate->TerminateExecution();
+    }
+
+    ~SnapshotIsolateScope()
+    {
+        std::lock_guard<std::mutex> lock(st.snapshot_isolate_mtx);
+        st.snapshot_isolate = nullptr;
+    }
+};
+
 // Returns NO_ERROR, or the cause if the script fails. |errbuf| then holds the
 // cause byte and "message\nfile:line:column".
-int run_snapshot_script(v8::Isolate *isolate, v8::Local<v8::Context> context,
+int run_snapshot_script(State& st, v8::Isolate *isolate, v8::Local<v8::Context> context,
                         v8::TryCatch *try_catch, v8::Local<v8::String> filename,
                         const v8::String::Utf8Value& code,
-                        std::vector<char> *errbuf)
+                        std::vector<char> *errbuf,
+                        const SnapshotNearHeapLimitState *oom_state)
 {
     int cause = INTERNAL_ERROR;
     // Don't keep the script's result alive, see run_finalizers().
@@ -2333,6 +2562,11 @@ int run_snapshot_script(v8::Isolate *isolate, v8::Local<v8::Context> context,
             cause = RUNTIME_ERROR;
             if (!script->Run(context).IsEmpty()) return NO_ERROR;
         }
+    }
+    if (oom_state->oom) return MEMORY_ERROR;
+    if (st.terminate_requested.load() || isolate->IsExecutionTerminating() ||
+        try_catch->HasTerminated()) {
+        return TERMINATED_ERROR;
     }
     auto message = try_catch->Message();
     if (!message.IsEmpty()) {
@@ -2355,20 +2589,39 @@ int run_snapshot_script(v8::Isolate *isolate, v8::Local<v8::Context> context,
 // V8 aborts if a FinalizationRegistry still has callbacks to run when it makes
 // the snapshot. So run them now, until there are no more. Returns false if that
 // doesn't end because the callbacks keep registering objects that are garbage.
-bool run_finalizers(v8::Isolate *isolate)
+bool run_finalizers(State& st, v8::Isolate *isolate, bool *terminated)
 {
     int tasks = 0;
     for (int i = 0; i < 10; i++) {
+        if (st.terminate_requested.load() || isolate->IsExecutionTerminating()) {
+            *terminated = true;
+            return false;
+        }
         isolate->LowMemoryNotification();
-        if (!v8::platform::PumpMessageLoop(platform, isolate)) return true;
+        if (!v8::platform::PumpMessageLoop(platform, isolate)) {
+            if (st.terminate_requested.load() || isolate->IsExecutionTerminating()) {
+                *terminated = true;
+                return false;
+            }
+            return true;
+        }
         // Callbacks can also trigger a gc, which queues the next callback.
-        while (v8::platform::PumpMessageLoop(platform, isolate))
+        while (v8::platform::PumpMessageLoop(platform, isolate)) {
+            if (st.terminate_requested.load() || isolate->IsExecutionTerminating()) {
+                *terminated = true;
+                return false;
+            }
             if (++tasks == 1000) return false;
+        }
+        if (st.terminate_requested.load() || isolate->IsExecutionTerminating()) {
+            *terminated = true;
+            return false;
+        }
     }
     return false;
 }
 
-int snapshot(bool is_warmup, bool verbose_exceptions,
+int snapshot(State& st, bool is_warmup,
              const v8::String::Utf8Value& code,
              v8::StartupData blob, v8::StartupData *result,
              std::vector<char> *errbuf)
@@ -2388,19 +2641,39 @@ int snapshot(bool is_warmup, bool verbose_exceptions,
     if (is_warmup && blob.data && blob.raw_size > 0) {
         params.snapshot_blob = &blob;
     }
+    SnapshotNearHeapLimitState oom_state;
     // Outlives the creator, which exits the isolate but does not own it.
     std::unique_ptr<v8::Isolate, decltype(&dispose_isolate)> isolate_owner(
         v8::Isolate::Allocate(), dispose_isolate);
     v8::Isolate *isolate = isolate_owner.get();
+    oom_state.isolate = isolate;
     v8::SnapshotCreator snapshot_creator(isolate, params);
+    isolate->AddNearHeapLimitCallback(snapshot_near_heap_limit_callback, &oom_state);
+    SnapshotIsolateScope snapshot_scope(st, isolate);
     v8::TryCatch try_catch(isolate);
-    try_catch.SetVerbose(verbose_exceptions);
+    try_catch.SetVerbose(st.verbose_exceptions);
+    auto terminated_cause = [&]() -> int {
+        if (oom_state.oom) {
+            isolate->CancelTerminateExecution();
+            return MEMORY_ERROR;
+        }
+        if (st.terminate_requested.load() || isolate->IsExecutionTerminating()) {
+            isolate->CancelTerminateExecution();
+            return TERMINATED_ERROR;
+        }
+        return NO_ERROR;
+    };
+    if (int tc = terminated_cause()) return tc;
     auto mode = is_warmup
         ? v8::SnapshotCreator::FunctionCodeHandling::kKeep
         : v8::SnapshotCreator::FunctionCodeHandling::kClear;
     {
         v8::HandleScope handle_scope(isolate);
         auto context = new_safe_context(isolate, blob);
+        if (context.IsEmpty()) {
+            if (int tc = terminated_cause()) return tc;
+            return fail(INTERNAL_ERROR, "failed to create safe context");
+        }
         size_t index = snapshot_creator.AddContext(context);
         assert(index == kSafeContextIndex);
         (void)index;
@@ -2416,26 +2689,42 @@ int snapshot(bool is_warmup, bool verbose_exceptions,
             ? v8::String::NewFromUtf8Literal(isolate, "<warmup>")
             : v8::String::NewFromUtf8Literal(isolate, "<snapshot>");
         auto context = new_context(isolate);
+        if (context.IsEmpty()) {
+            if (int tc = terminated_cause()) return tc;
+            return fail(INTERNAL_ERROR, "failed to create context");
+        }
         v8::Context::Scope context_scope(context);
         // Warmup doesn't need the guard because its context isn't kept.
         v8::Local<v8::Function> finish_guard;
         if (!is_warmup &&
             !install_snapshot_guard(isolate, context).ToLocal(&finish_guard)) {
+            if (int tc = terminated_cause()) return tc;
             return fail(INTERNAL_ERROR, "failed to initialize snapshot guard");
         }
-        int cause = run_snapshot_script(isolate, context, &try_catch, filename,
-                                        code, errbuf);
-        if (cause) return cause;
+        int cause = run_snapshot_script(st, isolate, context, &try_catch, filename,
+                                        code, errbuf, &oom_state);
+        if (cause) {
+            isolate->CancelTerminateExecution();
+            return cause;
+        }
         if (!is_warmup) {
             // Before finish_guard, which has to see what the callbacks did.
-            if (!run_finalizers(isolate)) {
+            bool terminated = false;
+            if (!run_finalizers(st, isolate, &terminated)) {
+                if (int tc = terminated_cause()) return tc;
+                if (terminated) {
+                    isolate->CancelTerminateExecution();
+                    return TERMINATED_ERROR;
+                }
                 return fail(RUNTIME_ERROR, "Registering garbage from every FinalizationRegistry "
                                            "callback is not supported in Snapshot.new scripts");
             }
             auto recv = v8::Undefined(isolate);
             v8::Local<v8::Value> outcome;
-            if (!finish_guard->Call(context, recv, 0, nullptr).ToLocal(&outcome))
+            if (!finish_guard->Call(context, recv, 0, nullptr).ToLocal(&outcome)) {
+                if (int tc = terminated_cause()) return tc;
                 return fail(INTERNAL_ERROR, "failed to finish snapshot guard");
+            }
             if (outcome->IsString())
                 return fail(RUNTIME_ERROR, *v8::String::Utf8Value(isolate, outcome));
             context->SetEmbedderDataV2(kSnapshotRestoreSlot, outcome);
@@ -2443,13 +2732,25 @@ int snapshot(bool is_warmup, bool verbose_exceptions,
         }
     }
     if (is_warmup) {
+        if (int tc = terminated_cause()) return tc;
         v8::HandleScope handle_scope(isolate);
         isolate->ContextDisposedNotification(v8::ContextDependants::kNoDependants);
         // Not new_context(): what the guard took out must stay out of the snapshot.
         auto context = v8::Context::New(isolate);
+        if (context.IsEmpty()) {
+            if (int tc = terminated_cause()) return tc;
+            return fail(INTERNAL_ERROR, "failed to create context");
+        }
         snapshot_creator.SetDefaultContext(context);
     }
+    if (int tc = terminated_cause()) return tc;
     *result = snapshot_creator.CreateBlob(mode);
+    if (int tc = terminated_cause()) {
+        delete[] result->data;
+        result->data = nullptr;
+        result->raw_size = 0;
+        return tc;
+    }
     return NO_ERROR;
 }
 
@@ -2478,7 +2779,7 @@ void finish_snapshot(State& st, v8::TryCatch *try_catch, int cause,
         if (!cause && try_catch->HasCaught()) cause = RUNTIME_ERROR;
         if (cause) result = v8::Undefined(st.isolate);
         v8::Local<v8::Value> err;
-        if (!errbuf.empty()) {
+        if (!errbuf.empty() && cause != TERMINATED_ERROR && cause != MEMORY_ERROR) {
             err = string_from_bytes(st.isolate, errbuf);
         } else {
             err = to_error(st, try_catch, cause);
@@ -2512,7 +2813,7 @@ extern "C" void v8_snapshot(State *pst, const uint8_t *p, size_t n)
         v8::String::Utf8Value code(st.isolate, code_v);
         if (!*code) goto fail;
         v8::StartupData init{nullptr, 0};
-        cause = snapshot(/*is_warmup*/false, st.verbose_exceptions, code, init, &blob, &errbuf);
+        cause = snapshot(st, /*is_warmup*/false, code, init, &blob, &errbuf);
     }
 fail:
     finish_snapshot(st, &try_catch, cause, blob, errbuf);
@@ -2552,7 +2853,7 @@ extern "C" void v8_warmup(State *pst, const uint8_t *p, size_t n)
         auto data = reinterpret_cast<const char*>(storage.data());
         auto size = static_cast<int>(storage.size());
         v8::StartupData init{data, size};
-        cause = snapshot(/*is_warmup*/true, st.verbose_exceptions, code, init, &blob, &errbuf);
+        cause = snapshot(st, /*is_warmup*/true, code, init, &blob, &errbuf);
     }
 fail:
     finish_snapshot(st, &try_catch, cause, blob, errbuf);
@@ -2573,6 +2874,11 @@ void request_termination(State *pst, unsigned request)
 {
     pst->terminate_requested.fetch_or(request);
     pst->isolate->TerminateExecution();
+    {
+        std::lock_guard<std::mutex> lock(pst->snapshot_isolate_mtx);
+        if (pst->snapshot_isolate)
+            pst->snapshot_isolate->TerminateExecution();
+    }
     // Wake await_promise if it may be blocked. A racing early return can leave
     // one harmless no-op task queued.
     if (pst->waiting_for_task.exchange(false)) {
@@ -2662,6 +2968,7 @@ State::~State()
         safe_context.Reset();
         persistent_context.Reset();
         ruby_exception.Reset();
+        pump_exception.Reset();
         rejected_promises.clear();
         for (Callback *cb : callbacks)
             delete cb;

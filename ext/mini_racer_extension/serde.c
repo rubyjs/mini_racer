@@ -387,6 +387,19 @@ static void ser_object_end(Ser *s, uint32_t count)
     w_varint(s, count);
 }
 
+static void ser_map_begin(Ser *s)
+{
+    s->next_id++;
+    w_byte(s, ';');
+}
+
+// |count| is the entry (key/value pair) count
+static void ser_map_end(Ser *s, uint32_t count)
+{
+    w_byte(s, ':');
+    w_varint(s, (uint64_t)2 * count);
+}
+
 static void ser_object_ref(Ser *s, uint32_t id)
 {
     w_byte(s, '^');
@@ -804,7 +817,7 @@ again:
         if (*p >= pe)
             goto too_short;
         c = *(*p)++;
-        if (!strchr("EFRSTU", c))
+        if (c == '\0' || !strchr("EFRSTU", c))
             goto r_message;
         if (*p >= pe)
             goto too_short;
@@ -813,9 +826,11 @@ again:
         if (c != 'm')
             goto r_stack;
         des_string(arg, "message", sizeof("message")-1);
+        while (*p < pe && **p == '\0')
+            (*p)++;
         if (*p >= pe)
             goto too_short;
-        if (!strchr("\"Sc", **p))
+        if (**p == '\0' || !strchr("\"Sc", **p))
             return bail(err, "error .message is not a string");
         if (des1(err, p, pe, arg, depth-1))
             return -1;
@@ -826,9 +841,11 @@ again:
         if (c != 's')
             goto r_cause;
         des_string(arg, "stack", sizeof("stack")-1);
+        while (*p < pe && **p == '\0')
+            (*p)++;
         if (*p >= pe)
             goto too_short;
-        if (!strchr("\"Sc", **p))
+        if (**p == '\0' || !strchr("\"Sc", **p))
             return bail(err, "error .stack is not a string");
         if (des1(err, p, pe, arg, depth-1))
             return -1;

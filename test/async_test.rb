@@ -764,8 +764,7 @@ class MiniRacerAsyncTest < Minitest::Test
     # termination check. Its late timeout belongs to this eval, not the next.
     assert_equal value_size, context.eval("value").bytesize
 
-    # Enter JS through a setter: unlike a second eval, attach doesn't start
-    # another 5 ms watchdog that could legitimately fire on a busy runner.
+    # Enter JS through a setter to ensure no stale termination remains.
     result = nil
     context.attach("probe.callback", ->(n) { result = n })
     assert_equal 2, result
@@ -1027,5 +1026,111 @@ class MiniRacerAsyncTest < Minitest::Test
       assert_equal [[MiniRacer::RuntimeError, "Error: from ruby"]] * 10, errors
       assert_equal 2, context.eval("1 + 1")
     RUBY
+  end
+
+  def test_pump_message_loop_enforces_timeout_stop_and_max_memory
+    context = MiniRacer::Context.new(timeout: 100)
+    context.eval(<<~JS)
+      const i32 = new Int32Array(new SharedArrayBuffer(4));
+      Atomics.waitAsync(i32, 0, 0, 10).value.then(() => { while (true) {} });
+    JS
+    sleep 0.05
+    assert_raises(MiniRacer::ScriptTerminatedError) do
+      Timeout.timeout(2) do
+        loop do
+          context.pump_message_loop
+          sleep 0.01
+        end
+      end
+    end
+    assert_equal 2, context.eval("1 + 1")
+    context.dispose
+
+    # Outermost pump_message_loop surfaces Context#stop from a pumped task.
+    context = MiniRacer::Context.new
+    context.attach("stopNow", proc { context.stop })
+    context.eval(<<~JS)
+      const i32 = new Int32Array(new SharedArrayBuffer(4));
+      Atomics.waitAsync(i32, 0, 0, 10).value.then(() => { stopNow(); while (true) {} });
+    JS
+    sleep 0.05
+    assert_raises(MiniRacer::ScriptTerminatedError) do
+      Timeout.timeout(2) do
+        loop do
+          context.pump_message_loop
+          sleep 0.01
+        end
+      end
+    end
+    assert_equal 2, context.eval("1 + 1")
+    context.dispose
+
+    # Outermost pump_message_loop surfaces V8OutOfMemoryError from a pumped task.
+    context = MiniRacer::Context.new(max_memory: 10_000_000)
+    context.eval(<<~JS)
+      const i32 = new Int32Array(new SharedArrayBuffer(4));
+      Atomics.waitAsync(i32, 0, 0, 10).value.then(() => {
+        globalThis.kept = new SharedArrayBuffer(9_999_000);
+      });
+    JS
+    sleep 0.05
+    assert_raises(MiniRacer::V8OutOfMemoryError) do
+      Timeout.timeout(2) do
+        loop do
+          context.pump_message_loop
+          sleep 0.01
+        end
+      end
+    end
+    assert_equal 2, context.eval("globalThis.kept = null; 1 + 1")
+  ensure
+    context&.dispose
+  end
+
+  def test_perform_microtask_checkpoint_enforces_timeout_and_max_memory
+    script = <<~'RUBY'
+      require "mini_racer"
+      require "timeout"
+
+      Thread.new { sleep 10; warn "timed out"; exit! 1 }
+      MiniRacer::Platform.set_flags!(:single_threaded) if ARGV == ["single"]
+
+      # Timeout when nested perform_microtask_checkpoint drains a runaway
+      # microtask (outermost eval already auto-drains under MicrotasksPolicy::kAuto).
+      context = MiniRacer::Context.new(timeout: 100)
+      context.attach("drain", proc { context.perform_microtask_checkpoint })
+      begin
+        Timeout.timeout(2) do
+          context.eval("Promise.resolve().then(() => { while (true) {} }); drain()")
+        end
+        abort "expected ScriptTerminatedError from perform_microtask_checkpoint"
+      rescue MiniRacer::ScriptTerminatedError
+      end
+      abort "context unusable after checkpoint timeout" unless context.eval("1 + 1") == 2
+      context.dispose
+
+      # Outermost perform_microtask_checkpoint surfaces max_memory OOM.
+      snapshot = MiniRacer::Snapshot.new("var big = new Uint8Array(12_000_000)")
+      context = MiniRacer::Context.new(snapshot: snapshot, max_memory: 10_000_000)
+      begin
+        context.perform_microtask_checkpoint
+        abort "expected V8OutOfMemoryError from outermost perform_microtask_checkpoint"
+      rescue MiniRacer::V8OutOfMemoryError
+      end
+      abort "context unusable after checkpoint OOM" unless context.eval("big = null; 1 + 1") == 2
+      context.dispose
+    RUBY
+
+    %w[default single].each do |mode|
+      _stdout, stderr, status =
+        Open3.capture3(
+          RbConfig.ruby,
+          "-I#{File.expand_path("../lib", __dir__)}",
+          "-e",
+          script,
+          mode
+        )
+      assert status.success?, "#{mode} platform: #{stderr}"
+    end
   end
 end

@@ -11,59 +11,160 @@ module MiniRacer
       CACHE = ObjectSpace::WeakKeyMap.new
       LOCK = Mutex.new
 
-      # Only inspect the last non-blank line. Matching several MB of base64
+      # Only inspect the last non-blank lines. Matching several MB of base64
       # with a regexp costs considerably more than decoding the map itself.
       INLINE =
         %r{\G[ \t]*//[#@][ \t]*sourceMappingURL=(?i:data:application/json(?:;charset=[\w-]+)?;base64,)}
+      # Match V8's Scanner::TryToParseMagicComment: exactly one whitespace char
+      # after //[#@], then sourceURL=, optional whitespace, non-whitespace value,
+      # and trailing horizontal whitespace only (trailing non-whitespace clears it).
+      SOURCE_URL = %r{\G[ \t]*//[#@][ \t]sourceURL=[ \t]*(\S*)([^\r\n]*)}
+      TRAILING_WS = /\A[ \t\f\v]*\z/
       FRAME_PREFIX = "JavaScript at "
       ASYNC_PREFIX = "async "
       LOCATION = /:(\d{1,10}):(\d{1,10})(\)?)\z/
       MAX_LOCATION_LEN = 23 # ":9999999999:9999999999)"
 
+      class Snapshot
+        def initialize(files)
+          @files = files
+        end
+
+        def resolve(frame)
+          SourceMaps.resolve_with(@files, frame)
+        end
+      end
+
       def initialize
         @files = {}
+        @snapshot = nil
+        @leases = 0
       end
 
       def clear
-        @files.clear
+        # Replace without mutating so any in-flight Snapshot keeps its entries.
+        @files = {}
+        @snapshot = nil
+        @leases = 0
+        nil
       end
 
-      def register(filename, source)
-        name = normalize_filename(filename)
-        unless source.encoding.ascii_compatible?
-          @files.delete(name)
-          return source
-        end
+      def prepare(filename, source)
+        name = filename ? normalize_filename(filename) : nil
+        return source, name, nil unless source.encoding.ascii_compatible?
 
         bytes = source.b
         has_suffix = bytes.end_with?(LOAD_SUFFIX)
-        limit = has_suffix ? -LOAD_SUFFIX.bytesize - 1 : -1
+        limit =
+          (
+            has_suffix ? bytes.bytesize - LOAD_SUFFIX.bytesize : bytes.bytesize
+          ) - 1
+        return source, name, nil if limit < 0
+
         last = bytes.rindex(/[^ \t\r\n]/, limit)
-        unless last
-          @files.delete(name)
-          return source
-        end
+        return source, name, nil unless last
 
         start = (bytes.rindex("\n", last) || -1) + 1
-        header = INLINE.match(bytes, start)
-        encoded = bytes.byteslice(header.end(0)..last) if header
-        unless encoded && !encoded.empty? &&
-                 encoded.count("^A-Za-z0-9+/=").zero?
-          @files.delete(name)
-          return source
+        source_url = nil
+        seen_source_url = false
+        skipped_source_url = false
+        while (url_match = SOURCE_URL.match(bytes, start))
+          skipped_source_url = true
+          unless seen_source_url
+            seen_source_url = true
+            source_url = extract_source_url(source, url_match)
+          end
+          if start < 2
+            last = nil
+            break
+          end
+          last = bytes.rindex(/[^ \t\r\n]/, start - 2)
+          break unless last
+          start = (bytes.rindex("\n", last) || -1) + 1
         end
 
-        @files[name] = cache_key(encoded)
-        # Don't leave a second copy of the map in each isolate's script source.
-        if has_suffix
-          source.byteslice(0, start) + source.byteslice((last + 1)..)
-        else
-          source.byteslice(0, start)
+        if last && (header = INLINE.match(bytes, start))
+          encoded = bytes.byteslice(header.end(0)..last)
         end
+
+        # Also recognize `//# sourceURL=` placed directly above `//# sourceMappingURL=`.
+        if encoded && !seen_source_url && start >= 2
+          prev_last = bytes.rindex(/[^ \t\r\n]/, start - 2)
+          if prev_last
+            prev_start = (bytes.rindex("\n", prev_last) || -1) + 1
+            if (url_match = SOURCE_URL.match(bytes, prev_start))
+              source_url = extract_source_url(source, url_match)
+            end
+          end
+        end
+
+        effective_name = source_url || name
+        return source, nil, nil unless effective_name
+        unless encoded && !encoded.empty? &&
+                 encoded.count("^A-Za-z0-9+/=").zero?
+          return source, effective_name, nil
+        end
+
+        key = cache_key(encoded)
+        # Don't leave a second copy of the map in each isolate's script source.
+        stripped =
+          if has_suffix || skipped_source_url
+            source.byteslice(0, start) + source.byteslice((last + 1)..)
+          else
+            source.byteslice(0, start)
+          end
+        [stripped, effective_name, key]
+      end
+
+      def commit(name, key)
+        return nil unless name
+
+        if key
+          return nil if @files[name].equal?(key)
+          detach_files if @leases > 0
+          @files[name] = key
+        else
+          return nil unless @files.key?(name)
+          detach_files if @leases > 0
+          @files.delete(name)
+          @snapshot = nil if @files.empty?
+        end
+        nil
+      end
+
+      def register(filename, source)
+        stripped, name, key = prepare(filename, source)
+        commit(name, key)
+        stripped
+      end
+
+      def snapshot(own_name = nil, own_key = nil)
+        if own_name && !@files[own_name].equal?(own_key)
+          files = @files.dup
+          if own_key
+            files[own_name] = own_key
+          else
+            files.delete(own_name)
+          end
+          return files.empty? ? nil : Snapshot.new(files.freeze)
+        end
+        return nil if @files.empty?
+
+        @leases += 1
+        @snapshot ||= Snapshot.new(@files)
+      end
+
+      def release_snapshot(snap)
+        @leases -= 1 if snap && snap.equal?(@snapshot) && @leases > 0
+        nil
       end
 
       def resolve(frame)
-        if @files.empty? || !frame.start_with?(FRAME_PREFIX) ||
+        SourceMaps.resolve_with(@files, frame)
+      end
+
+      def self.resolve_with(files, frame)
+        if files.empty? || !frame.start_with?(FRAME_PREFIX) ||
              !frame.valid_encoding?
           return frame
         end
@@ -73,7 +174,7 @@ module MiniRacer
         return frame unless match
 
         loc = match.begin(0)
-        key, name_start = find_file(frame, loc, !match[3].empty?)
+        key, name_start = find_file(files, frame, loc, !match[3].empty?)
         return frame unless key
 
         map = LOCK.synchronize { CACHE[key] }
@@ -83,23 +184,7 @@ module MiniRacer
         location ? "#{frame[0, name_start]}#{location}#{match[3]}" : frame
       end
 
-      private
-
-      # Match add_string in the adapter: only Latin-1 and UTF-16LE are
-      # special; V8 interprets all other filenames as UTF-8 bytes.
-      def normalize_filename(filename)
-        name = filename.instance_of?(String) ? filename : String.new(filename)
-        return name if name.encoding == Encoding::UTF_8 || name.ascii_only?
-
-        case name.encoding
-        when Encoding::ISO_8859_1, Encoding::UTF_16LE
-          name.encode(Encoding::UTF_8, invalid: :replace)
-        else
-          name.dup.force_encoding(Encoding::UTF_8)
-        end
-      end
-
-      def find_file(frame, loc, wrapped)
+      def self.find_file(files, frame, loc, wrapped)
         start = FRAME_PREFIX.length
         if wrapped
           open = frame.index(" (", start)
@@ -107,25 +192,63 @@ module MiniRacer
           start = open + 2
         end
         file = frame[start...loc]
-        key = @files[file]
+        key = files[file]
         return key, start if key
 
         if wrapped && file.include?(" (")
           # Both function names and filenames can contain parentheses. Match
           # the longest registered suffix without slicing at every delimiter.
           name =
-            @files
+            files
               .each_key
               .select { |f| file.end_with?(" (#{f}") }
               .max_by(&:length)
-          return @files[name], loc - name.length if name
+          return files[name], loc - name.length if name
         elsif !wrapped && file.start_with?(ASYNC_PREFIX)
           return [
-            @files[file.delete_prefix(ASYNC_PREFIX)],
+            files[file.delete_prefix(ASYNC_PREFIX)],
             start + ASYNC_PREFIX.length
           ]
         end
         nil
+      end
+      private_class_method :find_file
+
+      private
+
+      def detach_files
+        @files.freeze
+        @files = @files.dup
+        @snapshot = nil
+        @leases = 0
+      end
+
+      def extract_source_url(source, url_match)
+        url = url_match[1]
+        return nil if url.empty? || !TRAILING_WS.match?(url_match[2])
+
+        normalize_filename(source.byteslice(url_match.begin(1), url.bytesize))
+      end
+
+      # Match add_string in the adapter: ASCII-8BIT/UTF-8/US-ASCII are sent as
+      # UTF-8 bytes; ISO-8859-1, UTF-16LE, and other encodings are transcoded
+      # to UTF-8.
+      def normalize_filename(filename)
+        name = filename.instance_of?(String) ? filename : String.new(filename)
+        if name.encoding == Encoding::UTF_8 || name.ascii_only?
+          return name.frozen? ? name : name.dup.freeze
+        end
+
+        case name.encoding
+        when Encoding::ASCII_8BIT, Encoding::US_ASCII
+          name.dup.force_encoding(Encoding::UTF_8).freeze
+        else
+          name.encode(
+            Encoding::UTF_8,
+            invalid: :replace,
+            undef: :replace
+          ).freeze
+        end
       end
 
       def cache_key(encoded)
