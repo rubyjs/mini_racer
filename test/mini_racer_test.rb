@@ -4160,13 +4160,17 @@ class MiniRacerTest < Minitest::Test
   def test_max_memory_error_does_not_end_the_evaluation_that_frees_memory
     assert_termination_script(<<~'RUBY')
       context = MiniRacer::Context.new(max_memory: 20_000_000)
+      context.attach("gc", proc { context.low_memory_notification })
       %i[low_memory_notification heap_snapshot heap_stats].each do |method|
         assert_raises(MiniRacer::V8OutOfMemoryError) { context.eval(<<~JS) }
           globalThis.big = [];
           while (true) big.push(new Array(1000).fill(1.5));
         JS
         2.times { context.public_send(method) }
-        assert_equal 42, context.eval("globalThis.big = null; 42")
+        assert_raises(MiniRacer::V8OutOfMemoryError) { context.eval(<<~JS) }
+          while (true) big.push(new Array(1000).fill(1.5));
+        JS
+        assert_equal 42, context.eval("gc(); globalThis.big = null; 42")
         context.low_memory_notification
         assert_equal 42, context.eval("42")
       end

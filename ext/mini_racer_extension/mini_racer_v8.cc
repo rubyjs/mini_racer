@@ -169,6 +169,7 @@ struct State
     uint64_t checked_external_alloc_count;
     uint64_t checked_v8_external_memory;
     uint64_t checked_heap_bytes;
+    uint64_t eval_start_heap_bytes;
     std::mutex snapshot_isolate_mtx;
     v8::Isolate *snapshot_isolate;
     std::vector<Callback*> callbacks;
@@ -895,6 +896,22 @@ size_t v8_near_heap_limit_callback(void *data,
     return current_heap_limit + bump;
 }
 
+// Permit a small fixed heap margin for script compilation during post-OOM
+// recovery or tiny-max_memory / oversized-snapshot evals, without allowing
+// large or repeated stair-step growth while already over limit.
+constexpr uint64_t kRecoveryHeapAllowance = 1ULL << 20;
+
+bool heap_grew_past_recovery_allowance(const State& st, uint64_t heap)
+{
+    uint64_t cap = static_cast<uint64_t>(st.max_memory);
+    if (heap <= st.checked_heap_bytes)
+        return false;
+    if ((st.memory_error_raised || st.checked_heap_bytes > cap) &&
+        heap - st.checked_heap_bytes <= kRecoveryHeapAllowance)
+        return false;
+    return true;
+}
+
 bool confirm_external_memory_exceeded(State& st, bool require_external_growth)
 {
     if (st.max_memory <= 0 ||
@@ -916,23 +933,12 @@ bool confirm_external_memory_exceeded(State& st, bool require_external_growth)
         st.checked_heap_bytes = usage.heap;
         return false;
     }
-    // Permit a small fixed heap margin for script compilation during post-OOM
-    // recovery or tiny-max_memory / oversized-snapshot evals, without allowing
-    // large or repeated stair-step growth while already over limit.
-    constexpr uint64_t kRecoveryHeapAllowance = 1ULL << 20;
-    auto pure_heap_grew = [&]() {
-        if (usage.heap <= st.checked_heap_bytes) return false;
-        if ((st.memory_error_raised || st.checked_heap_bytes > cap) &&
-            usage.heap - st.checked_heap_bytes <= kRecoveryHeapAllowance)
-            return false;
-        return true;
-    };
     if (usage.external == 0) {
         // Pure-heap growth that bypassed GC (e.g. a single large Large Object
         // Space allocation). Skip after a prior OOM (to allow recovery evals)
         // or when heap has not grown past the baseline/cap (tiny max_memory
         // and oversized snapshot baselines).
-        if (!pure_heap_grew())
+        if (!heap_grew_past_recovery_allowance(st, usage.heap))
             return false;
     } else if (require_external_growth &&
                usage.heap > cap &&
@@ -940,7 +946,7 @@ bool confirm_external_memory_exceeded(State& st, bool require_external_growth)
                usage.v8_external <= st.checked_v8_external_memory) {
         // Skip LowMemoryNotification at reply time when heap alone is over limit
         // and neither external memory nor pure heap grew materially.
-        if (!pure_heap_grew())
+        if (!heap_grew_past_recovery_allowance(st, usage.heap))
             return false;
     }
     st.external_memory_check_gen++;
@@ -982,16 +988,24 @@ void v8_gc_callback(v8::Isolate*, v8::GCType, v8::GCCallbackFlags, void *data)
         return;
     MemoryUsage usage = measure_memory(st);
     uint64_t cap = static_cast<uint64_t>(st.max_memory);
-    if (usage.heap <= cap || usage.heap < st.checked_heap_bytes)
+    if (usage.heap <= cap || !st.memory_error_raised || usage.heap < st.checked_heap_bytes)
         st.checked_heap_bytes = usage.heap;
     if (usage.v8_external < st.checked_v8_external_memory)
         st.checked_v8_external_memory = usage.v8_external;
     if (usage.heap > cap) {
         // While idle, this ends the next evaluation. That could be the one that frees
-        // the memory, so don't do it if there was an error already. Attach can run JS
-        // too, in getters and setters.
-        if (is_nested(st) || !st.memory_error_raised)
+        // the memory, so don't do it if there was an error already. During a recovery
+        // evaluation, an incremental or minor GC may also run before JS drops the
+        // oversized reference; allow small overhead within kRecoveryHeapAllowance
+        // above the evaluation's starting heap without letting the heap grow
+        // unboundedly. Attach can run JS too, in getters and setters.
+        uint64_t baseline = st.eval_start_heap_bytes > st.checked_heap_bytes
+            ? st.eval_start_heap_bytes : st.checked_heap_bytes;
+        bool grew_during_recovery = usage.heap > baseline &&
+            usage.heap - baseline > kRecoveryHeapAllowance;
+        if (!st.memory_error_raised || (is_nested(st) && grew_during_recovery)) {
             trigger_memory_error(st);
+        }
         return;
     }
     st.memory_error_raised = false;
@@ -1364,9 +1378,28 @@ struct OutermostEvalMemoryScope
 {
     State& st;
     bool active;
+    bool had_memory_error;
 
-    OutermostEvalMemoryScope(State& st, bool outermost) : st(st), active(outermost) { reset(); }
-    ~OutermostEvalMemoryScope() { reset(); }
+    OutermostEvalMemoryScope(State& st, bool outermost)
+        : st(st), active(outermost), had_memory_error(st.memory_error_raised)
+    {
+        if (active && st.max_memory > 0 && st.memory_error_raised)
+            st.eval_start_heap_bytes = measure_memory(st).heap;
+        reset();
+    }
+
+    ~OutermostEvalMemoryScope()
+    {
+        if (active) {
+            if (st.max_memory > 0 && !had_memory_error && st.memory_error_raised) {
+                // Capture the settled post-OOM heap once JS actually stops, so a
+                // recovery eval isn't terminated by a GC that runs before JS frees memory.
+                st.checked_heap_bytes = measure_memory(st).heap;
+            }
+            st.eval_start_heap_bytes = 0;
+        }
+        reset();
+    }
 
     void reset()
     {
