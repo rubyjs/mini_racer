@@ -1,4 +1,4 @@
-- Unreleased
+- 0.23.0.pre7 - 25-12-2026
   - Return only the bytes of a typed array or `DataView` that covers a part of its `ArrayBuffer` on CRuby, instead of the whole buffer
   - `Context#dispose` now frees V8's memory, its thread and the attached Ruby callbacks before it returns on CRuby, instead of when the `Context` is garbage collected
   - Free Ruby callbacks that JavaScript can't call anymore on CRuby, for example after `Context#attach` replaced them, and don't keep those that failed to attach
