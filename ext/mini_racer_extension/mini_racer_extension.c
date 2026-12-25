@@ -3112,7 +3112,8 @@ next:
         goto next;
     }
     a->op->v8_pending = 0;
-    if (a->source_maps && !NIL_P(a->source_maps->maps)) {
+    if (a->source_maps && !NIL_P(a->source_maps->maps) &&
+        !is_too_big(a->res) && !(a->res->len == 1 && *a->res->buf == 'e')) {
         // Capture an immutable snapshot before releasing c->calls so a waiting
         // eval or dispose cannot mutate @source_maps before error resolution.
         pthread_mutex_unlock(&c->mtx);
@@ -3208,6 +3209,34 @@ static VALUE rendezvous_no_des_body1(VALUE arg)
     }
 }
 
+static VALUE source_maps_release_do(VALUE arg)
+{
+    struct source_map_args *sm = (void *)arg;
+    VALUE snap = sm->snapshot;
+
+    sm->snapshot = Qnil;
+    rb_funcall(sm->maps, rb_intern("release_snapshot"), 1, snap);
+    return Qnil;
+}
+
+static void source_maps_release(struct source_map_args *sm)
+{
+    if (sm && !NIL_P(sm->maps) && !NIL_P(sm->snapshot))
+        source_maps_release_do((VALUE)sm);
+}
+
+static void source_maps_release_protect(struct source_map_args *sm)
+{
+    if (sm && !NIL_P(sm->maps) && !NIL_P(sm->snapshot)) {
+        VALUE errinfo = rb_errinfo();
+        int state;
+
+        rb_protect(source_maps_release_do, (VALUE)sm, &state);
+        if (state)
+            rb_set_errinfo(errinfo);
+    }
+}
+
 static VALUE rendezvous_no_des_body(VALUE arg)
 {
     struct rendezvous_nogvl *a = (void *)arg;
@@ -3218,6 +3247,7 @@ static VALUE rendezvous_no_des_body(VALUE arg)
     if (state) {
         buf_reset(a->res);
         a->killed = rb_errinfo() == INT2FIX(state);
+        source_maps_release_protect(a->source_maps);
         rb_jump_tag(state);
     }
     return rv;
@@ -3316,6 +3346,8 @@ static VALUE rendezvous_no_des_ex(Context *c, Buf *req, Buf *res, int32_t attach
     r = NUM2INT(rv);
     if (r != RENDEZVOUS_FORKED)
         context_collect_procs(c);
+    if (r)
+        source_maps_release_protect(source_maps);
     if (r == ECANCELED)
         rb_raise(context_disposed_error, "disposed context");
     if (r == RENDEZVOUS_BUSY)
@@ -3355,10 +3387,15 @@ static VALUE rendezvous_ex(Context *c, Buf *req, int transcode_latin1, int32_t a
     int exc;
 
     r = rendezvous_no_des_ex(c, req, &res, attach_id, source_maps); // takes ownership of |req|
-    check_response_size(&res);
+    if (is_too_big(&res)) {
+        buf_reset(&res);
+        source_maps_release_protect(source_maps);
+        rb_raise(internal_error, "response is too big or out of memory");
+    }
     // if js land didn't handle exception from ruby callback, re-raise it now
     if (res.len == 1 && *res.buf == 'e') {
         buf_reset(&res);
+        source_maps_release_protect(source_maps);
         if (NIL_P(r))
             rb_raise(context_disposed_error, "disposed context");
         rb_exc_raise(r);
@@ -3368,8 +3405,10 @@ static VALUE rendezvous_ex(Context *c, Buf *req, int transcode_latin1, int32_t a
     buf_reset(&res);
     // Thread#kill and throw are not exception objects. Propagate the original
     // Ruby jump after releasing the wire buffer, including for ordinary raises.
-    if (exc)
+    if (exc) {
+        source_maps_release_protect(source_maps);
         rb_jump_tag(exc);
+    }
     return r;
 }
 
@@ -3389,12 +3428,17 @@ static void check_response_type(VALUE v, int type)
         rb_raise(internal_error, "unexpected response");
 }
 
-static void source_maps_release(struct source_map_args *sm)
+struct runtime_error_new_args
 {
-    if (sm && !NIL_P(sm->maps) && !NIL_P(sm->snapshot)) {
-        rb_funcall(sm->maps, rb_intern("release_snapshot"), 1, sm->snapshot);
-        sm->snapshot = Qnil;
-    }
+    VALUE klass;
+    VALUE args[3];
+    int argc;
+};
+
+static VALUE runtime_error_new_do(VALUE arg)
+{
+    struct runtime_error_new_args *a = (void *)arg;
+    return rb_class_new_instance(a->argc, a->args, a->klass);
 }
 
 static void raise_exception_with_message(VALUE klass, VALUE e, struct source_map_args *sm)
@@ -3409,16 +3453,30 @@ static void raise_exception_with_message(VALUE klass, VALUE e, struct source_map
         stack = rb_ary_entry(e, 1);
         e = rb_ary_entry(e, 0);
     }
-    if (NIL_P(e))
+    if (NIL_P(e)) {
+        source_maps_release(sm);
         return;
+    }
     e = StringValue(e);
     n = RSTRING_LEN(e);
-    if (n == 0 || RSTRING_PTR(e)[0] == NO_ERROR)
+    if (n == 0 || RSTRING_PTR(e)[0] == NO_ERROR) {
+        source_maps_release(sm);
         return;
+    }
     message = rb_str_subseq(e, 1, n - 1);
     if (klass == runtime_error && !NIL_P(stack)) {
-        VALUE args[] = {message, stack, source_maps};
-        exc = rb_class_new_instance(NIL_P(source_maps) ? 2 : 3, args, klass);
+        struct runtime_error_new_args a = {
+            klass,
+            {message, stack, source_maps},
+            NIL_P(source_maps) ? 2 : 3,
+        };
+        int state;
+
+        exc = rb_protect(runtime_error_new_do, (VALUE)&a, &state);
+        if (state) {
+            source_maps_release_protect(sm);
+            rb_jump_tag(state);
+        }
     } else {
         // SnapshotError retains its existing combined message/stack format.
         if (!NIL_P(stack) && RSTRING_LEN(stack)) {
@@ -3948,7 +4006,10 @@ VALUE context_call_common(int argc, VALUE *argv, VALUE self, char op)
         Qnil, Qnil, Qnil, 0,
     };
     a = rendezvous_ex(c, &s.b, /*transcode_latin1*/1, -1, &sm); // takes ownership of |s.b|
-    check_response_type(a, T_ARRAY);
+    if (!RB_TYPE_P(a, T_ARRAY)) {
+        source_maps_release_protect(&sm);
+        rb_raise(internal_error, "unexpected response");
+    }
     e = rb_ary_pop(a);
     handle_exception(e, &sm);
     RB_GC_GUARD(sm.maps);
@@ -4006,6 +4067,8 @@ VALUE context_eval_common(int argc, VALUE *argv, VALUE self, char op)
         Check_Type(source, T_STRING);
         sm.name = rb_ary_entry(prepared, 1);
         sm.key = rb_ary_entry(prepared, 2);
+        rb_ary_clear(prepared);
+        prepared = Qnil;
     }
     // request is (E)val or (F) eval_await, [filename, source, is_module] array
     ser_init1(&s, op);
@@ -4017,12 +4080,15 @@ VALUE context_eval_common(int argc, VALUE *argv, VALUE self, char op)
     check_request(&s);
     // response is [result, errname] array
     a = rendezvous_ex(c, &s.b, /*transcode_latin1*/1, -1, &sm); // takes ownership of |s.b|
-    check_response_type(a, T_ARRAY);
+    sm.name = Qnil;
+    sm.key = Qnil;
+    if (!RB_TYPE_P(a, T_ARRAY)) {
+        source_maps_release_protect(&sm);
+        rb_raise(internal_error, "unexpected response");
+    }
     e = rb_ary_pop(a);
     handle_exception(e, &sm);
     RB_GC_GUARD(sm.maps);
-    RB_GC_GUARD(sm.name);
-    RB_GC_GUARD(sm.key);
     RB_GC_GUARD(sm.snapshot);
     return rb_ary_pop(a);
 }

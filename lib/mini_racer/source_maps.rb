@@ -26,26 +26,66 @@ module MiniRacer
       MAX_LOCATION_LEN = 23 # ":9999999999:9999999999)"
 
       class Snapshot
+        EMPTY = {}.freeze
+        private_constant :EMPTY
+
         def initialize(files)
           @files = files
+          @leases = 0
+          @detached = false
+        end
+
+        def lease
+          @leases += 1
+          self
+        end
+
+        def leased?
+          @leases > 0
+        end
+
+        def detach!
+          @detached = true
+          clear_files if @leases.zero?
+          nil
+        end
+
+        def release
+          @leases -= 1 if @leases > 0
+          clear_files if @detached && @leases.zero?
+          nil
         end
 
         def resolve(frame)
           SourceMaps.resolve_with(@files, frame)
+        end
+
+        private
+
+        def clear_files
+          @files.clear unless @files.frozen?
+          @files = EMPTY
         end
       end
 
       def initialize
         @files = {}
         @snapshot = nil
-        @leases = 0
       end
 
       def clear
-        # Replace without mutating so any in-flight Snapshot keeps its entries.
-        @files = {}
+        if @snapshot&.leased?
+          # Replace without mutating so any in-flight Snapshot keeps its entries
+          # until its last lease is released.
+          @snapshot.detach!
+          @files = {}
+        else
+          # Clear in place when nothing is leased so a stale C-stack reference
+          # to the cached Snapshot or hash cannot keep map keys alive.
+          @snapshot&.detach!
+          @files.clear
+        end
         @snapshot = nil
-        @leases = 0
         nil
       end
 
@@ -121,13 +161,16 @@ module MiniRacer
 
         if key
           return nil if @files[name].equal?(key)
-          detach_files if @leases > 0
+          detach_files if @snapshot&.leased?
           @files[name] = key
         else
           return nil unless @files.key?(name)
-          detach_files if @leases > 0
+          detach_files if @snapshot&.leased?
           @files.delete(name)
-          @snapshot = nil if @files.empty?
+          if @files.empty?
+            @snapshot&.detach!
+            @snapshot = nil
+          end
         end
         nil
       end
@@ -146,16 +189,20 @@ module MiniRacer
           else
             files.delete(own_name)
           end
-          return files.empty? ? nil : Snapshot.new(files.freeze)
+          return nil if files.empty?
+
+          snap = Snapshot.new(files)
+          snap.lease
+          snap.detach!
+          return snap
         end
         return nil if @files.empty?
 
-        @leases += 1
-        @snapshot ||= Snapshot.new(@files)
+        (@snapshot ||= Snapshot.new(@files)).lease
       end
 
       def release_snapshot(snap)
-        @leases -= 1 if snap && snap.equal?(@snapshot) && @leases > 0
+        snap&.release
         nil
       end
 
@@ -217,10 +264,9 @@ module MiniRacer
       private
 
       def detach_files
-        @files.freeze
+        @snapshot&.detach!
         @files = @files.dup
         @snapshot = nil
-        @leases = 0
       end
 
       def extract_source_url(source, url_match)

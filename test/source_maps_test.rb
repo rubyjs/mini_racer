@@ -594,6 +594,59 @@ class MiniRacerSourceMapsTest < Minitest::Test
     assert_includes error.backtrace.first, "outer.ts:"
   end
 
+  def test_released_snapshots_and_callback_errors_allow_map_collection
+    skip "V8 only" unless RUBY_ENGINE == "ruby"
+
+    script = <<~'RUBY'
+      require "json"
+      require "mini_racer"
+
+      ctx = MiniRacer::Context.new(source_maps: true)
+      ctx.attach("boom", proc { raise "ruby callback error" })
+      map = [JSON.generate(version: 3, sources: ["cb.ts"], mappings: "AAME")].pack("m0")
+      code = "boom()\n//# sourceMappingURL=data:application/json;base64,#{map}"
+      begin
+        ctx.eval(code, filename: "bundle.js")
+        abort "expected callback error"
+      rescue RuntimeError => e
+        abort "wrong error: #{e}" unless e.message == "ruby callback error"
+      end
+
+      # Simulate a stale C-stack reference keeping the released Snapshot alive
+      # across dispose (conservative GC).
+      maps = ctx.instance_variable_get(:@source_maps)
+      retained_snapshot = maps.snapshot
+      maps.release_snapshot(retained_snapshot)
+      ctx.dispose
+
+      # Also simulate a snapshot leased across dispose and released afterward.
+      ctx2 = MiniRacer::Context.new(source_maps: true)
+      map2 = [JSON.generate(version: 3, sources: ["late.ts"], mappings: "AAME")].pack("m0")
+      ctx2.eval("1\n//# sourceMappingURL=data:application/json;base64,#{map2}", filename: "late.js")
+      maps2 = ctx2.instance_variable_get(:@source_maps)
+      late_snapshot = maps2.snapshot
+      ctx2.dispose
+      resolved = late_snapshot.resolve("JavaScript at late.js:1:7")
+      abort "late snapshot did not resolve: #{resolved}" unless resolved.include?("late.ts:7:3")
+      maps2.release_snapshot(late_snapshot)
+
+      3.times { GC.start(full_mark: true, immediate_sweep: true) }
+      map_class = ctx.class.const_get(:SourceMaps)::Map
+      count = ObjectSpace.each_object(map_class).count
+      abort "expected 0 maps, got #{count}" unless count == 0
+      abort "snapshot unexpectedly nil" unless retained_snapshot && late_snapshot
+    RUBY
+
+    _stdout, stderr, status =
+      Open3.capture3(
+        RbConfig.ruby,
+        "-I#{File.expand_path("../lib", __dir__)}",
+        "-e",
+        script
+      )
+    assert status.success?, "subprocess failed: #{stderr}"
+  end
+
   def test_source_maps_context_works_inside_signal_trap
     skip "V8 only" unless RUBY_ENGINE == "ruby"
     skip "USR1 trap not supported" unless Signal.list.key?("USR1")

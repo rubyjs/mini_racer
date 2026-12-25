@@ -753,21 +753,69 @@ class MiniRacerAsyncTest < Minitest::Test
   end
 
   def test_late_watchdog_does_not_terminate_next_js_entry
-    value_size = 20_000_000
-    snapshot = MiniRacer::Snapshot.new(<<~JS)
+    timeout_ms = 200
+    value_size = 40_000_000
+    context = MiniRacer::Context.new(timeout: timeout_ms)
+
+    # Measure V8 serialization so we can enter reply() right before a generous
+    # watchdog expires. A tiny context timeout like 5 ms can legitimately fire
+    # during the follow-up attach/eval on a busy runner or during Ruby GC.
+    t0 = t1 = nil
+    context.attach(
+      "markStart",
+      -> do
+        t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        1
+      end
+    )
+    context.attach(
+      "markEnd",
+      -> do
+        t1 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        1
+      end
+    )
+    context.eval(<<~JS)
       var value = 'x'.repeat(#{value_size});
       var probe = { set callback(fn) { fn(1 + 1); } };
+      var measure = {};
+      Object.defineProperty(measure, "a", { enumerable: true, get: markStart });
+      measure.b = value;
+      Object.defineProperty(measure, "c", { enumerable: true, get: markEnd });
+      function waitThenReturn(ms) {
+        const end = Date.now() + ms;
+        while (Date.now() < end) {}
+        return value;
+      }
     JS
-    context = MiniRacer::Context.new(timeout: 5, snapshot: snapshot)
 
-    # Serializing this result outlives the watchdog after eval's final
-    # termination check. Its late timeout belongs to this eval, not the next.
-    assert_equal value_size, context.eval("value").bytesize
+    v8_ser_ms =
+      begin
+        context.eval("measure")
+        (t1 - t0) * 1000.0
+      rescue MiniRacer::ScriptTerminatedError
+        timeout_ms.to_f
+      end
 
-    # Enter JS through a setter to ensure no stale termination remains.
+    # V8 reply() runs ValueSerializer (~v8_ser_ms) plus host_v8_reply copy,
+    # so entering reply() about v8_ser_ms before the deadline crosses the
+    # watchdog during serialization after eval's final termination check.
+    wait_ms = [timeout_ms - [v8_ser_ms.round, 2].max, 0].max
+    step_ms = [v8_ser_ms.round / 3, 2].max
+    bytesize = nil
+    5.times do
+      bytesize = context.eval("waitThenReturn(#{wait_ms})").bytesize
+      break
+    rescue MiniRacer::ScriptTerminatedError
+      wait_ms = [wait_ms - step_ms, 0].max
+    end
+    assert_equal value_size, bytesize
+
+    # Enter JS through a setter and eval to ensure no stale termination remains.
     result = nil
     context.attach("probe.callback", ->(n) { result = n })
     assert_equal 2, result
+    assert_equal 2, context.eval("1 + 1")
   ensure
     context&.dispose
   end
