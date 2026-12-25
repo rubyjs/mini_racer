@@ -215,4 +215,15 @@ class MiniRacerPauseTest < Minitest::Test
     assert_raises(LocalJumpError) { MiniRacer.pause }
     assert_not_paused
   end
+
+  def test_pause_gets_past_a_callback_of_an_ended_thread
+    @context.attach("suspend", proc { Fiber.yield })
+    fiber =
+      Thread
+        .new { Fiber.new { @context.eval("suspend()") }.tap(&:resume) }
+        .value
+    assert_not_paused
+    assert fiber.alive?
+    assert_equal 2, @context.eval("1 + 1")
+  end
 end

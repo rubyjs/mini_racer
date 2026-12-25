@@ -23,13 +23,13 @@ class MiniRacerEngineWireTest < Minitest::Test
     context = MiniRacer::Context.new
 
     assert_equal(
-      "\x00\x01\x02\x03\x04\x05\x06\x07".b,
+      "\x02\x03\x04\x05".b,
       context.eval(
         "new Uint8Array(new Uint8Array([0,1,2,3,4,5,6,7]).buffer, 2, 4)"
       )
     )
     assert_equal(
-      "\x01\x02\x03\x04\x05\x06\x07\x08".b,
+      "\x04\x05".b,
       context.eval(
         "new DataView(new Uint8Array([1,2,3,4,5,6,7,8]).buffer, 3, 2)"
       )
@@ -53,9 +53,13 @@ class MiniRacerEngineWireTest < Minitest::Test
         next
       end
 
-      assert_equal "\x00".b * 16,
-                   context.eval("new #{type}(new ArrayBuffer(16), 8, 1)"),
-                   type
+      result = context.eval(<<~JS)
+        (() => {
+          const buffer = Uint8Array.from({length: 16}, (_, i) => i).buffer;
+          return [new #{type}(buffer, 8, 1), #{type}.BYTES_PER_ELEMENT];
+        })()
+      JS
+      assert_equal [*8...(8 + result[1])].pack("C*"), result[0], type
     end
 
     # Format 16 widens ArrayBuffer and view lengths/maxByteLength to 64-bit varints.
@@ -69,7 +73,7 @@ class MiniRacerEngineWireTest < Minitest::Test
             return new Uint8Array(rab, 1, 2);
           })()
         JS
-    assert_equal "\x09\x08\x07\x06".b, rab_result
+    assert_equal "\x08\x07".b, rab_result
 
     if context.eval(
          "typeof ArrayBuffer.prototype.transferToImmutable === 'function'"
@@ -98,12 +102,94 @@ class MiniRacerEngineWireTest < Minitest::Test
       [bytes, buffer, view, bytes, view, obj, obj];
     JS
 
-    # Every view maps to the full backing string, but V8 assigns each its own ID.
-    assert_equal ["ABCD".b] * 5, result.first(5)
+    # V8 assigns the buffer and each view their own ID.
+    assert_equal %w[ABCD ABCD BC ABCD BC].map(&:b), result.first(5)
+    result.first(5).each { |s| assert_equal Encoding::BINARY, s.encoding }
+    refute_same result[0], result[1]
     assert_same result[0], result[3]
     assert_same result[2], result[4]
     assert_equal({ "answer" => 42 }, result[5])
     assert_same result[5], result[6]
+  ensure
+    context&.dispose
+  end
+
+  def test_views_have_only_their_own_bytes
+    context = MiniRacer::Context.new
+    context.eval(<<~JS)
+      const fixed = Uint8Array.from({length: 10}, (_, i) => i).buffer;
+      const resizable = new ArrayBuffer(10, { maxByteLength: 64 });
+      new Uint8Array(resizable).set(new Uint8Array(fixed));
+    JS
+    {
+      "new Uint8Array(BUFFER)" => 0...10,
+      "new Uint8Array(BUFFER, 10)" => 10...10,
+      "new Uint8Array(BUFFER, 4, 0)" => 4...4,
+      "new Uint8Array(BUFFER, 3)" => 3...10,
+      "new Uint8Array(BUFFER, 0, 3)" => 0...3,
+      "new DataView(BUFFER)" => 0...10,
+      "new DataView(BUFFER, 9)" => 9...10,
+      "new DataView(BUFFER, 10)" => 10...10,
+      "new DataView(BUFFER, 1, 7)" => 1...8,
+      "new Int16Array(BUFFER, 2, 3)" => 2...8,
+      "new Uint8Array(BUFFER).subarray(2, 5)" => 2...5
+    }.each do |js, bytes|
+      %w[fixed resizable].each do |buffer|
+        view = js.sub("BUFFER", buffer)
+        expected = bytes.to_a.pack("C*")
+        assert_equal expected, context.eval(view), view
+        # Here V8 refers back to the buffer.
+        assert_equal [[*0...10].pack("C*"), expected],
+                     context.eval("[#{buffer}, #{view}]"),
+                     view
+      end
+    end
+
+    # These follow the length of the buffer, but only by whole elements.
+    assert_equal [*0...8].pack("C*"), context.eval("new Uint32Array(resizable)")
+    assert_equal [*4...8].pack("C*"),
+                 context.eval("[new Uint32Array(resizable, 4)]").first
+    assert_equal [[*0...12], [*4...12]].map { |a| a.pack("C*") },
+                 context.eval(<<~JS)
+                   (() => {
+                     const words = new Uint32Array(resizable, 4);
+                     resizable.resize(12);
+                     new Uint8Array(resizable).set([10, 11], 10);
+                     return [resizable, words];
+                   })()
+                 JS
+  ensure
+    context&.dispose
+  end
+
+  def test_views_of_the_same_buffer_are_separate_strings
+    context = MiniRacer::Context.new
+    buffer, whole, part = context.eval(<<~JS)
+        (b => [b, new Uint8Array(b), new Uint8Array(b, 1)])(
+          new Uint8Array(100).fill(65).buffer
+        )
+      JS
+    whole << "!"
+    part.setbyte(0, 66)
+    assert_equal ["A" * 100, ("A" * 100) + "!", "B" + ("A" * 98)],
+                 [buffer, whole, part]
+  ensure
+    context&.dispose
+  end
+
+  # A getter can shrink the buffer after V8 wrote it, but before it writes the view.
+  def test_view_that_does_not_match_its_buffer
+    context = MiniRacer::Context.new
+    assert_raises(MiniRacer::RuntimeError) { context.eval(<<~JS) }
+        (() => {
+          const buffer = new ArrayBuffer(4, { maxByteLength: 16 });
+          return [buffer, { get view() {
+            buffer.resize(16);
+            return new Uint8Array(buffer, 8, 8);
+          }}];
+        })()
+      JS
+    assert_equal 2, context.eval("1 + 1")
   ensure
     context&.dispose
   end

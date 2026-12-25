@@ -3281,16 +3281,19 @@ class MiniRacerTest < Minitest::Test
     assert_equal %w[setter job], context.eval("events")
   end
 
-  def test_attach_setter_can_rescue_stop_from_nested_eval
+  # Like for any other nested call, see test_nested_sync_call_does_not_consume_stop.
+  def test_attach_setter_can_not_rescue_stop_from_nested_eval
     skip "CRuby V8 termination regression" unless RUBY_ENGINE == "ruby"
 
     context = MiniRacer::Context.new
     context.attach("stopNow", proc { context.stop })
+    rescued = false
     context.attach(
       "nestedEval",
       proc do
         context.eval("stopNow(); 1")
       rescue MiniRacer::ScriptTerminatedError
+        rescued = true
         2
       end
     )
@@ -3299,10 +3302,16 @@ class MiniRacerTest < Minitest::Test
       Object.defineProperty(globalThis, "hook", { set(_) {
         Promise.resolve().then(() => events.push("job"));
         events.push(nestedEval());
+        for (let i = 0; i < 1e6; i++) Math.sqrt(i);
+        events.push("done");
       }});
     JS
-    context.attach("hook", proc {})
-    assert_equal [2, "job"], context.eval("events")
+    assert_raises(MiniRacer::ScriptTerminatedError) do
+      context.attach("hook", proc {})
+    end
+    assert rescued
+    refute_includes context.eval("events"), "done"
+    assert_equal 2, context.eval("1 + 1")
   end
 
   def test_attach_setter_rejects_nested_await_before_entering_javascript
@@ -4115,5 +4124,284 @@ class MiniRacerTest < Minitest::Test
     end
     assert e
     assert_equal(e.message.encoding.to_s, "UTF-8")
+  end
+
+  # These run in subprocesses, because the scripts never end if a stop gets lost.
+  def assert_termination_script(script, single_threaded: true)
+    skip "CRuby V8 termination regression" unless RUBY_ENGINE == "ruby"
+
+    prelude = <<~'RUBY'
+      def assert_raises(error)
+        yield
+      rescue error => e
+        e
+      else
+        raise "expected #{error}"
+      end
+
+      def assert_equal(expected, actual)
+        return if expected == actual
+        raise "expected #{expected.inspect}, got #{actual.inspect}"
+      end
+    RUBY
+    assert_ruby_script(prelude + script, timeout: 20)
+    return unless single_threaded
+    platform = "MiniRacer::Platform.set_flags!(:single_threaded)\n"
+    assert_ruby_script(platform + prelude + script, timeout: 20)
+  end
+
+  def test_max_memory_error_does_not_end_the_evaluation_that_frees_memory
+    assert_termination_script(<<~'RUBY')
+      context = MiniRacer::Context.new(max_memory: 20_000_000)
+      %i[low_memory_notification heap_snapshot heap_stats].each do |method|
+        assert_raises(MiniRacer::V8OutOfMemoryError) { context.eval(<<~JS) }
+          globalThis.big = [];
+          while (true) big.push(new Array(1000).fill(1.5));
+        JS
+        2.times { context.public_send(method) }
+        assert_equal 42, context.eval("globalThis.big = null; 42")
+        context.low_memory_notification
+        assert_equal 42, context.eval("42")
+      end
+    RUBY
+  end
+
+  def test_max_memory_applies_to_attach
+    assert_termination_script(<<~'RUBY')
+      context = MiniRacer::Context.new(max_memory: 20_000_000)
+      context.eval(<<~JS)
+        Object.defineProperty(globalThis, "greedy", { get() {
+          const big = [];
+          while (true) big.push(new Array(1000).fill(1.5));
+        }});
+      JS
+      assert_raises(MiniRacer::V8OutOfMemoryError) { context.attach("greedy.f", proc {}) }
+      assert_equal 2, context.eval("1 + 1")
+    RUBY
+  end
+
+  # Neither the heap nor the buffer is over the limit on its own.
+  def test_max_memory_applies_to_heap_and_buffers_during_attach
+    assert_termination_script(<<~'RUBY')
+      heap = "Array.from({length: 1500}, () => new Array(1000).fill(1.5))" # 12 MB
+      buffer = "new Uint8Array(12e6).fill(1)"
+      endless = "while (true) new Array(1000).fill(1)"
+      [
+        "saved = [#{heap}, #{buffer}]",        # noticed when it's done
+        "saved = [#{heap}, #{buffer}]; #{endless}", # noticed by a GC
+        "saved = [#{buffer}, #{heap}]; #{endless}"
+      ].each do |js|
+        context = MiniRacer::Context.new(max_memory: 20_000_000)
+        context.eval(<<~JS)
+          var saved;
+          Object.defineProperty(globalThis, "greedy", { set(_) { #{js} } });
+        JS
+        assert_raises(MiniRacer::V8OutOfMemoryError) { context.attach("greedy", proc {}) }
+        context.eval("saved = null")
+        context.low_memory_notification
+        assert_equal 2, context.eval("1 + 1")
+
+        # Not if the setter drops the memory again
+        next if js.include?("while")
+        context.eval("Object.defineProperty(globalThis, 'ok', { set(_) { #{js}; saved = null } }); 0")
+        context.attach("ok", proc {})
+      end
+    RUBY
+  end
+
+  def test_stop_during_attach
+    assert_termination_script(<<~'RUBY')
+      context = MiniRacer::Context.new
+      context.attach("stopNow", proc { context.stop })
+      context.eval(<<~JS)
+        const job = () => { Promise.resolve().then(job) };
+        Object.defineProperty(globalThis, "slow", {
+          get() { job(); stopNow(); while (true) {} },
+          set(_) { stopNow(); while (true) {} }
+        });
+      JS
+      %w[slow.f slow].each do |name|
+        assert_raises(MiniRacer::ScriptTerminatedError) { context.attach(name, proc {}) }
+        assert_equal 2, context.eval("1 + 1")
+      end
+    RUBY
+  end
+
+  def test_stop_during_nested_attach_ends_the_enclosing_call
+    assert_termination_script(<<~'RUBY')
+      context = MiniRacer::Context.new
+      error = nil
+      context.attach("stopNow", proc { context.stop })
+      context.attach("attachSlow", proc do
+        context.attach("slow", proc {})
+      rescue MiniRacer::ScriptTerminatedError => e
+        error = e
+        nil # JavaScript can't get the exception
+      end)
+      context.eval(<<~JS)
+        Object.defineProperty(globalThis, "slow", {
+          set(_) { stopNow(); while (true) {} }
+        });
+      JS
+      assert_raises(MiniRacer::ScriptTerminatedError) do
+        context.eval("attachSlow(); while (true) {}")
+      end
+      raise unless error
+      assert_equal 2, context.eval("1 + 1")
+    RUBY
+  end
+
+  # A stop ends the whole attach, whatever its getter or setter calls.
+  def test_stop_in_a_callback_of_a_getter_or_setter_ends_the_attach
+    assert_termination_script(<<~'RUBY')
+      context = MiniRacer::Context.new
+      stop = -> { context.stop }
+      nested = nil
+      context.attach("nested", proc do
+        nested.call
+        nil
+      rescue MiniRacer::ScriptTerminatedError
+        nil
+      end)
+      context.attach("stopNow", stop)
+      context.eval(<<~JS)
+        var ran = 0, registry = new FinalizationRegistry(() => { ran++; stopNow(); while (true) {} });
+        function job() { ran++; stopNow(); while (true) {} }
+        Object.defineProperty(globalThis, "slow", {
+          get() { nested(); while (true) {} },
+          set(_) { nested(); while (true) {} }
+        });
+      JS
+      [
+        -> { stop.call; context.perform_microtask_checkpoint },
+        -> { stop.call; context.pump_message_loop },
+        -> { stop.call; context.heap_stats },
+        -> { context.eval("stopNow(); while (true) {}") },
+        -> { context.call("job") },
+        lambda do
+          context.eval("Promise.resolve().then(job); 0")
+          context.perform_microtask_checkpoint
+        end,
+        lambda do
+          context.eval("(() => { for (let i = 0; i < 10; i++) registry.register({}, i) })()")
+          before = context.eval("ran")
+          100.times do
+            context.low_memory_notification
+            context.pump_message_loop
+            break if context.eval("ran") > before
+          end
+        end
+      ].each do |work|
+        nested = work
+        %w[slow.f slow].each do |name|
+          assert_raises(MiniRacer::ScriptTerminatedError) { context.attach(name, proc {}) }
+          assert_equal 2, context.eval("1 + 1")
+        end
+      end
+    RUBY
+  end
+
+  # Only the nested call has a time limit.
+  def test_timeout_in_a_callback_of_a_setter_does_not_end_the_attach
+    assert_termination_script(<<~'RUBY')
+      context = MiniRacer::Context.new(timeout: 100)
+      context.attach("nested", proc do
+        context.eval("while (true) {}")
+      rescue MiniRacer::ScriptTerminatedError
+        "timeout"
+      end)
+      context.eval(<<~JS)
+        const events = [];
+        Object.defineProperty(globalThis, "slow", { set(_) {
+          events.push(nested());
+          for (let i = 0; i < 1e6; i++) Math.sqrt(i);
+          events.push("done");
+        }});
+      JS
+      context.attach("slow", proc {})
+      assert_equal %w[timeout done], context.eval("events")
+    RUBY
+  end
+
+  def test_ruby_exception_during_attach
+    skip "CRuby callback exceptions only" unless RUBY_ENGINE == "ruby"
+
+    context = MiniRacer::Context.new
+    context.attach("fail", proc { raise ReproError.new(Response.new(404)) })
+    context.eval(<<~JS)
+      Object.defineProperty(globalThis, "hook", {
+        get() { fail() },
+        set(_) { fail() }
+      });
+    JS
+    %w[hook.f hook].each do |name|
+      error = assert_raises(ReproError) { context.attach(name, proc {}) }
+      assert_equal "response said 404", error.message
+      assert_equal 2, context.eval("1 + 1")
+    end
+  end
+
+  # The callback that made the nested call handled the exception. If JavaScript throws the
+  # same object again later, there is no Ruby exception for it anymore.
+  def test_saved_exception_of_a_nested_call_is_an_ordinary_error
+    skip "CRuby callback exceptions only" unless RUBY_ENGINE == "ruby"
+
+    context = MiniRacer::Context.new
+    context.attach("fail", proc { raise ReproError.new(Response.new(404)) })
+    nested = nil
+    context.attach(
+      "nested",
+      proc do
+        nested.call
+        "no error"
+      rescue ReproError
+        "rescued"
+      end
+    )
+    context.eval(<<~JS)
+      var saved;
+      function save() { try { fail() } catch (e) { saved = e; throw e } }
+      Object.defineProperty(globalThis, "saver", { get: save, set: save });
+      function rethrow() { if (nested() === "rescued") throw saved }
+      Object.defineProperty(globalThis, "hook", { get: rethrow, set: rethrow });
+    JS
+    [
+      -> { context.eval("save()") },
+      -> { context.call("save") },
+      -> { context.attach("saver", proc {}) },
+      -> { context.attach("saver.f", proc {}) }
+    ].each do |work|
+      nested = work
+      [
+        -> { context.eval("rethrow()") },
+        -> { context.call("rethrow") },
+        -> { context.attach("hook", proc {}) },
+        -> { context.attach("hook.f", proc {}) }
+      ].each do |outer|
+        error = assert_raises(MiniRacer::RuntimeError, &outer)
+        assert_includes error.message, "response said 404"
+      end
+    end
+
+    # But one of the same call still is the Ruby exception, whatever happens in between.
+    assert_raises(ReproError) { context.eval(<<~JS) }
+        try { fail() } catch (e) { nested(); throw e }
+      JS
+  end
+
+  def test_heap_stats_after_stop_in_callback
+    assert_termination_script(<<~'RUBY')
+      context = MiniRacer::Context.new
+      stats = nil
+      context.attach("stopAndMeasure", proc do
+        context.stop
+        stats = context.heap_stats
+      end)
+      assert_raises(MiniRacer::ScriptTerminatedError) do
+        context.eval("stopAndMeasure(); while (true) {}")
+      end
+      raise unless stats[:used_heap_size] > 0
+      assert_equal 2, context.eval("1 + 1")
+    RUBY
   end
 end

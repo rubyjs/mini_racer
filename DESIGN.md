@@ -96,8 +96,9 @@ deliberate changes & known bugs
   `RangeError` instead of silently returning a bogus `Time` object.
 
 - Not all JS objects map 1-to-1 to Ruby objects. Typed arrays and arraybuffers
-  are currently mapped to `Encoding::ASCII_8BIT`strings as the closest Ruby
-  equivalent to a byte buffer.
+  are currently mapped to `Encoding::ASCII_8BIT` strings as the closest Ruby
+  equivalent to a byte buffer. The string for a typed array or `DataView` has
+  only the bytes that it covers, not the whole buffer.
 
 - Not all JS objects are serializable/cloneable. Where possible, such objects
   are substituted with a cloneable representation, else a `MiniRacer::RuntimeError`

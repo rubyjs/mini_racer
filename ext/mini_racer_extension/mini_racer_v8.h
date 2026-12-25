@@ -14,6 +14,9 @@ MINI_RACER_ENGINE_HIDDEN void v8_thread_main(struct Context *c, struct State *ps
 MINI_RACER_ENGINE_HIDDEN void v8_dispatch(struct Context *c);
 MINI_RACER_ENGINE_HIDDEN void v8_reply(struct Context *c, const uint8_t *p, size_t n);
 MINI_RACER_ENGINE_HIDDEN void v8_roundtrip(struct Context *c, const uint8_t **p, size_t *n);
+// Says that JS can't call the function from v8_attach with this id anymore. That happens
+// once for each id, also if v8_attach fails. Doesn't call V8, so it can run during GC.
+MINI_RACER_ENGINE_HIDDEN void v8_callback_freed(struct Context *c, int32_t id);
 
 // defined in mini_racer_v8.cc
 MINI_RACER_ENGINE_HIDDEN void v8_global_init(const char *flags, size_t len, int is_single_threaded);

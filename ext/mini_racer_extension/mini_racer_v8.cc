@@ -80,10 +80,13 @@ static const char safe_context_script_source[] = R"js(
 })
 )js";
 
+// Exists for as long as JS can call the function that v8_attach made for it.
 struct Callback
 {
     struct State *st;
     int32_t id;
+    size_t index; // in State.callbacks
+    v8::Global<v8::External> handle; // weak, see callback_collected()
 };
 
 enum : unsigned
@@ -113,8 +116,9 @@ struct State
     v8::Global<v8::Context> safe_context;
     v8::Global<v8::Function> safe_context_function; // see get_filter()
     v8::StartupData snapshot_blob; // V8 reads it again for |safe_context|
-    v8::Persistent<v8::Value> ruby_exception;
+    v8::Global<v8::Value> ruby_exception; // in the innermost call, see JavascriptCallScope
     std::vector<v8::Global<v8::Promise>> rejected_promises;
+    size_t handled_rejections; // about how many of those have a handler by now
     Context *ruby_context;
     int64_t max_memory;
     int err_reason;
@@ -125,11 +129,16 @@ struct State
     std::atomic<bool> waiting_for_task;
     // Tracks reentrant call/eval dispatches so nested await calls can fail
     // instead of deadlocking and nested pumps preserve outer termination.
+    // Attach getters/setters can reenter JS too. See is_nested().
     int javascript_call_depth;
-    // Attach getters/setters can reenter JS, but attach does not own termination.
     int attach_depth;
+    int pump_depth;               // call_depth() of the innermost pump, or 0
+    v8::Global<v8::Value> pump_exception; // what that pump's task threw
+    bool has_message_listener;
+    size_t replaced_functions;    // since the last collect_replaced_callbacks()
     bool verbose_exceptions;
     bool capture_error_values;
+    bool memory_error_raised; // and the last GC found that the heap is still too large
     bool in_external_memory_check;
     uint64_t external_memory_check_gen;
     uint64_t pending_external_memory_check_gen;
@@ -148,6 +157,11 @@ struct State
 };
 
 namespace {
+
+int call_depth(const State& st) { return st.javascript_call_depth + st.attach_depth; }
+
+// Whether what comes next is part of another call, eval, pump, checkpoint or attach.
+bool is_nested(const State& st) { return call_depth(st) > 0; }
 
 void v8_check_external_memory(v8::Isolate*, void *data);
 
@@ -500,6 +514,13 @@ bool bubble_up_ruby_exception(State& st, v8::TryCatch *try_catch)
     return true;
 }
 
+// Tells ruby that there is a response, but that it doesn't fit in memory.
+void reply_too_big(State& st)
+{
+    uint8_t c = TOO_BIG;
+    v8_reply(st.ruby_context, &c, 1);
+}
+
 bool confirm_external_memory_exceeded(State& st, bool require_external_growth);
 void trigger_memory_error(State& st);
 bool throw_unhandled_rejection(State& st);
@@ -602,22 +623,26 @@ bool reply(State& st, v8::Local<v8::Value> result, v8::Local<v8::Value> err,
     return true;
 }
 
-// for when a reply is not expected to fail because of serialization
-// errors but can still fail when preempted by isolate termination;
-// temporarily cancels the termination exception so it can send the reply
-void reply_retry(State& st, v8::Local<v8::Value> response)
+// For small values that don't run JS when they're serialized. That can still fail if
+// a termination interrupts it. |nested| means that it is for an enclosing call.
+void reply_retry(State& st, v8::Local<v8::Value> response, bool nested)
 {
     v8::TryCatch try_catch(st.isolate);
     try_catch.SetVerbose(st.verbose_exceptions);
     bool ok = reply(st, response);
-    while (!ok) {
-        assert(try_catch.HasCaught());
-        assert(try_catch.HasTerminated());
-        if (!try_catch.HasTerminated()) abort();
+    bool terminated = false;
+    while (!ok && (try_catch.HasTerminated() || st.isolate->IsExecutionTerminating())) {
+        terminated = true;
+        if (!nested) {
+            st.terminate_requested.store(0);
+            st.err_reason = NO_ERROR;
+        }
         st.isolate->CancelTerminateExecution();
+        try_catch.Reset();
         ok = reply(st, response);
-        st.isolate->TerminateExecution();
     }
+    if (!ok) reply_too_big(st);
+    if (terminated && nested) st.isolate->TerminateExecution();
 }
 
 v8::Local<v8::Value> sanitize(State& st, v8::Local<v8::Value> v)
@@ -816,6 +841,7 @@ void trigger_memory_error(State& st)
     if (st.pending_external_memory_check_gen)
         st.external_memory_check_gen++;
     st.err_reason = MEMORY_ERROR;
+    st.memory_error_raised = true;
     st.terminate_requested.fetch_or(NON_WATCHDOG_TERMINATION);
     st.isolate->TerminateExecution();
 }
@@ -883,12 +909,17 @@ void v8_gc_callback(v8::Isolate*, v8::GCType, v8::GCCallbackFlags, void *data)
     if (usage.v8_external < st.checked_v8_external_memory)
         st.checked_v8_external_memory = usage.v8_external;
     if (usage.heap > static_cast<uint64_t>(st.max_memory)) {
-        trigger_memory_error(st);
+        // While idle, this ends the next evaluation. That could be the one that frees
+        // the memory, so don't do it if there was an error already. Attach can run JS
+        // too, in getters and setters.
+        if (is_nested(st) || !st.memory_error_raised)
+            trigger_memory_error(st);
         return;
     }
-    // Only queue interrupts inside active eval/call/pump so idle GC or attach
-    // does not leave a stale interrupt for a later recovery evaluation.
-    if (st.javascript_call_depth > 0 &&
+    st.memory_error_raised = false;
+    // Only queue interrupts inside active eval/call/pump/attach so idle GC does not
+    // leave a stale interrupt for a later recovery evaluation.
+    if (is_nested(st) &&
         (st.external_allocation_oom.load(std::memory_order_acquire) ||
          (usage.external > 0 && usage.exceeds(st.max_memory)))) {
         request_external_memory_check(st);
@@ -995,24 +1026,55 @@ constexpr uint32_t kStateSlot = 0;
 void promise_rejected(v8::PromiseRejectMessage message)
 {
     auto isolate = v8::Isolate::GetCurrent();
-    auto& pending = static_cast<State*>(isolate->GetData(kStateSlot))->rejected_promises;
+    State& st = *static_cast<State*>(isolate->GetData(kStateSlot));
+    auto& pending = st.rejected_promises;
     if (message.GetEvent() == v8::kPromiseRejectWithNoHandler) {
         pending.emplace_back(isolate, message.GetPromise());
-    } else if (message.GetEvent() == v8::kPromiseHandlerAddedAfterReject &&
-               !pending.empty() && pending.back() == message.GetPromise()) {
-        // Drop the common reject().catch(...) case immediately. Check the
-        // others in one pass at the end of the turn rather than on every catch.
-        pending.pop_back();
+        return;
     }
+    if (message.GetEvent() != v8::kPromiseHandlerAddedAfterReject) return;
+    // Drop the common reject().catch(...) case immediately, and others too if there are
+    // few promises to look at.
+    constexpr size_t kMaxScan = 32;
+    if (pending.empty()) return;
+    if (pending.back() == message.GetPromise()) {
+        pending.pop_back();
+        return;
+    }
+    if (pending.size() <= kMaxScan) {
+        for (size_t i = pending.size(); i-- > 0; ) {
+            if (pending[i] == message.GetPromise()) {
+                pending.erase(pending.begin() + i);
+                break;
+            }
+        }
+        return;
+    }
+    // With more of them, wait until about half can go. That keeps the total work linear.
+    st.handled_rejections++;
+    if (st.handled_rejections < 2 * kMaxScan ||
+        st.handled_rejections < pending.size() / 2) return;
+    st.handled_rejections = 0;
+    size_t kept = 0;
+    for (auto& handle : pending) {
+        v8::HandleScope scope(isolate);
+        // V8 calls this before it adds the handler.
+        if (handle == message.GetPromise() || handle.Get(isolate)->HasHandler()) continue;
+        if (&pending[kept] != &handle) pending[kept] = std::move(handle);
+        kept++;
+    }
+    pending.resize(kept);
 }
 
 // A handler can be installed by a later microtask or by JS that resumes after
 // a nested Ruby callback. Only the outermost dispatch can report a rejection.
 bool throw_unhandled_rejection(State& st)
 {
-    if (st.rejected_promises.empty() || st.javascript_call_depth + st.attach_depth != 1 ||
+    if (st.rejected_promises.empty() || call_depth(st) != 1 ||
         st.terminate_requested.load() || st.isolate->IsExecutionTerminating()) return false;
     auto pending = std::move(st.rejected_promises);
+    st.rejected_promises.clear();
+    st.handled_rejections = 0;
     for (auto& handle : pending) {
         v8::HandleScope scope(st.isolate);
         auto promise = handle.Get(st.isolate);
@@ -1061,8 +1123,8 @@ extern "C" State *v8_thread_init(Context *c, const uint8_t *snapshot_buf,
         v8::HandleScope handle_scope(st.isolate);
         st.context = new_context(st.isolate);
         v8::Context::Scope context_scope(st.context);
+        st.isolate->SetData(kStateSlot, pst);
         if (options & MINI_RACER_RAISE_ON_UNHANDLED_REJECTION) {
-            st.isolate->SetData(kStateSlot, pst);
             st.isolate->SetPromiseRejectCallback(promise_rejected);
         }
         // Enable GC and allocator enforcement only after internal setup
@@ -1116,6 +1178,12 @@ void v8_api_callback(const v8::FunctionCallbackInfo<v8::Value>& info)
         v8_roundtrip(st.ruby_context, &p, &n);
         if (*p == 'c') // callback reply
             break;
+        if (*p == TOO_BIG) { // the request, so ruby didn't get it
+            st.isolate->ThrowException(v8::Exception::RangeError(
+                v8::String::NewFromUtf8Literal(
+                    st.isolate, "callback arguments are too big or out of memory")));
+            return;
+        }
         if (*p == 'e') { // ruby exception pending
             v8::Local<v8::String> message;
             auto type = v8::NewStringType::kNormal;
@@ -1140,19 +1208,24 @@ struct JavascriptCallScope
 {
     State& st;
     int& depth;
+    // Ruby keeps the exception of a callback for the call that the callback is part of,
+    // and drops it when that call returns. JS can still have the object that stands for
+    // it, but in any other call that's just an error.
+    v8::Global<v8::Value> outer_ruby_exception;
 
     explicit JavascriptCallScope(State& st, bool attach = false)
-        : st(st), depth(attach ? st.attach_depth : st.javascript_call_depth) { depth++; }
+        : st(st), depth(attach ? st.attach_depth : st.javascript_call_depth),
+          outer_ruby_exception(std::move(st.ruby_exception)) { depth++; }
 
     ~JavascriptCallScope()
     {
         depth--;
-        if (st.javascript_call_depth || st.attach_depth) return;
+        st.ruby_exception = std::move(outer_ruby_exception);
+        if (is_nested(st)) return;
         // Discard rejections masked by a synchronous exception, rejected await
-        // or termination. Ruby also drops its pending callback exception on
-        // return, so rejecting with that same JS object later can't re-raise it.
+        // or termination.
         st.rejected_promises.clear();
-        st.ruby_exception.Reset();
+        st.handled_rejections = 0;
     }
 };
 
@@ -1173,65 +1246,6 @@ struct OutermostEvalMemoryScope
         st.rejected_alloc_gc_epoch.store(0, std::memory_order_relaxed);
     }
 };
-
-// response is err or empty string
-extern "C" void v8_attach(State *pst, const uint8_t *data, size_t size)
-{
-    State& st = *pst;
-    JavascriptCallScope call_scope(st, /*attach=*/true);
-    v8::TryCatch try_catch(st.isolate);
-    try_catch.SetVerbose(st.verbose_exceptions);
-    v8::HandleScope handle_scope(st.isolate);
-    v8::ValueDeserializer des(st.isolate, data, size);
-    des.ReadHeader(st.context).Check();
-    int cause = INTERNAL_ERROR;
-    {
-        v8::Local<v8::Value> request_v;
-        if (!des.ReadValue(st.context).ToLocal(&request_v)) goto fail;
-        v8::Local<v8::Object> request; // [name, id]
-        if (!request_v->ToObject(st.context).ToLocal(&request)) goto fail;
-        v8::Local<v8::Value> name_v;
-        if (!request->Get(st.context, 0).ToLocal(&name_v)) goto fail;
-        v8::Local<v8::Value> id_v;
-        if (!request->Get(st.context, 1).ToLocal(&id_v)) goto fail;
-        v8::Local<v8::String> name;
-        if (!name_v->ToString(st.context).ToLocal(&name)) goto fail;
-        int32_t id;
-        if (!id_v->IsInt32()) goto fail;
-        id = id_v.As<v8::Int32>()->Value();
-        // support foo.bar.baz paths
-        v8::String::Utf8Value path(st.isolate, name);
-        if (!*path) goto fail;
-        const char *p = *path;
-        const char *pe = p + path.length();
-        v8::Local<v8::Object> obj = st.context->Global();
-        v8::Local<v8::String> key;
-        for (;;) {
-            bool last;
-            if (!read_path_key(st, p, pe, &key, &last)) goto fail;
-            if (last) break;
-            v8::Local<v8::Value> val;
-            if (!obj->Get(st.context, key).ToLocal(&val)) goto fail;
-            if (!val->IsObject() && !val->IsFunction()) {
-                val = v8::Object::New(st.isolate);
-                if (!obj->Set(st.context, key, val).FromMaybe(false)) goto fail;
-            }
-            obj = val.As<v8::Object>();
-        }
-        std::unique_ptr<Callback> cb(new Callback{pst, id});
-        v8::Local<v8::External> ext =
-            v8::External::New(st.isolate, cb.get(), kCallbackExternalTag);
-        v8::Local<v8::Function> function;
-        if (!v8::Function::New(st.context, v8_api_callback, ext).ToLocal(&function)) goto fail;
-        st.callbacks.push_back(cb.release());
-        if (!obj->Set(st.context, key, function).FromMaybe(false)) goto fail;
-    }
-    cause = NO_ERROR;
-fail:
-    if (!cause && (try_catch.HasCaught() || throw_unhandled_rejection(st))) cause = RUNTIME_ERROR;
-    auto err = to_error(st, &try_catch, cause);
-    reply_retry(st, err);
-}
 
 void throw_nested_await_call(State& st)
 {
@@ -1288,7 +1302,7 @@ bool await_promise(State& st, v8::Local<v8::Value> *result)
 template <typename Run>
 v8::MaybeLocal<v8::Value> run_with_checkpoint(State& st, bool nested, Run run)
 {
-    if (nested || st.attach_depth > 0) return run();
+    if (nested) return run();
     auto policy = st.isolate->GetMicrotasksPolicy();
     st.isolate->SetMicrotasksPolicy(v8::MicrotasksPolicy::kExplicit);
     auto result = run();
@@ -1307,8 +1321,8 @@ bool suspend_termination(State& st, bool nested, int& cause)
     if (!requests && !st.isolate->IsExecutionTerminating()) return false;
     st.isolate->CancelTerminateExecution();
     cause = st.err_reason ? st.err_reason : TERMINATED_ERROR;
-    if (!nested) st.err_reason = NO_ERROR;
-    if (!nested && st.attach_depth == 0) {
+    if (!nested) {
+        st.err_reason = NO_ERROR;
         // V8 skips its automatic checkpoint when execution terminates. Re-arm
         // termination so queued JS cannot run unbounded during the reply. V8
         // drops the queue once it observes the interrupt; native jobs without
@@ -1328,6 +1342,14 @@ void restore_termination(State& st, bool suspended)
         st.isolate->TerminateExecution();
 }
 
+// V8 forgets about a termination once it ended a microtask checkpoint or a task. If those
+// were nested, the enclosing call has to end too.
+void rearm_termination(State& st, bool nested)
+{
+    if (nested && st.terminate_requested.load())
+        st.isolate->TerminateExecution();
+}
+
 void handle_external_allocation_oom(State& st, bool nested, int& cause,
                                     bool& preserve_termination)
 {
@@ -1342,7 +1364,152 @@ void handle_external_allocation_oom(State& st, bool nested, int& cause,
             suspend_termination(st, nested, cause) || preserve_termination;
     } else {
         cause = MEMORY_ERROR;
+        st.memory_error_raised = true;
     }
+}
+
+// V8 calls this during garbage collection when nothing refers to the callback's
+// external value anymore, including the function that has it.
+void callback_collected(const v8::WeakCallbackInfo<Callback>& info)
+{
+    Callback *cb = info.GetParameter();
+    State& st = *cb->st;
+    st.callbacks[cb->index] = st.callbacks.back();
+    st.callbacks[cb->index]->index = cb->index;
+    st.callbacks.pop_back();
+    v8_callback_freed(st.ruby_context, cb->id);
+    delete cb; // V8 requires that this resets the handle
+}
+
+// Returns nothing if an exception is pending. In any case, ruby gets to know when it can
+// let go of its side of the callback.
+v8::MaybeLocal<v8::Function> new_callback(State& st, int32_t id)
+{
+    auto cb = new Callback{&st, id, 0, {}};
+    auto ext = v8::External::New(st.isolate, cb, kCallbackExternalTag);
+    // Not any earlier, because that can run the GC, and callback_collected().
+    cb->index = st.callbacks.size();
+    st.callbacks.push_back(cb);
+    // Not a weak handle to the function: V8 can call the callback without it.
+    cb->handle.Reset(st.isolate, ext);
+    cb->handle.SetWeak(cb, callback_collected, v8::WeakCallbackType::kParameter);
+    return v8::Function::New(st.context, v8_api_callback, ext);
+}
+
+// When a program attaches a new callback under the same name again and again, V8 hardly
+// allocates anything, so it wouldn't free the old ones. But each of them can keep a lot
+// of memory alive in ruby.
+void collect_replaced_callbacks(State& st)
+{
+    constexpr size_t kMinReplaced = 16;
+    constexpr size_t kHeapPerReplaced = 256 << 10;
+    if (st.replaced_functions < kMinReplaced) return;
+    // A larger heap takes longer to collect, so do it less often.
+    v8::HeapStatistics s;
+    st.isolate->GetHeapStatistics(&s);
+    if (st.replaced_functions < s.used_heap_size() / kHeapPerReplaced) return;
+    st.replaced_functions = 0;
+    // Usually a single full GC, while LowMemoryNotification() does several.
+    st.isolate->MemoryPressureNotification(v8::MemoryPressureLevel::kCritical);
+}
+
+// Ends an attach like finish_evaluation() does for a call or eval, but the response is
+// just the error.
+void finish_attach(State& st, v8::TryCatch *try_catch, bool nested, int cause)
+{
+    if (!cause && !try_catch->HasCaught() && throw_unhandled_rejection(st))
+        cause = RUNTIME_ERROR;
+    for (;;) {
+        bool preserve_termination = suspend_termination(st, nested, cause);
+        if (bubble_up_ruby_exception(st, try_catch)) {
+            restore_termination(st, preserve_termination);
+            return;
+        }
+        handle_external_allocation_oom(st, nested, cause, preserve_termination);
+        if (!cause && try_catch->HasCaught()) cause = RUNTIME_ERROR;
+        auto err = to_error(st, try_catch, cause);
+        // Error formatting can run user JS, see finish_evaluation().
+        if (st.terminate_requested.load() || st.isolate->IsExecutionTerminating()) {
+            preserve_termination =
+                suspend_termination(st, nested, cause) || preserve_termination;
+            err = to_error(st, try_catch, cause);
+        }
+        ReplyChecks checks{};
+        checks.memory = cause == NO_ERROR || cause == RUNTIME_ERROR;
+        if (!reply(st, err, checks)) {
+            if (st.terminate_requested.load() || st.isolate->IsExecutionTerminating()) continue;
+            // The message was too big.
+            auto fallback = v8::String::NewFromUtf8Literal(st.isolate, "Iout of memory");
+            static_assert(INTERNAL_ERROR == 'I');
+            reply_retry(st, fallback, nested);
+        }
+        restore_termination(st, preserve_termination);
+        return;
+    }
+}
+
+void attach(State& st, const uint8_t *data, size_t size)
+{
+    bool nested = is_nested(st);
+    JavascriptCallScope call_scope(st, /*attach=*/true);
+    OutermostEvalMemoryScope memory_scope(st, !nested);
+    v8::TryCatch try_catch(st.isolate);
+    try_catch.SetVerbose(st.verbose_exceptions);
+    v8::HandleScope handle_scope(st.isolate);
+    int32_t id; // of the callback, followed by the name
+    memcpy(&id, data, sizeof(id));
+    v8::ValueDeserializer des(st.isolate, data + sizeof(id), size - sizeof(id));
+    des.ReadHeader(st.context).Check();
+    int cause = INTERNAL_ERROR;
+    bool has_callback = false;
+    {
+        v8::Local<v8::Value> name_v;
+        if (!des.ReadValue(st.context).ToLocal(&name_v)) goto fail;
+        v8::Local<v8::String> name;
+        if (!name_v->ToString(st.context).ToLocal(&name)) goto fail;
+        cause = RUNTIME_ERROR;
+        // support foo.bar.baz paths
+        v8::String::Utf8Value path(st.isolate, name);
+        if (!*path) goto fail;
+        const char *p = *path;
+        const char *pe = p + path.length();
+        v8::Local<v8::Object> obj = st.context->Global();
+        v8::Local<v8::String> key;
+        for (;;) {
+            bool last;
+            if (!read_path_key(st, p, pe, &key, &last)) goto fail;
+            if (last) break;
+            v8::Local<v8::Value> val;
+            if (!obj->Get(st.context, key).ToLocal(&val)) goto fail;
+            if (!val->IsObject() && !val->IsFunction()) {
+                val = v8::Object::New(st.isolate);
+                if (!obj->Set(st.context, key, val).FromMaybe(false)) goto fail;
+            }
+            obj = val.As<v8::Object>();
+        }
+        v8::Local<v8::Value> old;
+        if (obj->TryGetWithNoSideEffects(st.context, key).ToLocal(&old) && old->IsFunction())
+            st.replaced_functions++;
+        v8::Local<v8::Function> function;
+        has_callback = true;
+        if (!new_callback(st, id).ToLocal(&function)) goto fail;
+        if (!obj->Set(st.context, key, function).FromMaybe(false)) goto fail;
+    }
+    cause = NO_ERROR;
+fail:
+    if (!has_callback) v8_callback_freed(st.ruby_context, id);
+    finish_attach(st, &try_catch, nested, cause);
+}
+
+// response is err or empty string
+extern "C" void v8_attach(State *pst, const uint8_t *data, size_t size)
+{
+    State& st = *pst;
+    attach(st, data, size);
+    // Not while JS runs. There, garbage collection happens on its own, and max_memory
+    // can turn it into an error.
+    if (!is_nested(st))
+        collect_replaced_callbacks(st);
 }
 
 // Limits for capture_error_values. Ruby can't decode anything nested deeper.
@@ -1527,7 +1694,7 @@ void finish_evaluation(State& st, v8::TryCatch *try_catch, bool nested,
 {
     if (!cause && !try_catch->HasCaught() && throw_unhandled_rejection(st))
         cause = RUNTIME_ERROR;
-    for (;;) {
+    for (bool failed = false;;) {
         bool preserve_termination = suspend_termination(st, nested, cause);
         if (bubble_up_ruby_exception(st, try_catch)) {
             restore_termination(st, preserve_termination);
@@ -1557,9 +1724,14 @@ void finish_evaluation(State& st, v8::TryCatch *try_catch, bool nested,
         checks.memory = cause == NO_ERROR || cause == RUNTIME_ERROR;
         checks.rejections = cause == NO_ERROR;
         if (!reply(st, result, err, checks, &error_value)) {
-            assert(try_catch->HasCaught() || st.terminate_requested.load() ||
-                   st.isolate->IsExecutionTerminating());
-            continue; // retry; can be termination exception or OOM
+            if (st.terminate_requested.load() || st.isolate->IsExecutionTerminating())
+                continue;
+            // Send the exception instead. If that fails too, there is not enough memory.
+            if (!failed && try_catch->HasCaught()) {
+                failed = true;
+                continue;
+            }
+            reply_too_big(st);
         }
         if (!nested &&
             (st.terminate_requested.load() || st.isolate->IsExecutionTerminating())) {
@@ -1588,10 +1760,10 @@ void v8_call_impl(State *pst, const uint8_t *data, size_t size, bool await)
     v8::Local<v8::Value> result;
     int cause = INTERNAL_ERROR;
     bool thrown_by_js = true;
-    bool nested = st.javascript_call_depth > 0;
+    bool nested = is_nested(st);
     JavascriptCallScope call_scope(st);
     OutermostEvalMemoryScope eval_memory_scope(st, !nested);
-    if (await && (nested || st.attach_depth > 0)) {
+    if (await && nested) {
         throw_nested_await_call(st);
         cause = RUNTIME_ERROR;
         thrown_by_js = false;
@@ -1722,10 +1894,10 @@ void v8_eval_impl(State *pst, const uint8_t *p, size_t n, bool await)
     v8::Local<v8::Value> result;
     int cause = INTERNAL_ERROR;
     bool thrown_by_js = true;
-    bool nested = st.javascript_call_depth > 0;
+    bool nested = is_nested(st);
     JavascriptCallScope call_scope(st);
     OutermostEvalMemoryScope eval_memory_scope(st, !nested);
-    if (await && (nested || st.attach_depth > 0)) {
+    if (await && nested) {
         throw_nested_await_call(st);
         cause = RUNTIME_ERROR;
         thrown_by_js = false;
@@ -1821,7 +1993,7 @@ extern "C" void v8_heap_stats(State *pst)
     PROP(number_of_native_contexts);
     PROP(number_of_detached_contexts);
 #undef PROP
-    reply_retry(st, response);
+    reply_retry(st, response, is_nested(st));
 }
 
 struct OutputStream : public v8::OutputStream
@@ -1861,28 +2033,78 @@ bool reply_unhandled_rejection(State& st, v8::TryCatch *try_catch)
 
 extern "C" void v8_perform_microtask_checkpoint(State *pst)
 {
-    // Leave any termination active so the enclosing v8_call/v8_eval frame
-    // surfaces OOM (set by v8_gc_callback) or watchdog termination to Ruby.
     State& st = *pst;
+    bool nested = is_nested(st);
     JavascriptCallScope call_scope(st);
     v8::TryCatch try_catch(st.isolate);
     try_catch.SetVerbose(st.verbose_exceptions);
     v8::HandleScope handle_scope(st.isolate);
     v8::MicrotasksScope::PerformCheckpoint(st.isolate);
+    if (!nested && (st.terminate_requested.load() || st.isolate->IsExecutionTerminating()))
+        return finish_evaluation(st, &try_catch, nested, NO_ERROR, v8::Undefined(st.isolate));
+    // Leave any termination active so the enclosing v8_call/v8_eval frame
+    // surfaces OOM (set by v8_gc_callback) or watchdog termination to Ruby.
+    rearm_termination(st, nested);
+    if (bubble_up_ruby_exception(st, &try_catch)) return;
     if (reply_unhandled_rejection(st, &try_catch)) return;
-    reply_retry(st, v8::Undefined(st.isolate));
+    reply_retry(st, v8::Undefined(st.isolate), nested);
 }
+
+// V8 runs FinalizationRegistry callbacks in a task that reports exceptions here instead of
+// passing them on. Other exceptions only get here with verbose_exceptions.
+void message_listener(v8::Local<v8::Message> message, v8::Local<v8::Value> exception)
+{
+    auto isolate = v8::Isolate::GetCurrent();
+    State& st = *static_cast<State*>(isolate->GetData(kStateSlot));
+    // A nested call is deeper. There, the ruby callback that made it gets the exception.
+    if (st.pump_depth > 0 && call_depth(st) == st.pump_depth && st.pump_exception.IsEmpty()) {
+        st.pump_exception.Reset(isolate, exception);
+        if (!st.verbose_exceptions) return;
+    }
+    // What V8 does if there is no listener.
+    v8::String::Utf8Value text(isolate, message->Get());
+    v8::String::Utf8Value name(isolate, message->GetScriptResourceName());
+    printf("%s:%d: %s\n", *name ? *name : "<unknown>", message->GetStartPosition(),
+           *text ? *text : "");
+}
+
+struct PumpScope
+{
+    State& st;
+    int depth;
+    v8::Global<v8::Value> exception;
+
+    explicit PumpScope(State& st)
+        : st(st), depth(st.pump_depth), exception(std::move(st.pump_exception))
+    {
+        st.pump_depth = call_depth(st);
+        if (!st.has_message_listener)
+            st.has_message_listener = st.isolate->AddMessageListener(message_listener);
+    }
+
+    ~PumpScope()
+    {
+        st.pump_depth = depth;
+        st.pump_exception = std::move(exception);
+    }
+};
 
 extern "C" void v8_pump_message_loop(State *pst)
 {
     State& st = *pst;
-    bool nested = st.javascript_call_depth > 0;
+    bool nested = is_nested(st);
     JavascriptCallScope call_scope(st);
     OutermostEvalMemoryScope eval_memory_scope(st, !nested);
     v8::TryCatch try_catch(st.isolate);
     try_catch.SetVerbose(st.verbose_exceptions);
     v8::HandleScope handle_scope(st.isolate);
+    PumpScope pump_scope(st);
     bool ran_task = v8::platform::PumpMessageLoop(platform, st.isolate);
+    if (!st.pump_exception.IsEmpty()) {
+        if (!st.isolate->IsExecutionTerminating())
+            st.isolate->ThrowException(st.pump_exception.Get(st.isolate));
+        return finish_evaluation(st, &try_catch, nested, RUNTIME_ERROR, {});
+    }
     if (st.isolate->IsExecutionTerminating()) goto fail;
     if (try_catch.HasCaught()) goto fail;
     if (ran_task) v8::MicrotasksScope::PerformCheckpoint(st.isolate);
@@ -1898,8 +2120,10 @@ fail:
     // A nested pump must leave termination active for the enclosing call/eval.
     int cause = NO_ERROR;
     if (!nested) suspend_termination(st, false, cause);
+    rearm_termination(st, nested);
+    if (bubble_up_ruby_exception(st, &try_catch)) return;
     auto result = v8::Boolean::New(st.isolate, ran_task);
-    reply_retry(st, result);
+    reply_retry(st, result, nested);
 }
 
 static uint32_t snapshot_adler32(const uint8_t *data, size_t n)
@@ -2244,7 +2468,7 @@ void finish_snapshot(State& st, v8::TryCatch *try_catch, int cause,
         }
     }
     delete[] blob.data;
-    for (;;) {
+    for (bool failed = false;;) {
         if (st.terminate_requested.exchange(0) ||
             st.isolate->IsExecutionTerminating()) {
             st.isolate->CancelTerminateExecution();
@@ -2260,8 +2484,11 @@ void finish_snapshot(State& st, v8::TryCatch *try_catch, int cause,
             err = to_error(st, try_catch, cause);
         }
         if (reply(st, result, err)) return;
-        assert(try_catch->HasCaught());
-        // retry; can be termination exception
+        if (st.terminate_requested.load() || st.isolate->IsExecutionTerminating())
+            continue;
+        // As in finish_evaluation()
+        if (failed || !try_catch->HasCaught()) return reply_too_big(st);
+        failed = true;
     }
 }
 
@@ -2383,7 +2610,7 @@ extern "C" void v8_cancel_watchdog_termination(State *pst)
 extern "C" void v8_cancel_interrupt_termination(State *pst)
 {
     State& st = *pst;
-    if (st.javascript_call_depth > 0) {
+    if (is_nested(st)) {
         // The enclosing call still has to end if it timed out or was stopped.
         st.terminate_requested.fetch_and(~INTERRUPT_TERMINATION);
     } else {
@@ -2436,8 +2663,8 @@ State::~State()
         persistent_context.Reset();
         ruby_exception.Reset();
         rejected_promises.clear();
+        for (Callback *cb : callbacks)
+            delete cb;
     }
     dispose_isolate(isolate);
-    for (Callback *cb : callbacks)
-        delete cb;
 }

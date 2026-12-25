@@ -50,6 +50,11 @@ MINI_RACER_ENGINE_HIDDEN void v8_roundtrip(struct Context *c, const uint8_t **p,
     g_host_api.v8_roundtrip(c, p, n);
 }
 
+MINI_RACER_ENGINE_HIDDEN void v8_callback_freed(struct Context *c, int32_t id)
+{
+    g_host_api.v8_callback_freed(c, id);
+}
+
 MINI_RACER_ENGINE_EXPORT int mini_racer_v8_get_api(uint32_t abi_version,
                                                    const MiniRacerHostApi *host_api,
                                                    MiniRacerEngineApi *engine_api)
@@ -69,7 +74,8 @@ MINI_RACER_ENGINE_EXPORT int mini_racer_v8_get_api(uint32_t abi_version,
     if (engine_api->struct_size != sizeof(MiniRacerEngineApi))
         return MINI_RACER_ENGINE_ERR_SIZE_MISMATCH;
     if (!host_api->v8_thread_main || !host_api->v8_dispatch ||
-        !host_api->v8_reply || !host_api->v8_roundtrip)
+        !host_api->v8_reply || !host_api->v8_roundtrip ||
+        !host_api->v8_callback_freed)
         return MINI_RACER_ENGINE_ERR_MISSING_CALLBACK;
 
     const char *v8_version = v8::V8::GetVersion();
@@ -81,7 +87,8 @@ MINI_RACER_ENGINE_EXPORT int mini_racer_v8_get_api(uint32_t abi_version,
         if (g_host_api.v8_thread_main != host_api->v8_thread_main ||
             g_host_api.v8_dispatch != host_api->v8_dispatch ||
             g_host_api.v8_reply != host_api->v8_reply ||
-            g_host_api.v8_roundtrip != host_api->v8_roundtrip) {
+            g_host_api.v8_roundtrip != host_api->v8_roundtrip ||
+            g_host_api.v8_callback_freed != host_api->v8_callback_freed) {
             pthread_mutex_unlock(&g_host_api_mtx);
             return MINI_RACER_ENGINE_ERR_ALREADY_BOUND;
         }

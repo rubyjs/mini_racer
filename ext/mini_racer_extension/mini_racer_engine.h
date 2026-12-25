@@ -27,6 +27,11 @@ enum
     TERMINATED_ERROR = 'T',
 };
 
+// Replaces a response that has over 4 GiB, or that there is no memory for. Not the first
+// byte of any other response. The engine gets it as the reply to a callback request that
+// was too big.
+enum { TOO_BIG = 'o' };
+
 MINI_RACER_ENGINE_UNUSED
 static const uint16_t js_function_marker[] = {
     0xBFF,'J','a','v','a','S','c','r','i','p','t','F','u','n','c','t','i','o','n'
@@ -40,7 +45,7 @@ struct State;
 
 #define MINI_RACER_ENGINE_ABI_MAGIC      0x4D525638u /* "MRV8" */
 // The table layout and the serialized message format must both match.
-#define MINI_RACER_ENGINE_ABI_VERSION    ((4u << 16) | MINI_RACER_WIRE_FORMAT_VERSION)
+#define MINI_RACER_ENGINE_ABI_VERSION    ((5u << 16) | MINI_RACER_WIRE_FORMAT_VERSION)
 #define MINI_RACER_ENGINE_GET_API_SYMBOL "mini_racer_v8_get_api"
 
 typedef enum MiniRacerEngineStatus
@@ -62,6 +67,7 @@ typedef struct MiniRacerHostApi
     void (*v8_dispatch)(struct Context *c);
     void (*v8_reply)(struct Context *c, const uint8_t *p, size_t n);
     void (*v8_roundtrip)(struct Context *c, const uint8_t **p, size_t *n);
+    void (*v8_callback_freed)(struct Context *c, int32_t id);
 } MiniRacerHostApi;
 
 // Per-context options passed to v8_thread_init.

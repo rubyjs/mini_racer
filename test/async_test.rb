@@ -814,4 +814,218 @@ class MiniRacerAsyncTest < Minitest::Test
     context.dispose
     assert_raises(MiniRacer::ContextDisposedError) { context.call_await("f") }
   end
+
+  def test_unhandled_rejections_keep_their_order_when_many_are_handled
+    context = MiniRacer::Context.new(raise_on_unhandled_rejection: true)
+    [10, 100, 1000].each do |count|
+      # Handles all but three of them, oldest first.
+      err = assert_raises(MiniRacer::RuntimeError) { context.eval(<<~JS) }
+          (() => {
+            const all = Array.from({length: #{count}}, (_, i) => Promise.reject("nr " + i));
+            const keep = [3, 7, #{count - 1}];
+            all.forEach((p, i) => { if (!keep.includes(i)) p.catch(() => {}) });
+          })()
+        JS
+      assert_equal "nr 3", err.message
+      assert_equal count, context.eval(<<~JS)
+          (() => {
+            const all = Array.from({length: #{count}}, (_, i) => Promise.reject(i));
+            all.forEach(p => p.catch(() => {}));
+            return all.length;
+          })()
+        JS
+    end
+  end
+
+  def test_handled_rejections_are_dropped_before_the_turn_ends
+    context = MiniRacer::Context.new(raise_on_unhandled_rejection: true)
+    handles = []
+    context.attach(
+      "measure",
+      proc { handles << context.heap_stats[:used_global_handles_size] }
+    )
+    # A batch never has its newest rejection handled first.
+    context.eval(<<~JS)
+      measure();
+      for (const size of [2, 30, 1000]) {
+        for (let i = 0; i < 100_000 / size; i++) {
+          const batch = Array.from({length: size}, () => Promise.reject(0));
+          for (const p of batch) p.catch(() => {});
+        }
+        measure();
+      }
+    JS
+    first, *rest = handles
+    rest.each { |size| assert_operator size - first, :<, 200_000 }
+  end
+
+  def test_stop_before_perform_microtask_checkpoint
+    context = MiniRacer::Context.new
+    context.stop
+    assert_raises(MiniRacer::ScriptTerminatedError) do
+      context.perform_microtask_checkpoint
+    end
+    assert_equal 2, context.eval("1 + 1")
+    assert_nil context.perform_microtask_checkpoint
+  end
+
+  # In a subprocess, because the scripts never end if this doesn't work.
+  def test_stop_and_timeout_in_nested_jobs_end_the_enclosing_call
+    script = <<~'RUBY'
+      require "mini_racer"
+
+      Thread.new { sleep 10; warn "timed out"; exit! 1 }
+      MiniRacer::Platform.set_flags!(:single_threaded) if ARGV == ["single"]
+
+      microtask = "Promise.resolve().then(job); drain()"
+      # The registry's callback runs in a task.
+      finalizer = <<~JS
+        var registry = new FinalizationRegistry(job);
+        (() => { for (let i = 0; i < 10; i++) registry.register({}, i) })();
+        collect();
+        for (let i = 0; i < 20; i++) pump()
+      JS
+      [microtask, finalizer].each do |source|
+        [nil, 200].each do |timeout|
+          context = MiniRacer::Context.new(timeout: timeout || 0)
+          context.attach("stopNow", proc { context.stop unless timeout })
+          context.attach("drain", proc { context.perform_microtask_checkpoint })
+          context.attach("pump", proc { context.pump_message_loop })
+          context.eval("var ran = false; function job() { ran = true; stopNow(); while (true) {} }")
+          begin
+            # Objects can only be collected in a later turn than they're registered in.
+            context.attach("collect", proc { context.low_memory_notification })
+            context.eval("#{source}; while (true) {}")
+            abort "not terminated"
+          rescue MiniRacer::ScriptTerminatedError
+          end
+          abort "job did not run: #{source}" unless context.eval("ran")
+          abort "context is unusable" unless context.eval("1 + 1") == 2
+        end
+      end
+    RUBY
+    %w[default single].each do |platform|
+      _stdout, stderr, status =
+        Open3.capture3(
+          RbConfig.ruby,
+          "-I#{File.expand_path("../lib", __dir__)}",
+          "-e",
+          script,
+          platform
+        )
+
+      assert status.success?, "#{platform} platform: #{stderr}"
+    end
+  end
+
+  def assert_finalizer_script(script)
+    prelude = <<~'RUBY'
+      require "mini_racer"
+
+      Thread.new { sleep 20; warn "timed out"; exit! 1 }
+      mode, verbose = ARGV
+      MiniRacer::Platform.set_flags!(:single_threaded) if mode == "single"
+
+      def assert_equal(expected, actual)
+        return if expected == actual
+        raise "expected #{expected.inspect}, got #{actual.inspect}"
+      end
+
+      # Pumps until |count| objects have been finalized, and returns what that raised.
+      def pump_finalizers(context, body, count = 10, pump: -> { context.pump_message_loop })
+        context.eval(<<~JS)
+          var finalized = 0;
+          var registry = new FinalizationRegistry(() => { finalized++; #{body} });
+          (() => { for (let i = 0; i < #{count}; i++) registry.register({}, i) })();
+          0
+        JS
+        errors = []
+        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 10
+        until (finalized = context.eval("finalized")) == count
+          if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+            raise "finalized only #{finalized} of #{count}"
+          end
+          context.low_memory_notification if finalized == 0
+          begin
+            pump.call
+          rescue StandardError => e
+            errors << e
+          end
+        end
+        errors.map { |e| [e.class, e.message.lines.first.chomp] }
+      end
+
+      context = MiniRacer::Context.new(verbose_exceptions: verbose == "true")
+      context.attach("fail", proc { raise ArgumentError, "from ruby" })
+      context.attach("pump", proc { context.pump_message_loop })
+      nested = nil
+      context.attach("nested", proc do
+        nested.call
+        0
+      rescue ArgumentError
+        1
+      end)
+    RUBY
+    %w[default single]
+      .product(%w[true false])
+      .each do |args|
+        _stdout, stderr, status =
+          Open3.capture3(
+            RbConfig.ruby,
+            "-I#{File.expand_path("../lib", __dir__)}",
+            "-e",
+            prelude + script,
+            *args
+          )
+        assert status.success?, "#{args}: #{stderr}"
+      end
+  end
+
+  def test_pump_message_loop_raises_exceptions_from_finalizers
+    assert_finalizer_script(<<~'RUBY')
+      [
+        -> { context.pump_message_loop },
+        -> { context.eval("pump(); 0") }
+      ].each do |pump|
+        { "fail()" => [ArgumentError, "from ruby"],
+          "throw new TypeError('from js')" =>
+            [MiniRacer::RuntimeError, "TypeError: from js"] }.each do |js, error|
+          assert_equal [error] * 10, pump_finalizers(context, js, pump: pump)
+          assert_equal 2, context.eval("1 + 1")
+        end
+      end
+    RUBY
+  end
+
+  def test_pump_message_loop_ignores_exceptions_that_finalizers_handle
+    assert_finalizer_script(<<~'RUBY')
+      context.eval("var handled = 0; Object.defineProperty(globalThis, 'hook', { get() { fail() }, set(_) { fail() } })")
+      assert_equal [], pump_finalizers(context, "try { fail() } catch { handled++ }")
+      assert_equal 10, context.eval("handled")
+
+      # Or if the Ruby callback does that made a nested call
+      [
+        -> { context.eval("fail()") },
+        -> { context.call("fail") },
+        -> { context.attach("hook", proc {}) },
+        -> { context.attach("hook.f", proc {}) }
+      ].each do |work|
+        nested = work
+        context.eval("handled = 0")
+        assert_equal [], pump_finalizers(context, "handled += nested()")
+        assert_equal 10, context.eval("handled")
+      end
+    RUBY
+  end
+
+  # After the nested call, there is no Ruby exception for it anymore.
+  def test_pump_message_loop_raises_saved_exceptions_as_ordinary_errors
+    assert_finalizer_script(<<~'RUBY')
+      context.eval("var saved; function save() { try { fail() } catch (e) { saved = e; throw e } }")
+      nested = -> { context.eval("save()") }
+      errors = pump_finalizers(context, "nested(); throw saved")
+      assert_equal [[MiniRacer::RuntimeError, "Error: from ruby"]] * 10, errors
+      assert_equal 2, context.eval("1 + 1")
+    RUBY
+  end
 end

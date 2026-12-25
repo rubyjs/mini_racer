@@ -134,21 +134,33 @@ typedef struct Context
     int initialized;
     // protected by |mtx|; RW for ruby threads, RO for v8 thread;
     // atomic because ruby threads also read it without holding |mtx|
-    // 1=shut down v8, 2=free memory; note that only the v8 thread
-    // frees the memory and it intentionally stays around until
-    // the ruby object is gc'd, otherwise lifecycle management
-    // gets too complicated
+    // 1=shut down v8, 2=the ruby object is gone too; outside of single-threaded
+    // mode, whoever is last frees the memory: the v8 thread or context_free
     atomic_int quit;
+    int v8_thread_exited; // protected by |mtx|; it doesn't use the context anymore
     int options;
     int64_t idle_gc, max_memory, timeout;
-    // the v8 thread frees it when it exits, so in ruby threads hold |mtx| and
-    // check for NULL; in single-threaded mode it lasts as long as the ruby object
+    // the thread that runs v8 frees it when it exits, so in ruby threads hold
+    // |mtx| and check for NULL
     struct State *pst;
-    VALUE procs;       // array of js -> ruby callbacks
+    // Array of js -> ruby callbacks. Their index is the id that v8 knows them by. An
+    // unused element has the index of the next one instead, starting at |free_proc|,
+    // or -1 if there are no more. Protected by the GVL.
+    VALUE procs;
+    long free_proc;
+    Buf freed_ids;     // of callbacks that v8 garbage collected; protected by |mtx|
+    atomic_int has_freed_ids;
     Buf req, res;      // ruby->v8 request/response, mediated by |mtx| and the wakeups
     Buf v8_req;        // stable v8-side copy of a request returned by v8_roundtrip
     int res_ready;     // protected by |mtx|; response may be filled before ready
-    Buf snapshot;
+    Buf snapshot;      // v8 reads it for as long as |pst| exists
+    atomic_size_t snapshot_size; // same as |snapshot.len|, for context_size
+    // These are protected by the GVL.
+    int pins;          // while a ruby thread uses it without a reference to the ruby object
+    int free_when_unpinned;
+    struct Context *next_abandoned; // in |gate.abandoned|
+    pid_t abandoned_pid;            // the process where it's in there, or 0
+    struct Operation *pending_attaches; // unsent attach operations referencing this context
     pthread_t single_threaded_thr;
     pid_t single_threaded_pid; // to detect forks; protected by the GVL
     int single_threaded_thr_started; // protected by |mtx|
@@ -240,15 +252,24 @@ static void ensure_engine_loaded(void)
 // and so does everything that isn't an Operation, like Context.new. Operations
 // release the GVL, but start and end with it.
 //
-// Pauses are on the C stack of the ruby thread that's inside of them. Operations
-// can't be, because a suspended fiber can be garbage collected, and that doesn't
-// run ensure blocks. So each one belongs to a ruby object that only the C stack
-// refers to; see operation_free.
+// Operations and pauses can't be on the C stack, because a suspended fiber can be
+// garbage collected, and that doesn't run ensure blocks. So each one belongs to a
+// ruby object that only the C stack refers to; see operation_free and pause_free.
+//
+// The ensure blocks of a suspended fiber also don't run if its thread ends, and then
+// something can still refer to it; see gate_check_threads.
 typedef struct Operation
 {
     VALUE thread;
     pid_t pid;               // the process that started it
     struct Operation *next;  // in |gate.operations|
+    Buf req;                 // request payload until V8 takes ownership
+    // For an attach call whose callback id isn't owned by V8 yet; protected by GVL.
+    struct Context *attach_context;
+    struct Operation *next_attach; // in |attach_context->pending_attaches|
+    pid_t attach_pid;
+    int32_t attach_id;
+    atomic_int attach_sent;  // set once V8 will see the attach request
     // These are for calls. They're protected by |context->mtx|.
     struct Context *_Atomic context; // NULL if it's not in |context->calls|
     struct Operation *outer; // next one in |context->calls|
@@ -259,15 +280,21 @@ typedef struct Operation
 typedef struct Pause
 {
     VALUE thread;
+    pid_t pid;          // the process where it's in |gate.pause|, or 0
+    struct Pause *next; // in |gate.pause|
     double deadline;
-    int held; // 0 while it still waits for operations to end
 } Pause;
 
 static struct
 {
     pid_t pid;
     Operation *operations;
-    Pause *pause; // only one thread at a time, NULL if none
+    // Contexts where V8 can still be in a call that can't continue. Those calls don't have
+    // to be in |operations| anymore.
+    Context *abandoned;
+    Pause *pause;     // nested ones of a single thread, NULL if none
+    int held;         // 0 while |pause| still waits for operations to end
+    unsigned changes; // goes up with each new operation or pause
 } gate;
 
 static void gate_wait(void)
@@ -302,23 +329,36 @@ static int gate_is_closed(VALUE thread, int ends_others)
     gate_after_fork();
     if (!gate.pause || gate.pause->thread == thread)
         return 0;
-    if (ends_others && !gate.pause->held)
+    if (ends_others && !gate.held)
         return 0;
     // the pause waits for an operation that called back into ruby, so let it finish
     return !gate_inside_operation(thread);
 }
 
-static void context_wake_waiter(Context *c);
-
-// Can raise exceptions, but only before it added |op|.
-static void gate_enter(Operation *op, int ends_others)
+static void gate_add_abandoned(Context *c)
 {
-    op->thread = rb_thread_current();
-    while (gate_is_closed(op->thread, ends_others))
-        gate_wait();
-    op->pid = gate.pid;
-    op->next = gate.operations;
-    gate.operations = op;
+    if (c->abandoned_pid == gate.pid)
+        return;
+    c->abandoned_pid = gate.pid;
+    c->next_abandoned = gate.abandoned;
+    gate.abandoned = c;
+}
+
+// Does nothing if |c| isn't in |gate.abandoned|, or was only there before a fork.
+static void gate_remove_abandoned(Context *c)
+{
+    Context **p;
+
+    gate_after_fork();
+    if (c->abandoned_pid != gate.pid)
+        return;
+    c->abandoned_pid = 0;
+    for (p = &gate.abandoned; *p; p = &(*p)->next_abandoned) {
+        if (*p == c) {
+            *p = c->next_abandoned;
+            break;
+        }
+    }
 }
 
 // Does nothing if gate_enter didn't add |op|, or did that before a fork.
@@ -333,6 +373,128 @@ static void gate_leave(Operation *op)
             break;
         }
     }
+}
+
+// Does nothing if |pause| isn't in |gate.pause|, or was only there before a fork.
+static void gate_unpause(Pause *pause)
+{
+    Pause **p;
+
+    gate_after_fork();
+    if (pause->pid != gate.pid)
+        return;
+    pause->pid = 0;
+    for (p = &gate.pause; *p; p = &(*p)->next) {
+        if (*p == pause) {
+            *p = pause->next;
+            break;
+        }
+    }
+    if (!gate.pause)
+        gate.held = 0;
+}
+
+static int is_listed(VALUE threads, VALUE thread)
+{
+    long i;
+
+    for (i = 0; i < RARRAY_LEN(threads); i++)
+        if (RARRAY_AREF(threads, i) == thread)
+            return 1;
+    return 0;
+}
+
+static void context_wake_waiter(Context *c);
+
+// Only the thread that started a fiber can resume it. So when that thread has ended,
+// what its fibers were doing can't continue, even if something still refers to them.
+// Called with GVL held. Can raise exceptions and switch threads.
+static void gate_check_threads(void)
+{
+    Operation *op, **p;
+    unsigned changes;
+    VALUE threads;
+    Context *c;
+    pid_t pid;
+
+    gate_after_fork();
+    pid = gate.pid;
+    changes = gate.changes;
+    // Don't call Thread#alive? on |op->thread|. If nothing refers to the fiber either,
+    // the GC can free the thread some time before it calls operation_free.
+    threads = rb_funcall(rb_cThread, rb_intern("list"), 0);
+    gate_after_fork();
+    if (!RB_TYPE_P(threads, T_ARRAY) || pid != gate.pid || changes != gate.changes)
+        return; // can be from a new thread that isn't listed; the caller retries
+
+    // There are no calls into ruby from here on.
+    while (gate.pause && !is_listed(threads, gate.pause->thread))
+        gate_unpause(gate.pause);
+    for (p = &gate.operations; (op = *p); ) {
+        if (is_listed(threads, op->thread)) {
+            p = &op->next;
+            continue;
+        }
+        if ((c = atomic_load(&op->context))) {
+            pthread_mutex_lock(&c->mtx);
+            if (atomic_load(&op->context) == c) {
+                op->abandoned = 1;
+                context_wake_waiter(c);
+                // V8 still waits for the callback's result, so it's not safe to fork.
+                gate_add_abandoned(c);
+            }
+            pthread_mutex_unlock(&c->mtx);
+        }
+        *p = op->next;
+    }
+    RB_GC_GUARD(threads);
+}
+
+// Can raise exceptions, but only before it added |op|.
+static void gate_enter(Operation *op, int ends_others)
+{
+    op->thread = rb_thread_current();
+    while (gate_is_closed(op->thread, ends_others)) {
+        gate_check_threads();
+        if (!gate_is_closed(op->thread, ends_others))
+            break;
+        gate_wait();
+    }
+    op->pid = gate.pid;
+    op->next = gate.operations;
+    gate.operations = op;
+    gate.changes++;
+}
+
+static int default_platform_inherited(void);
+static void host_v8_callback_freed(Context *c, int32_t id);
+
+static void operation_track_attach(Operation *op, Context *c, int32_t id)
+{
+    gate_after_fork();
+    op->attach_context = c;
+    op->attach_pid = gate.pid;
+    op->attach_id = id;
+    atomic_init(&op->attach_sent, 0);
+    op->next_attach = c->pending_attaches;
+    c->pending_attaches = op;
+}
+
+static void operation_unlink_attach(Operation *op)
+{
+    Operation **p;
+    Context *c = op->attach_context;
+
+    if (!c)
+        return;
+    for (p = &c->pending_attaches; *p; p = &(*p)->next_attach) {
+        if (*p == op) {
+            *p = op->next_attach;
+            break;
+        }
+    }
+    op->attach_context = NULL;
+    op->next_attach = NULL;
 }
 
 static void operation_mark(void *arg)
@@ -351,6 +513,14 @@ static void operation_free(void *arg)
     if (!op)
         return;
     gate_leave(op);
+    if (op->attach_context) {
+        Context *ac = op->attach_context;
+        operation_unlink_attach(op);
+        if (!atomic_load(&op->attach_sent) && op->attach_pid == gate.pid &&
+            !default_platform_inherited() &&
+            (!single_threaded || ac->single_threaded_pid == gate.pid))
+            host_v8_callback_freed(ac, op->attach_id);
+    }
     c = atomic_load(&op->context);
     if (c) {
         if (op->pid != gate.pid)
@@ -362,11 +532,13 @@ static void operation_free(void *arg)
             if (op == c->calls && !c->in_callback && !c->res_ready && c->pst)
                 engine_api.v8_terminate_interrupt(c->pst);
             context_wake_waiter(c);
+            gate_add_abandoned(c);
             pthread_mutex_unlock(&c->mtx);
             return;
         }
         pthread_mutex_unlock(&c->mtx);
     }
+    buf_reset(&op->req);
     free(op);
 }
 
@@ -389,6 +561,7 @@ static Operation *operation_new(VALUE *holder)
     op = calloc(1, sizeof(*op));
     if (!op)
         rb_memerror();
+    buf_init(&op->req);
     RTYPEDDATA_DATA(obj) = op;
     return op;
 }
@@ -422,58 +595,122 @@ static double monotonic_now(void)
     return t.tv_sec + t.tv_nsec / 1e9;
 }
 
+static void pause_mark(void *arg)
+{
+    Pause *p = arg;
+
+    if (p->thread)
+        rb_gc_mark(p->thread);
+}
+
+static void pause_free(void *arg)
+{
+    Pause *p = arg;
+
+    if (!p)
+        return;
+    gate_unpause(p);
+    free(p);
+}
+
+static const rb_data_type_t pause_type = {
+    .wrap_struct_name = "mini_racer/pause",
+    .function = {
+        .dmark = pause_mark,
+        .dfree = pause_free,
+    },
+    .flags = RUBY_TYPED_FREE_IMMEDIATELY,
+};
+
+static Pause *pause_new(VALUE *holder)
+{
+    Pause *p;
+    VALUE obj;
+
+    obj = TypedData_Wrap_Struct(0, &pause_type, NULL);
+    *holder = obj;
+    p = calloc(1, sizeof(*p));
+    if (!p)
+        rb_memerror();
+    RTYPEDDATA_DATA(obj) = p;
+    return p;
+}
+
+// see operation_finish
+static VALUE pause_finish_ensure(VALUE arg)
+{
+    VALUE *holder = (VALUE *)arg;
+    Pause *p;
+
+    p = RTYPEDDATA_DATA(*holder);
+    RTYPEDDATA_DATA(*holder) = NULL;
+    *holder = Qnil;
+    pause_free(p);
+    return Qnil;
+}
+
+// Returns whether other threads are out of V8 now, and have to stay out.
+static int gate_try_pause(Pause *p)
+{
+    gate_after_fork(); // a signal handler can fork
+    if (p->pid != gate.pid && (!gate.pause || gate.pause->thread == p->thread)) {
+        p->pid = gate.pid;
+        p->next = gate.pause;
+        gate.pause = p;
+        gate.changes++;
+    }
+    return p->pid == gate.pid && !gate.operations && !gate.abandoned;
+}
+
+static void gate_end_abandoned_calls(void);
+
 static VALUE pause_body(VALUE arg)
 {
     Pause *p;
 
     p = (void *)arg;
-    for (;;) {
-        gate_after_fork(); // a signal handler can fork
-        if (!gate.pause)
-            gate.pause = p;
-        if (gate.pause->thread == p->thread && !gate.operations)
+    while (!gate_try_pause(p)) {
+        gate_check_threads();
+        gate_end_abandoned_calls();
+        if (gate_try_pause(p))
             break;
         if (monotonic_now() >= p->deadline)
             rb_raise(pause_timeout_error, "timed out waiting for MiniRacer operations to end");
         gate_wait();
     }
-    gate.pause->held = 1;
+    gate.held = 1;
     return rb_yield(Qnil);
-}
-
-static VALUE pause_ensure(VALUE arg)
-{
-    gate_after_fork();
-    if (gate.pause == (void *)arg) // else it's nested, or didn't get its turn
-        gate.pause = NULL;
-    return Qnil;
 }
 
 static VALUE mini_racer_pause(int argc, VALUE *argv, VALUE self)
 {
-    VALUE kwargs, timeout;
-    double seconds;
+    VALUE kwargs, timeout, thread, r, holder = Qnil;
+    double seconds, deadline;
     ID id;
-    Pause p;
+    Pause *p;
 
     (void)self;
     rb_need_block();
     rb_scan_args(argc, argv, ":", &kwargs);
     id = rb_intern("timeout");
     rb_get_kwargs(kwargs, &id, 0, 1, &timeout);
-    p.thread = rb_thread_current();
-    p.deadline = HUGE_VAL;
-    p.held = 0;
+    thread = rb_thread_current();
+    deadline = HUGE_VAL;
     if (timeout != Qundef && !NIL_P(timeout)) {
         seconds = NUM2DBL(timeout);
         if (!(seconds >= 0)) // or NaN
             rb_raise(rb_eArgError, "timeout must not be negative");
-        p.deadline = monotonic_now() + seconds;
+        deadline = monotonic_now() + seconds;
     }
     gate_after_fork();
-    if (gate_inside_operation(p.thread))
+    if (gate_inside_operation(thread))
         rb_raise(runtime_error, "cannot pause MiniRacer from inside a MiniRacer callback");
-    return rb_ensure(pause_body, (VALUE)&p, pause_ensure, (VALUE)&p);
+    p = pause_new(&holder);
+    p->thread = thread;
+    p->deadline = deadline;
+    r = rb_ensure(pause_body, (VALUE)p, pause_finish_ensure, (VALUE)&holder);
+    RB_GC_GUARD(holder);
+    return r;
 }
 
 // arg == &(struct rendezvous_nogvl){...}
@@ -494,6 +731,8 @@ typedef struct DesCtx
 {
     State   *tos;
     VALUE   refs; // object refs array
+    VALUE   buffers; // which of those are ArrayBuffers: {id => is resizable}, or Qnil
+    size_t  copied_views; // bytes
     size_t  key_budget;
     uint8_t pending_refs; // V8 IDs for the next scalar value
     uint8_t transcode_latin1:1;
@@ -513,6 +752,7 @@ struct rendezvous_nogvl
     Buf *req, *res;
     atomic_int interrupted;
     int started, finished, killed;
+    int32_t attach_id; // >= 0 for attach calls, -1 otherwise
     Operation *op;
     VALUE op_holder;
     VALUE exception; // pending callback exception for this call, or Qnil
@@ -528,6 +768,8 @@ static void DesCtx_init(DesCtx *c)
 {
     c->tos  = c->stack;
     c->refs = rb_ary_new();
+    c->buffers = Qnil;
+    c->copied_views = 0;
     c->key_budget = MAP_KEY_BUDGET_INIT;
     c->pending_refs = 0;
     *c->tos = (State){Qundef, Qundef, 0, /*verbatim_keys*/0, 0, 0};
@@ -925,12 +1167,95 @@ static void des_string16(void *arg, const void *s, size_t n)
     put(c, rb_rescue2(str_to_utf8, v, keep_utf16, v, rb_eEncodingError, (VALUE)0));
 }
 
+// The last object in |c->refs| is an ArrayBuffer.
+static void add_buffer(DesCtx *c, bool is_rab)
+{
+    if (*c->err)
+        return;
+    if (NIL_P(c->buffers))
+        c->buffers = rb_hash_new();
+    rb_hash_aset(c->buffers, LONG2NUM(RARRAY_LEN(c->refs) - 1), is_rab ? Qtrue : Qfalse);
+}
+
 // ruby doesn't really have a concept of a byte array so store it as
 // an 8-bit string instead; it's either that or a regular array of
 // numbers, but the latter is markedly less efficient, storage-wise
-static void des_arraybuffer(void *arg, const void *s, size_t n)
+static void des_arraybuffer(void *arg, const void *s, size_t n, bool is_rab)
 {
-    put(arg, rb_enc_str_new((char *)s, n, rb_ascii8bit_encoding()));
+    DesCtx *c;
+
+    c = arg;
+    put(c, rb_enc_str_new((char *)s, n, rb_ascii8bit_encoding()));
+    add_buffer(c, is_rab);
+}
+
+// Ruby gets the bytes of the view, but later references can be to the whole buffer or
+// to other views of it. The buffer and its views have their own object IDs.
+static void put_view(DesCtx *c, VALUE buf, uint64_t offset, size_t len, bool share)
+{
+    VALUE v;
+
+    // Ruby strings can only share memory up to the end, until either one is modified.
+    // The others are copies. Together they're limited like the response itself, or a
+    // small one could take up any amount of memory.
+    share = share && offset + len == (uint64_t)RSTRING_LEN(buf);
+    if (!share && len > UINT32_MAX - c->copied_views) {
+        snprintf(c->err, sizeof(c->err), "typed arrays are too big");
+        return;
+    }
+    if (share) {
+        v = rb_str_subseq(buf, (long)offset, (long)len);
+    } else {
+        c->copied_views += len;
+        v = rb_enc_str_new(RSTRING_PTR(buf) + offset, len, rb_ascii8bit_encoding());
+    }
+    RB_GC_GUARD(buf);
+    des_ref_next(c);
+    put(c, v);
+}
+
+static void des_arraybuffer_view(void *arg, const void *s, size_t n, bool is_rab,
+                                 const View *v)
+{
+    DesCtx *c;
+    VALUE buf;
+    size_t len;
+
+    c = arg;
+    if (*c->err)
+        return;
+    if (view_length(v, n, is_rab, &len)) {
+        snprintf(c->err, sizeof(c->err), "bad typed array");
+        return;
+    }
+    buf = rb_enc_str_new((char *)s, n, rb_ascii8bit_encoding());
+    rb_ary_push(c->refs, buf);
+    add_buffer(c, is_rab);
+    // Otherwise a small view would keep a large buffer in memory.
+    put_view(c, buf, v->offset, len, /*share*/len >= n / 2);
+}
+
+static void des_object_ref_view(void *arg, uint32_t id, const View *v)
+{
+    DesCtx *c;
+    VALUE buf, is_rab;
+    size_t len;
+
+    c = arg;
+    if (*c->err)
+        return;
+    if (id >= RARRAY_LEN(c->refs)) {
+        snprintf(c->err, sizeof(c->err), "bad object reference");
+        return;
+    }
+    buf = rb_ary_entry(c->refs, id);
+    is_rab = NIL_P(c->buffers) ? Qnil : rb_hash_lookup(c->buffers, UINT2NUM(id));
+    if (NIL_P(is_rab) || view_length(v, (uint64_t)RSTRING_LEN(buf), RTEST(is_rab), &len)) {
+        snprintf(c->err, sizeof(c->err), "bad typed array");
+        return;
+    }
+    // Otherwise a small view would keep a large buffer in memory.
+    put_view(c, buf, v->offset, len, /*share*/len >= (size_t)RSTRING_LEN(buf) / 2);
 }
 
 static void des_array_begin(void *arg)
@@ -1095,6 +1420,56 @@ static int serialize_bigint(Ser *s, VALUE v)
     return *s->err ? -1 : 0;
 }
 
+struct to_time_arg
+{
+    VALUE obj, holder;
+};
+
+static VALUE to_time_body(VALUE arg)
+{
+    struct to_time_arg *a = (void *)arg;
+
+    if (!rb_respond_to(a->obj, rb_intern("to_time")))
+        return Qundef;
+    return rb_funcall(a->obj, rb_intern("to_time"), 0);
+}
+
+static VALUE to_time_ensure(VALUE arg)
+{
+    struct to_time_arg *a = (void *)arg;
+
+    if (!NIL_P(a->holder))
+        RTYPEDDATA_DATA(a->holder) = NULL; // |s| owns it again
+    return Qnil;
+}
+
+static void malloced_free(void *p)
+{
+    free(p);
+}
+
+static const rb_data_type_t malloced_type = {
+    .wrap_struct_name = "mini_racer/malloced",
+    .function = {
+        .dfree = malloced_free,
+    },
+    .flags = RUBY_TYPED_FREE_IMMEDIATELY,
+};
+
+// Calls |v.to_time|, or returns Qundef if there is no such method. If that switches to
+// another fiber, this one can be garbage collected without running any ensure blocks.
+// So meanwhile a ruby object owns the memory of |s|.
+static VALUE to_time(Ser *s, VALUE v)
+{
+    struct to_time_arg arg = {v, Qnil};
+
+    if (s->b.buf != s->b.buf_s)
+        arg.holder = TypedData_Wrap_Struct(0, &malloced_type, s->b.buf);
+    v = rb_ensure(to_time_body, (VALUE)&arg, to_time_ensure, (VALUE)&arg);
+    RB_GC_GUARD(arg.holder);
+    return v;
+}
+
 static int serialize1(Ser *s, VALUE refs, VALUE v, int depth)
 {
     VALUE a, t, id;
@@ -1164,10 +1539,10 @@ static int serialize1(Ser *s, VALUE refs, VALUE v, int depth)
             date_time_class = rb_const_get(rb_cObject, rb_intern("DateTime"));
         if (NIL_P(date_class) && rb_const_defined(rb_cObject, rb_intern("Date")))
             date_class = rb_const_get(rb_cObject, rb_intern("Date"));
-        if (date_time_class == CLASS_OF(v)) {
-            v = rb_funcall(v, rb_intern("to_time"), 0);
-        } else if (date_class == CLASS_OF(v)) {
-            v = rb_funcall(v, rb_intern("to_time"), 0);
+        if (date_time_class == CLASS_OF(v) || date_class == CLASS_OF(v)) {
+            t = to_time(s, v);
+            if (t != Qundef)
+                v = t;
         }
         if (rb_cTime == CLASS_OF(v)) {
             struct timeval tv = rb_time_timeval(v);
@@ -1206,8 +1581,9 @@ static int serialize1(Ser *s, VALUE refs, VALUE v, int depth)
     case T_OBJECT:
         // this is somewhat wide, but we have active support which creates
         // entirely new objects
-        if (rb_respond_to(v, rb_intern("to_time"))) {
-            v = rb_funcall(v, rb_intern("to_time"), 0);
+        t = to_time(s, v);
+        if (t != Qundef) {
+            v = t;
             if (rb_obj_is_kind_of(v, rb_cTime)) {
                 struct timeval tv = rb_time_timeval(v);
                 ser_date(s, tv.tv_sec*1e3 + tv.tv_usec/1e3);
@@ -1335,6 +1711,11 @@ static void wakeup_wait(Context *c, Wakeup *w, const struct timespec *deadline)
 
 enum Warning { WARN_BAD_REQUEST, WARN_RECURSION };
 
+static bool is_too_big(const Buf *b)
+{
+    return b->len == 1 && *b->buf == TOO_BIG;
+}
+
 static void host_v8_reply(Context *c, const uint8_t *p, size_t n);
 static void v8_warn(Context *c, enum Warning kind, int value);
 
@@ -1443,6 +1824,8 @@ static void dispatch_buf(Context *c, Buf *req)
     c->dispatch_depth--;
     pthread_mutex_lock(&c->mtx);
     buf_reset(&local_req);
+    if (!depth)
+        buf_reset(&c->v8_req); // no callback is left that could still read it
     c->res_ready = 1; // the caller wakes ruby
 }
 
@@ -1462,11 +1845,11 @@ static void host_v8_thread_main(Context *c, struct State *pst)
     pthread_mutex_lock(&c->mtx);
     while (!c->quit) {
         if (!c->req.len) {
-            if (c->idle_gc > 0) {
+            if (c->idle_gc > 0 && !issued_idle_gc) {
                 deadline = deadline_ms(c->idle_gc);
                 wakeup_wait(c, &c->to_v8, &deadline);
                 // |res_ready| means that a ruby thread can still access |pst|
-                if (deadline_exceeded(deadline) && !issued_idle_gc && !c->res_ready) {
+                if (deadline_exceeded(deadline) && !c->res_ready) {
                     pthread_mutex_unlock(&c->mtx); // can take long
                     engine_api.v8_low_memory_notification(c->pst);
                     pthread_mutex_lock(&c->mtx);
@@ -1498,6 +1881,15 @@ static void host_v8_dispatch(Context *c)
 static void host_v8_roundtrip(Context *c, const uint8_t **p, size_t *n)
 {
     pthread_mutex_lock(&c->mtx);
+    // With |res_ready| it's the response to a nested call, which ruby still has to get.
+    if (!c->res_ready && is_too_big(&c->res)) {
+        static const uint8_t too_big[] = {TOO_BIG};
+        buf_reset(&c->res);
+        *p = too_big;
+        *n = sizeof(too_big);
+        pthread_mutex_unlock(&c->mtx);
+        return;
+    }
     buf_reset(&c->v8_req);
     if (c->res.len)
         c->res_ready = 1;
@@ -1550,7 +1942,21 @@ static void v8_warn(Context *c, enum Warning kind, int value)
 static void host_v8_reply(Context *c, const uint8_t *p, size_t n)
 {
     pthread_mutex_lock(&c->mtx);
-    buf_put(&c->res, p, n);
+    if (!is_too_big(&c->res) && buf_put(&c->res, p, n)) {
+        // Never let ruby see half of a response.
+        buf_reset(&c->res);
+        buf_putc(&c->res, TOO_BIG); // can't fail, the buffer has inline storage
+    }
+    pthread_mutex_unlock(&c->mtx);
+}
+
+// A callback that JS can't call anymore. V8 calls this during garbage collection.
+static void host_v8_callback_freed(Context *c, int32_t id)
+{
+    pthread_mutex_lock(&c->mtx);
+    // If this fails, the callback just stays around until the context is disposed.
+    if (!buf_put(&c->freed_ids, &id, sizeof(id)))
+        atomic_store(&c->has_freed_ids, 1);
     pthread_mutex_unlock(&c->mtx);
 }
 
@@ -1586,6 +1992,18 @@ static void v8_once_init(void)
     pthread_once(&once, v8_once_init_cb);
 }
 
+// Called with |c->mtx| held, once V8 has exited. Then ruby doesn't use them either.
+static void context_free_buffers(Context *c)
+{
+    buf_reset(&c->snapshot);
+    atomic_store(&c->snapshot_size, 0);
+    buf_reset(&c->req);
+    buf_reset(&c->res);
+    buf_reset(&c->v8_req);
+    buf_reset(&c->freed_ids);
+    atomic_store(&c->has_freed_ids, 0);
+}
+
 static void *v8_thread_start(void *arg)
 {
     Context *c;
@@ -1593,11 +2011,17 @@ static void *v8_thread_start(void *arg)
     c = arg;
     barrier_wait(&c->early_init);
     v8_once_init();
+    // returns after host_v8_thread_main did, and has freed |c->pst|
     engine_api.v8_thread_init(c, c->snapshot.buf, c->snapshot.len, c->max_memory, c->options);
     pthread_mutex_lock(&c->mtx);
-    while (c->quit < 2)
-        wakeup_wait(c, &c->to_v8, NULL);
-    context_destroy(c);
+    context_free_buffers(c);
+    if (atomic_load(&c->quit) > 1) {
+        context_destroy(c);
+        return NULL;
+    }
+    c->v8_thread_exited = 1;
+    wakeup_send(&c->to_ruby); // see context_dispose_do
+    pthread_mutex_unlock(&c->mtx); // ruby can free |c| from here on
     return NULL;
 }
 
@@ -1682,6 +2106,8 @@ static VALUE deserialize(VALUE arg)
     return r;
 }
 
+static bool call_is_active(const struct rendezvous_nogvl *a);
+
 // called with GVL held; can raise exception
 static VALUE rendezvous_callback_do(VALUE arg)
 {
@@ -1698,6 +2124,10 @@ static VALUE rendezvous_callback_do(VALUE arg)
     assert(*b->buf == 'c');
     args = deserialize1(b->buf+1, b->len-1, /*transcode_latin1*/1); // skip 'c' marker
     buf_reset(b); // free wire buffer before calling ruby (a dropped fiber won't run ensure)
+    // That can run ruby code, like JavaScriptFunction.new. If the call ended meanwhile, or
+    // another thread disposed the context, the id can be unused or belong to another callback.
+    if (atomic_load(&c->quit) || !call_is_active(a))
+        return Qnil; // nobody gets this, the call raises an exception
     func = rb_ary_pop(args); // callback id
     if (!RB_INTEGER_TYPE_P(func))
         rb_raise(runtime_error, "bad callback id");
@@ -1865,6 +2295,7 @@ fail:
 
 static void *single_threaded_runner(void *arg)
 {
+    struct State *pst;
     Context *c;
 
     c = arg;
@@ -1878,6 +2309,15 @@ static void *single_threaded_runner(void *arg)
         // Only now, because ruby can fork as soon as it has the response.
         hand_over(c, &c->to_ruby);
     }
+    // Not on a ruby thread, because that can be on the stack of a fiber, and V8 expects
+    // the stack of the thread.
+    pst = c->pst;
+    c->pst = NULL;
+    pthread_mutex_unlock(&c->mtx);
+    if (pst)
+        engine_api.v8_single_threaded_dispose(pst);
+    pthread_mutex_lock(&c->mtx);
+    context_free_buffers(c);
     pthread_mutex_unlock(&c->mtx);
     return NULL;
 }
@@ -2033,8 +2473,10 @@ static void operation_detach(Operation *op)
     op->outer = NULL;
     // Now operation_free doesn't need the lock, so |op| can be gone after this.
     atomic_store(&op->context, NULL);
-    if (collected)
+    if (collected) {
+        buf_reset(&op->req);
         free(op);
+    }
 }
 
 // called with |c->mtx| held
@@ -2090,32 +2532,61 @@ static void context_end_call(Context *c)
     context_pop_call(c);
 }
 
-// Only the thread that started a fiber can resume it. So when that thread has ended,
-// its calls can't continue, even if something still refers to the fiber.
-// Called with GVL held.
-static void context_check_owner(Context *c)
+// Whether context_end_abandoned_calls would end a call. Called with |c->mtx| held.
+static bool can_end_abandoned_calls(Context *c)
 {
-    Operation *op;
-    VALUE thread;
+    // If |ending| is set, another thread that waits for the context does it.
+    return c->calls && !c->ending && !context_owner(c);
+}
+
+static void *context_end_abandoned_calls(void *arg)
+{
+    Context *c = arg;
 
     pthread_mutex_lock(&c->mtx);
-    op = context_owner(c);
-    thread = op ? op->thread : Qnil;
+    while (can_end_abandoned_calls(c))
+        context_end_call(c);
     pthread_mutex_unlock(&c->mtx);
-    if (NIL_P(thread) || RTEST(rb_funcall(thread, rb_intern("alive?"), 0)))
-        return;
-    pthread_mutex_lock(&c->mtx);
-    for (op = c->calls; op; op = op->outer) {
-        if (op->thread == thread)
-            op->abandoned = 1;
+    return c;
+}
+
+// Lets V8 finish the calls that can't continue. Called with GVL held, but releases it. If
+// it can't end them all, the caller retries.
+static void gate_end_abandoned_calls(void)
+{
+    Context *c, *next;
+    Operation *op;
+    bool ready;
+    void *p;
+
+    gate_after_fork();
+    for (c = gate.abandoned; c; c = next) {
+        next = c->next_abandoned;
+        pthread_mutex_lock(&c->mtx);
+        ready = can_end_abandoned_calls(c);
+        for (op = c->calls; op && !op->abandoned; op = op->outer)
+            /*empty*/;
+        pthread_mutex_unlock(&c->mtx);
+        if (!op)
+            gate_remove_abandoned(c);
+        if (!ready)
+            continue;
+        // It stays in the list, so that no other thread forks meanwhile. But another
+        // thread can drop the last reference to the context, and run the GC.
+        c->pins++;
+        // Doesn't run the function if there's a pending interrupt. The other functions
+        // that release the GVL would raise it here.
+        p = rb_nogvl(context_end_abandoned_calls, c, NULL, NULL, RB_NOGVL_INTR_FAIL);
+        if (!--c->pins && c->free_when_unpinned)
+            context_free(c);
+        if (!p)
+            return;
+        next = gate.abandoned; // can be different now
     }
-    context_wake_waiter(c);
-    pthread_mutex_unlock(&c->mtx);
-    RB_GC_GUARD(thread);
 }
 
 // Called with |c->mtx| held. Returns EINTR after a while if it has to wait, so that
-// the caller can call context_check_owner.
+// the caller can call gate_check_threads.
 static int context_begin_call(Context *c, struct rendezvous_nogvl *a)
 {
     struct timespec deadline;
@@ -2219,6 +2690,8 @@ next:
                 return (void *)(intptr_t)r;
             }
         }
+        if (a->attach_id >= 0)
+            atomic_store(&a->op->attach_sent, 1);
         hand_over(c, &c->to_v8);
     }
     while (!c->res_ready && !atomic_load(&a->interrupted) && !atomic_load(&c->quit))
@@ -2295,6 +2768,10 @@ static VALUE rendezvous_no_des_body1(VALUE arg)
     void *r;
 
     a->op = operation_new(&a->op_holder);
+    buf_move(a->req, &a->op->req);
+    a->req = &a->op->req;
+    if (a->attach_id >= 0)
+        operation_track_attach(a->op, a->context, a->attach_id);
     gate_enter(a->op, /*ends_others*/0);
     if ((err = context_fork_error(a->context)))
         rb_raise(fork_error, "%s", err);
@@ -2309,8 +2786,11 @@ static VALUE rendezvous_no_des_body1(VALUE arg)
         rb_thread_check_ints();
         if (a->op->pid != getpid())
             return LONG2NUM(RENDEZVOUS_FORKED);
-        if (!a->started)
-            context_check_owner(a->context);
+        if (!a->started) {
+            gate_check_threads();
+            if (a->op->pid != getpid())
+                return LONG2NUM(RENDEZVOUS_FORKED);
+        }
     }
 }
 
@@ -2341,6 +2821,9 @@ static VALUE jump(VALUE state)
     return Qnil;
 }
 
+static void context_free_proc(Context *c, long id);
+static void context_collect_procs(Context *c);
+
 static VALUE rendezvous_no_des_ensure(VALUE arg)
 {
     struct rendezvous_nogvl *a = (void *)arg;
@@ -2362,14 +2845,24 @@ static VALUE rendezvous_no_des_ensure(VALUE arg)
             jump_tag = state; // the last one wins, like in a ruby ensure block
         }
     }
-    operation_finish(&a->op_holder);
-    buf_reset(a->req);
+    if (!a->op) {
+        buf_reset(a->req);
+        if (a->attach_id >= 0) {
+            context_free_proc(a->context, a->attach_id);
+            a->attach_id = -1;
+        }
+    } else {
+        operation_finish(&a->op_holder);
+        if (a->attach_id >= 0 && !default_platform_inherited() &&
+            (!single_threaded || a->context->single_threaded_pid == getpid()))
+            context_collect_procs(a->context);
+    }
     if (jump_tag)
         rb_jump_tag(jump_tag);
     return Qnil;
 }
 
-static VALUE rendezvous_no_des(Context *c, Buf *req, Buf *res)
+static VALUE rendezvous_no_des(Context *c, Buf *req, Buf *res, int32_t attach_id)
 {
     const char *err;
     int r;
@@ -2378,10 +2871,14 @@ static VALUE rendezvous_no_des(Context *c, Buf *req, Buf *res)
 
     if (!c->initialized) {
         buf_reset(req);
+        if (attach_id >= 0)
+            context_free_proc(c, attach_id);
         rb_raise(mini_racer_error, "uninitialized context");
     }
     if (atomic_load(&c->quit)) {
         buf_reset(req);
+        if (attach_id >= 0)
+            context_free_proc(c, attach_id);
         rb_raise(context_disposed_error, "disposed context");
     }
     buf_init(res);
@@ -2392,6 +2889,7 @@ static VALUE rendezvous_no_des(Context *c, Buf *req, Buf *res)
     a.started = 0;
     a.finished = 0;
     a.killed = 0;
+    a.attach_id = attach_id;
     a.op = NULL;
     a.op_holder = Qnil;
     a.exception = Qnil;
@@ -2399,6 +2897,8 @@ static VALUE rendezvous_no_des(Context *c, Buf *req, Buf *res)
                    rendezvous_no_des_ensure, (VALUE)&a);
     RB_GC_GUARD(a.op_holder);
     r = NUM2INT(rv);
+    if (r != RENDEZVOUS_FORKED)
+        context_collect_procs(c);
     if (r == ECANCELED)
         rb_raise(context_disposed_error, "disposed context");
     if (r == RENDEZVOUS_BUSY)
@@ -2415,15 +2915,24 @@ static VALUE rendezvous_no_des(Context *c, Buf *req, Buf *res)
     return a.exception;
 }
 
+static void check_response_size(Buf *res)
+{
+    if (!is_too_big(res))
+        return;
+    buf_reset(res);
+    rb_raise(internal_error, "response is too big or out of memory");
+}
+
 // send request to & receive reply from v8 thread; takes ownership of |req|
 // can raise exceptions and longjmp away but won't leak |req|
-static VALUE rendezvous1(Context *c, Buf *req, int transcode_latin1)
+static VALUE rendezvous2(Context *c, Buf *req, int transcode_latin1, int32_t attach_id)
 {
     VALUE r;
     Buf res = {0}; // clears what functions left here since clear_stack
     int exc;
 
-    r = rendezvous_no_des(c, req, &res); // takes ownership of |req|
+    r = rendezvous_no_des(c, req, &res, attach_id); // takes ownership of |req|
+    check_response_size(&res);
     // if js land didn't handle exception from ruby callback, re-raise it now
     if (res.len == 1 && *res.buf == 'e') {
         buf_reset(&res);
@@ -2439,6 +2948,11 @@ static VALUE rendezvous1(Context *c, Buf *req, int transcode_latin1)
     if (exc)
         rb_jump_tag(exc);
     return r;
+}
+
+static VALUE rendezvous1(Context *c, Buf *req, int transcode_latin1)
+{
+    return rendezvous2(c, req, transcode_latin1, -1);
 }
 
 static VALUE rendezvous(Context *c, Buf *req)
@@ -2546,6 +3060,8 @@ static VALUE context_alloc(VALUE klass)
         rb_memerror();
     procs = rb_ary_new();
     c->procs = procs;
+    c->free_proc = -1;
+    buf_init(&c->freed_ids);
     buf_init(&c->snapshot);
     buf_init(&c->req);
     buf_init(&c->res);
@@ -2634,7 +3150,7 @@ static void *context_free_do(void *arg)
     } else {
         pthread_mutex_unlock(&c->mtx);
     }
-    if (c->pst)
+    if (c->pst) // else the thread did it
         engine_api.v8_single_threaded_dispose(c->pst);
     pthread_mutex_lock(&c->mtx);
     context_destroy(c);
@@ -2646,6 +3162,17 @@ static void context_free(void *arg)
     Context *c;
 
     c = arg;
+    if (c->pins) {
+        c->free_when_unpinned = 1;
+        return;
+    }
+    while (c->pending_attaches) {
+        Operation *op = c->pending_attaches;
+        c->pending_attaches = op->next_attach;
+        op->attach_context = NULL;
+        op->next_attach = NULL;
+    }
+    gate_remove_abandoned(c);
     if (!c->initialized) {
         pthread_mutex_lock(&c->mtx);
         context_destroy(c);
@@ -2661,9 +3188,13 @@ static void context_free(void *arg)
     } else {
         pthread_mutex_lock(&c->mtx);
         context_clear_calls(c);
-        atomic_store(&c->quit, 2); // 2 = v8 thread frees
-        wakeup_send(&c->to_v8);
-        pthread_mutex_unlock(&c->mtx);
+        atomic_store(&c->quit, 2);
+        if (c->v8_thread_exited) {
+            context_destroy(c);
+        } else {
+            wakeup_send(&c->to_v8); // the v8 thread frees it
+            pthread_mutex_unlock(&c->mtx);
+        }
     }
 }
 
@@ -2673,6 +3204,7 @@ static void context_abandon(Context *c)
     buf_reset(&c->req);
     buf_reset(&c->res);
     buf_reset(&c->v8_req);
+    buf_reset(&c->freed_ids);
     free(c);
 }
 
@@ -2690,6 +3222,7 @@ static void context_destroy(Context *c)
     buf_reset(&c->req);
     buf_reset(&c->res);
     buf_reset(&c->v8_req);
+    buf_reset(&c->freed_ids);
     free(c);
 }
 
@@ -2704,7 +3237,7 @@ static void context_mark(void *arg)
 static size_t context_size(const void *arg)
 {
     const Context *c = arg;
-    return sizeof(*c);
+    return sizeof(*c) + atomic_load(&((Context *)c)->snapshot_size);
 }
 
 // Ruby scans the C stack for references, even the parts that functions reserve but
@@ -2724,29 +3257,91 @@ static inline __attribute__((always_inline)) void clear_stack(void)
         buf[i] = 0;
 }
 
+// Raises if |s| has an error, because V8 can't read a request that is incomplete.
+static void check_request(Ser *s)
+{
+    if (!*s->err)
+        return;
+    ser_reset(s);
+    rb_raise(runtime_error, "%s", s->err);
+}
+
+// Called with GVL held.
+static void context_free_proc(Context *c, long id)
+{
+    if (id < 0 || id >= RARRAY_LEN(c->procs))
+        return; // disposed
+    rb_ary_store(c->procs, id, LONG2FIX(c->free_proc));
+    c->free_proc = id;
+}
+
+// Lets go of callbacks that V8 garbage collected. Called with GVL held.
+static void context_collect_procs(Context *c)
+{
+    int32_t id;
+    Buf ids;
+    uint32_t i;
+
+    if (!atomic_load(&c->has_freed_ids))
+        return;
+    pthread_mutex_lock(&c->mtx);
+    atomic_store(&c->has_freed_ids, 0);
+    buf_move(&c->freed_ids, &ids);
+    pthread_mutex_unlock(&c->mtx);
+    for (i = 0; i < ids.len; i += sizeof(id)) {
+        memcpy(&id, &ids.buf[i], sizeof(id));
+        context_free_proc(c, id);
+    }
+    buf_reset(&ids);
+}
+
+static long context_add_proc(Context *c, VALUE proc)
+{
+    long id;
+
+    if ((id = c->free_proc) >= 0) {
+        c->free_proc = FIX2LONG(rb_ary_entry(c->procs, id));
+        rb_ary_store(c->procs, id, proc);
+        return id;
+    }
+    id = RARRAY_LEN(c->procs);
+    if (id > INT32_MAX)
+        rb_raise(runtime_error, "too many callbacks");
+    rb_ary_push(c->procs, proc);
+    return id;
+}
+
 static __attribute__((noinline))
 VALUE context_attach1(VALUE self, VALUE name, VALUE proc)
 {
+    const char *err;
     Context *c;
     VALUE e, r = Qnil;
     Ser s;
-    long id;
+    int32_t id = 0;
 
     TypedData_Get_Struct(self, Context, &context_type, c);
     if (!c->initialized)
         rb_raise(mini_racer_error, "uninitialized context");
-    id = RARRAY_LEN(c->procs);
-    if (id > INT32_MAX)
-        rb_raise(runtime_error, "too many callbacks");
-    // request is (A)ttach, [name, id] array
-    ser_init1(&s, 'A');
-    ser_array_begin(&s, 2);
+    if (atomic_load(&c->quit))
+        rb_raise(context_disposed_error, "disposed context");
+    if ((err = context_fork_error(c)))
+        rb_raise(fork_error, "%s", err);
+    Check_Type(name, T_STRING);
+    context_collect_procs(c);
+    id = (int32_t)context_add_proc(c, proc);
+    // request is (A)ttach, native-endian id, name
+    ser_init0(&s);
+    w_byte(&s, 'A');
+    w(&s, &id, sizeof(id));
+    ser_header(&s);
     add_string(&s, name);
-    ser_int(&s, id);
-    ser_array_end(&s, 2);
-    rb_ary_push(c->procs, proc);
-    // response is an exception or undefined
-    e = rendezvous(c, &s.b);
+    if (*s.err) {
+        context_free_proc(c, id);
+        check_request(&s);
+    }
+    // response is an exception or undefined; rendezvous2 owns |s.b| and |id| until sent
+    e = rendezvous2(c, &s.b, /*transcode_latin1*/1, id);
     handle_exception(self, e);
     return RB_GC_GUARD(r); // not a constant; see clear_stack
 }
@@ -2768,6 +3363,7 @@ static void *context_dispose_do(void *arg)
     struct context_dispose_arg *a = arg;
     Context *c = a->c;
     Operation *owner;
+    int r;
 
     if (a->op->pid != getpid())
         return (void *)(intptr_t)EBUSY; // a signal handler forked
@@ -2779,6 +3375,11 @@ static void *context_dispose_do(void *arg)
         return (void *)(intptr_t)EBUSY;
     }
     if (!atomic_load(&c->quit)) { // else another thread got here first
+        // Only that thread can free |c->pst|. If it can't start, ruby can try again later.
+        if (single_threaded && c->pst && (r = single_threaded_runner_start(c))) {
+            pthread_mutex_unlock(&c->mtx);
+            return (void *)(intptr_t)r;
+        }
         atomic_store(&c->quit, 1);
         if (c->pst)
             engine_api.v8_terminate_execution(c->pst);
@@ -2793,8 +3394,9 @@ static void *context_dispose_do(void *arg)
             wakeup_send(&c->to_ruby);
         }
     }
-    // no thread may be left when this returns, or it's not safe to fork
-    while (c->single_threaded_thr_started)
+    // No thread may be left when this returns, or it's not safe to fork. V8 can't need
+    // the ruby thread of a callback here: host_v8_roundtrip stops waiting for it.
+    while (single_threaded ? c->single_threaded_thr_started : !c->v8_thread_exited)
         wakeup_wait(c, &c->to_ruby, NULL);
     pthread_mutex_unlock(&c->mtx);
     return NULL;
@@ -2813,7 +3415,7 @@ static VALUE context_dispose_body(VALUE arg)
     }
     if ((err = context_fork_error(a->c)))
         rb_raise(fork_error, "%s", err);
-    // no unblock function: it already stops v8, so it doesn't wait for long
+    // no unblock function: it stops v8 first, so it doesn't wait for long
     p = rb_thread_call_without_gvl(context_dispose_do, a, NULL, NULL);
     return INT2FIX((int)(intptr_t)p);
 }
@@ -2838,6 +3440,9 @@ static VALUE context_dispose(VALUE self)
     RB_GC_GUARD(self); // other threads can run the gc while this one waits
     if (r)
         rb_raise(runtime_error, "context dispose: %s", strerror(r));
+    // V8 doesn't need the callbacks anymore, see also rendezvous_callback_do.
+    rb_ary_clear(c->procs);
+    c->free_proc = -1;
     maps = rb_ivar_get(self, rb_intern("@source_maps"));
     if (!NIL_P(maps))
         rb_funcall(maps, rb_intern("clear"), 0);
@@ -2867,9 +3472,11 @@ static VALUE context_stop(VALUE self)
 static __attribute__((noinline))
 VALUE context_call_common(int argc, VALUE *argv, VALUE self, char op)
 {
+    struct callback_serialize_args sa;
     VALUE name, args;
     VALUE a, e;
     Context *c;
+    int state;
     Ser s;
 
     TypedData_Get_Struct(self, Context, &context_type, c);
@@ -2878,7 +3485,15 @@ VALUE context_call_common(int argc, VALUE *argv, VALUE self, char op)
     rb_ary_unshift(args, name);
     // request is (C)all or (D) call_await, [name, args...] array
     ser_init1(&s, op);
-    if (serialize(&s, args)) {
+    // can raise, for example if an argument's to_time does
+    sa.ser = &s;
+    sa.value = args;
+    a = rb_protect(callback_serialize, (VALUE)&sa, &state);
+    if (state) {
+        ser_reset(&s);
+        rb_jump_tag(state);
+    }
+    if (NUM2INT(a)) {
         ser_reset(&s);
         rb_raise(runtime_error, "Context.call: %s", s.err);
     }
@@ -2938,6 +3553,7 @@ VALUE context_eval_common(int argc, VALUE *argv, VALUE self, char op)
     add_string(&s, source);
     ser_bool(&s, is_module);
     ser_array_end(&s, 3);
+    check_request(&s);
     // response is [result, errname] array
     a = rendezvous(c, &s.b); // takes ownership of |s.b|
     check_response_type(a, T_ARRAY);
@@ -3011,7 +3627,8 @@ VALUE context_heap_snapshot1(VALUE self)
     TypedData_Get_Struct(self, Context, &context_type, c);
     buf_init(&req);
     buf_putc(&req, 'H');              // (H)eap snapshot, returns plain bytes
-    rendezvous_no_des(c, &req, &res); // takes ownership of |req|
+    rendezvous_no_des(c, &req, &res, -1); // takes ownership of |req|
+    check_response_size(&res);
     return rb_ensure(heap_snapshot_to_str, (VALUE)&res,
                      buf_reset_ensure, (VALUE)&res);
 }
@@ -3032,9 +3649,11 @@ VALUE context_run_jobs(VALUE self, char op)
     TypedData_Get_Struct(self, Context, &context_type, c);
     buf_init(&b);
     buf_putc(&b, op);
-    result = rendezvous(c, &b); // nil or bool, [result, err] on rejection
-    if (RB_TYPE_P(result, T_ARRAY))
+    result = rendezvous(c, &b); // nil or bool, [result, err] on error
+    if (RB_TYPE_P(result, T_ARRAY)) {
         handle_exception(self, rb_ary_pop(result));
+        result = rb_ary_pop(result);
+    }
     return result;
 }
 
@@ -3060,7 +3679,7 @@ VALUE context_low_memory_notification1(VALUE self)
     TypedData_Get_Struct(self, Context, &context_type, c);
     buf_init(&req);
     buf_putc(&req, 'L');              // (L)ow memory notification, returns nothing
-    rendezvous_no_des(c, &req, &res); // takes ownership of |req|
+    rendezvous_no_des(c, &req, &res, -1); // takes ownership of |req|
     buf_reset(&res);
     return RB_GC_GUARD(r); // not a constant; see clear_stack
 }
@@ -3315,6 +3934,7 @@ static VALUE context_initialize(int argc, VALUE *argv, VALUE self)
 init:
     if ((err = context_fork_error(c)))
         rb_raise(fork_error, "%s", err);
+    atomic_store(&c->snapshot_size, c->snapshot.len);
     if (single_threaded) {
         void *pst = NULL;
         v8_once_init();
@@ -3395,6 +4015,7 @@ static VALUE snapshot_initialize(int argc, VALUE *argv, VALUE self)
     // request is snapsho(T), "code"
     ser_init1(&s, 'T');
     add_string(&s, code);
+    check_request(&s);
     // response is [arraybuffer, error]
     a = rendezvous1(c, &s.b, /*transcode_latin1*/0); // don't mangle snapshot binary data
     context_dispose(cv);
@@ -3425,6 +4046,7 @@ static VALUE snapshot_warmup(VALUE self, VALUE arg)
     ser_string8(&s, (const uint8_t *)RSTRING_PTR(ss->blob), RSTRING_LENINT(ss->blob));
     add_string(&s, arg);
     ser_array_end(&s, 2);
+    check_request(&s);
     // response is [arraybuffer, error]
     a = rendezvous1(c, &s.b, /*transcode_latin1*/0); // don't mangle snapshot binary data
     context_dispose(cv);
@@ -3584,6 +4206,7 @@ static VALUE mini_racer_load_engine(VALUE self, VALUE path_val,
     host.v8_dispatch = host_v8_dispatch;
     host.v8_reply = host_v8_reply;
     host.v8_roundtrip = host_v8_roundtrip;
+    host.v8_callback_freed = host_v8_callback_freed;
 
     memset(&api, 0, sizeof(api));
     api.magic = MINI_RACER_ENGINE_ABI_MAGIC;

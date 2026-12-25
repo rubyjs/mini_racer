@@ -1,3 +1,19 @@
+- Unreleased
+  - Return only the bytes of a typed array or `DataView` that covers a part of its `ArrayBuffer` on CRuby, instead of the whole buffer
+  - `Context#dispose` now frees V8's memory, its thread and the attached Ruby callbacks before it returns on CRuby, instead of when the `Context` is garbage collected
+  - Free Ruby callbacks that JavaScript can't call anymore on CRuby, for example after `Context#attach` replaced them, and don't keep those that failed to attach
+  - Fix `MiniRacer.pause` and other calls crashing or hanging CRuby after a fiber that was suspended inside of `MiniRacer.pause` is garbage collected, or after the thread of a fiber that was suspended there or in a Ruby callback has ended
+  - Fix memory leaks on CRuby when converting an argument of `Context#call` raises an exception, and when promise rejections are handled late with `raise_on_unhandled_rejection: true`. The result of a Ruby callback is now freed when the call ends
+  - Fix `Context#stop` during `Context#attach` or `Context#perform_microtask_checkpoint` ending the next evaluation too on CRuby, and scripts running on after a stop or timeout ended a nested `Context#perform_microtask_checkpoint` or `Context#pump_message_loop`
+  - `Context#stop` now ends a `Context#attach` on CRuby even if it comes during another call that a getter or setter makes, like for `Context#eval`. `max_memory` now also applies to V8's heap and `ArrayBuffer`s together during `Context#attach`
+  - Raise `MiniRacer::RuntimeError` on CRuby, instead of `MiniRacer::InternalError`, when a getter or setter that `Context#attach` runs throws a JavaScript error
+  - Raise JavaScript errors from `FinalizationRegistry` callbacks as `MiniRacer::RuntimeError` in `Context#pump_message_loop` on CRuby, instead of printing them
+  - Raise `MiniRacer::RuntimeError` on CRuby, instead of `MiniRacer::ContextDisposedError`, when JavaScript throws an exception again that a Ruby callback raised during an earlier nested call
+  - Fix garbage collection after a `MiniRacer::V8OutOfMemoryError` ending the evaluation that would free the memory on CRuby
+  - Raise the original exception on CRuby if a Ruby callback fails while `Context#attach` runs a getter or setter, or in a `FinalizationRegistry` callback during `Context#pump_message_loop`
+  - Raise an exception on CRuby when a request or response is too big or memory runs out, instead of aborting or using incomplete data
+  - Stop waking up idle CRuby contexts again and again with `ensure_gc_after_idle:`
+
 - 0.23.0.pre6 - 24-12-2026
   - Make short `Context#eval` and `Context#call` calls and Ruby callbacks more than twice as fast on CRuby, and about 7 times as fast with `timeout:` (on x86-64 Linux). The Ruby and V8 threads now briefly watch for each other's answer before they sleep, and the waiting Ruby thread enforces the timeout, instead of a new thread for each call
   - Create contexts in about 30% less time on CRuby (25% with a snapshot), and with about 90 KB less memory, which also counts less toward `max_memory`. The second V8 context that MiniRacer needs for values V8 can't clone, and for `capture_error_values: true`, is now only created when it's needed

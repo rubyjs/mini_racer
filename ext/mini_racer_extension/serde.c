@@ -24,7 +24,18 @@ static void des_string8(void *arg, const uint8_t *s, size_t n);
 // des_string16: |s| is not word aligned
 // des_string16: |n| is in bytes, not code points
 static void des_string16(void *arg, const void *s, size_t n);
-static void des_arraybuffer(void *arg, const void *s, size_t n);
+static void des_arraybuffer(void *arg, const void *s, size_t n, bool is_rab);
+// Where a view is in its buffer
+typedef struct View {
+    uint64_t offset, len; // in bytes
+    size_t elem_size;
+    bool is_length_tracking; // up to the end of the buffer; |len| is zero
+    bool is_backed_by_rab;   // the buffer is resizable
+} View;
+// A view of a new buffer, or of the one that has object ID |id|
+static void des_arraybuffer_view(void *arg, const void *s, size_t n, bool is_rab,
+                                 const View *v);
+static void des_object_ref_view(void *arg, uint32_t id, const View *v);
 static void des_array_begin(void *arg);
 static void des_array_end(void *arg);
 // called if e.g. an array object has named properties
@@ -35,7 +46,7 @@ static void des_object_end(void *arg);
 static void des_map_begin(void *arg);
 static void des_map_end(void *arg);
 // A JS receiver decoded as a scalar still takes an object ID. Each call
-// reserves one ID for the next value (two for a new buffer with a view).
+// reserves one ID for the next value.
 static void des_ref_next(void *arg);
 static void des_object_ref(void *arg, uint32_t id);
 static void des_error_begin(void *arg);
@@ -219,9 +230,8 @@ static void ser_init0(Ser *s)
     buf_init(&s->b);
 }
 
-static inline void ser_init(Ser *s)
+static void ser_header(Ser *s)
 {
-    ser_init0(s);
     w_byte(s, MINI_RACER_WIRE_VERSION_TAG);
     w_varint(s, MINI_RACER_WIRE_FORMAT_VERSION);
 }
@@ -230,8 +240,7 @@ static void ser_init1(Ser *s, uint8_t c)
 {
     ser_init0(s);
     w_byte(s, c);
-    w_byte(s, MINI_RACER_WIRE_VERSION_TAG);
-    w_varint(s, MINI_RACER_WIRE_FORMAT_VERSION);
+    ser_header(s);
 }
 
 static void ser_reset(Ser *s)
@@ -416,6 +425,26 @@ static int des1_num(const uint8_t **p, const uint8_t *pe, double *d)
     return 0;
 }
 
+// Fails if |v| can't be a view of a buffer of |buf_len| bytes. |*len| is its real length.
+static int view_length(const View *v, uint64_t buf_len, bool is_rab, size_t *len)
+{
+    uint64_t n;
+
+    if (v->is_backed_by_rab != is_rab || (v->is_length_tracking && !is_rab))
+        return -1;
+    if (v->offset > buf_len)
+        return -1;
+    n = v->len;
+    if (v->is_length_tracking) {
+        n = buf_len - v->offset;
+        n -= n % v->elem_size; // like JS, that ignores the rest
+    }
+    if (n > buf_len - v->offset)
+        return -1;
+    *len = (size_t)n;
+    return 0;
+}
+
 static int des1(char (*err)[64], const uint8_t **p, const uint8_t *pe,
                 void *arg, int depth)
 {
@@ -518,15 +547,14 @@ again:
         has_buf = true;
         is_rab = (c == '~');
         *p += (size_t)u;
-        des_ref_next(arg); // backing buffer
     typed_array:
         {
             const uint8_t *q = *p;
             while (q < pe && *q == '\0')
                 q++;
             if (q < pe && *q == 'V') {
-                uint64_t view_tag, view_offset, view_len, view_flags;
-                size_t elem_size;
+                uint64_t view_tag, view_flags;
+                View v;
 
                 *p = q + 1;
                 if (r_varint(p, pe, &view_tag))
@@ -536,54 +564,52 @@ again:
                 case 'B': // Uint8Array
                 case 'C': // Uint8ClampedArray
                 case 'b': // Int8Array
-                    elem_size = 1;
+                    v.elem_size = 1;
                     break;
                 case 'W': // Uint16Array
                 case 'w': // Int16Array
                 case 'h': // Float16Array
-                    elem_size = 2;
+                    v.elem_size = 2;
                     break;
                 case 'D': // Uint32Array
                 case 'd': // Int32Array
                 case 'f': // Float32Array
-                    elem_size = 4;
+                    v.elem_size = 4;
                     break;
                 case 'Q': // BigUint64Array
                 case 'q': // BigInt64Array
                 case 'F': // Float64Array
-                    elem_size = 8;
+                    v.elem_size = 8;
                     break;
                 default:
                     return bail(err, "bad typed array");
                 }
-                if (r_varint64(p, pe, &view_offset)) // byteOffset
+                if (r_varint64(p, pe, &v.offset)) // byteOffset
                     goto bad_varint;
-                if (r_varint64(p, pe, &view_len)) // byteLength
+                if (r_varint64(p, pe, &v.len)) // byteLength
                     goto bad_varint;
                 if (r_varint(p, pe, &view_flags)) // flags, only non-zero when backed by RAB
                     goto bad_varint;
-                if (view_offset % elem_size != 0 || view_len % elem_size != 0)
+                if (v.offset % v.elem_size != 0 || v.len % v.elem_size != 0)
                     return bail(err, "bad typed array");
-                if (view_offset > UINT64_MAX - view_len)
+                v.is_length_tracking = (view_flags & 1u) != 0;
+                v.is_backed_by_rab = (view_flags & 2u) != 0;
+                // V8 always writes zero then, the length depends on the buffer.
+                if (v.is_length_tracking && v.len != 0)
                     return bail(err, "bad typed array");
-                if (has_buf) {
-                    bool is_length_tracking = (view_flags & 1u) != 0;
-                    bool is_backed_by_rab = (view_flags & 2u) != 0;
-                    if (view_offset > buf_len || view_len > buf_len - view_offset)
-                        return bail(err, "bad typed array");
-                    if ((is_length_tracking || is_backed_by_rab) && !is_rab)
-                        return bail(err, "bad typed array");
-                    if (is_rab && !is_backed_by_rab)
-                        return bail(err, "bad typed array");
-                }
-                // Views have distinct IDs, but Ruby gets the full backing string.
-                des_ref_next(arg);
+                if (has_buf)
+                    des_arraybuffer_view(arg, buf_ptr, (size_t)buf_len, is_rab, &v);
+                else
+                    des_object_ref_view(arg, u, &v);
+                break;
             }
         }
-        if (has_buf)
-            des_arraybuffer(arg, buf_ptr, (size_t)buf_len);
-        else
+        if (has_buf) {
+            des_ref_next(arg);
+            des_arraybuffer(arg, buf_ptr, (size_t)buf_len, is_rab);
+        } else {
             des_object_ref(arg, u);
+        }
         break;
     case 'a': // sparse array
         // total element count; ignored because we drop sparse entries

@@ -31,6 +31,37 @@ class MiniRacerMemorySafetyTest < Minitest::Test
       return 0 if n.zero?
       [n].sort_by { recurse(n - 1); [n].map { |x| x.to_s * 3 }; 0 }.size
     end
+
+    # Returns a suspended fiber whose thread has ended.
+    def orphan_fiber(&block)
+      Thread.new { Fiber.new(&block).tap(&:resume) }.value
+    end
+
+    # Runs a block that must not need to wait for anything.
+    def promptly(seconds = 5, &block)
+      thread = Thread.new(&block)
+      thread.report_on_exception = false
+      raise "did not finish in #{seconds} seconds" unless thread.join(seconds)
+      thread.value
+    end
+
+    def rss_mb
+      File.read("/proc/self/status")[/^VmRSS:\s*(\d+)/, 1].to_i / 1024.0
+    end
+
+    class Marker; end
+
+    # How many there are, not counting a few that the C stack can still refer to.
+    def assert_few_markers(max = 3)
+      3.times { GC.start }
+      count = ObjectSpace.each_object(Marker).count
+      raise "#{count} objects were not freed" if count > max
+    end
+
+    def callback(result)
+      marker = Marker.new
+      proc { marker && result }
+    end
   RUBY
 
   def assert_script(script, modes: %i[default single_threaded], timeout: 20)
@@ -1283,6 +1314,885 @@ class MiniRacerMemorySafetyTest < Minitest::Test
         result = context.eval("[1, () => {}, { a: 2, f() {} }]")
         raise "unexpected #{result.inspect}" unless result == [1, { "a" => 2 }]
       end
+    RUBY
+  end
+
+  # Ruby also frees a fiber that is suspended in MiniRacer.pause without running its
+  # ensure blocks.
+  def test_suspended_pauses_that_were_collected
+    assert_script <<~'RUBY'
+      context = MiniRacer::Context.new
+      drop_suspended_pauses = proc do
+        40.times do
+          enum = Enumerator.new { |y| MiniRacer.pause { y << 1; raise "resumed" } }
+          raise unless enum.next == 1
+        end
+      end
+      Thread.new(&drop_suspended_pauses).join
+      Fiber.new(&drop_suspended_pauses).resume
+      200.times { Fiber.new { recurse(60) }.resume }
+      4.times { GC.start }
+      200.times { Fiber.new { recurse(60) }.resume }
+
+      check(2, context.eval("1 + 1"))
+      check(:paused, MiniRacer.pause(timeout: 5) { :paused })
+      promptly do
+        check(3, context.eval("1 + 2"))
+        check(:paused, MiniRacer.pause(timeout: 5) { :paused })
+      end
+    RUBY
+  end
+
+  # The pause that was nested in the collected one still keeps other threads out.
+  def test_pause_goes_on_when_the_one_around_it_ends
+    assert_script <<~'RUBY'
+      context = MiniRacer::Context.new
+      blocked = proc do
+        thread = Thread.new { context.eval("1 + 1") }
+        raise "the pause has ended" if thread.join(0.1)
+        thread
+      end
+
+      outer = Fiber.new { MiniRacer.pause { Fiber.yield } }
+      outer.resume
+      thread =
+        MiniRacer.pause do
+          outer.resume
+          raise if outer.alive?
+          blocked.call
+        end
+      check(2, thread.value)
+
+      Fiber.new { Fiber.new { MiniRacer.pause { Fiber.yield } }.resume }.resume
+      200.times { Fiber.new { recurse(60) }.resume }
+      thread = MiniRacer.pause { 4.times { GC.start }; blocked.call }
+      200.times { Fiber.new { recurse(60) }.resume }
+      4.times { GC.start }
+      check(2, promptly { thread.value })
+    RUBY
+  end
+
+  def test_pause_of_a_thread_that_ended
+    assert_script <<~'RUBY'
+      context = MiniRacer::Context.new
+      fibers =
+        3.times.map do
+          fiber = orphan_fiber { MiniRacer.pause { Fiber.yield } }
+          check(2, promptly { context.eval("1 + 1") })
+          fiber
+        end
+      fibers << orphan_fiber { MiniRacer.pause { MiniRacer.pause { Fiber.yield } } }
+      check(:paused, promptly { MiniRacer.pause(timeout: 0) { :paused } })
+      check(:paused, MiniRacer.pause(timeout: 0) { :paused })
+      check(2, context.eval("1 + 1"))
+      raise unless fibers.all?(&:alive?)
+    RUBY
+  end
+
+  # Something still refers to the fibers, so the GC doesn't clean up after them.
+  def test_pause_after_the_thread_of_a_suspended_callback_ended
+    assert_script <<~'RUBY'
+      contexts = 3.times.map { MiniRacer::Context.new }
+      fibers =
+        contexts.map do |context|
+          context.attach("suspend", proc { Fiber.yield })
+          context.attach("nested", proc { context.eval("suspend()") })
+          orphan_fiber do
+            context.eval("try { nested() } catch { while (true) {} }")
+          end
+        end
+      check(:paused, promptly { MiniRacer.pause(timeout: 5) { :paused } })
+      check(:paused, MiniRacer.pause(timeout: 0) { :paused })
+      contexts.each { |context| check(2, promptly { context.eval("1 + 1") }) }
+
+      # Also when the context was disposed, or used by another thread meanwhile.
+      fibers += contexts.map { |context| orphan_fiber { context.eval("nested()") } }
+      contexts[0].dispose
+      check(2, promptly { contexts[1].eval("1 + 1") })
+      check(:paused, promptly { MiniRacer.pause(timeout: 5) { :paused } })
+      raise unless fibers.all?(&:alive?)
+    RUBY
+  end
+
+  # All while other threads drop the fibers and contexts, and wait for the contexts too.
+  def test_pauses_that_end_calls_of_ended_threads_while_the_gc_frees_them
+    assert_script <<~'RUBY', timeout: 60
+      stop = false
+      # They sleep because a thread that is always busy keeps the GVL for 100 ms.
+      others = [
+        proc { GC.start },
+        proc { MiniRacer.pause(timeout: 20) { nil } }
+      ].map { |work| Thread.new { (work.call; sleep 0.001) until stop } }
+      60.times do |i|
+        context = MiniRacer::Context.new
+        context.attach("suspend", proc { Fiber.yield })
+        fiber = context.then { |c| orphan_fiber { c.eval("suspend()") } }
+        waiter = Thread.new(context) { |c| c.eval("1 + 1") } if i % 3 == 0
+        context.dispose if i % 3 == 1
+        fiber = nil if i.even?
+        context = nil
+        MiniRacer.pause(timeout: 20) { nil }
+        check(2, waiter.value) if waiter
+      end
+      stop = true
+      others.each(&:value)
+    RUBY
+  end
+
+  def test_fork_after_the_thread_of_a_suspended_callback_ended
+    skip "fork is not available" unless Process.respond_to?(:fork)
+    assert_script <<~'RUBY', modes: %i[single_threaded]
+      MiniRacer.install_fork_hooks!(timeout: 5)
+      context = MiniRacer::Context.new
+      context.attach("suspend", proc { Fiber.yield })
+      2.times do
+        fiber = orphan_fiber { context.eval("suspend()") }
+        pid =
+          fork do
+            Thread.new { sleep 5; exit!(9) }
+            check(2, context.eval("1 + 1"))
+            check(:paused, MiniRacer.pause(timeout: 1) { :paused })
+            context.dispose
+            exit!(0)
+          end
+        _, status = Process.wait2(pid)
+        raise "child failed: #{status.inspect}" unless status.success?
+        check(3, context.eval("1 + 2"))
+        raise unless fiber.alive?
+      end
+    RUBY
+  end
+
+  def test_exceptions_while_serializing_arguments_do_not_leak
+    skip "needs Linux" unless File.exist?("/proc/self/status")
+    assert_script <<~'RUBY'
+      class Boom
+        def initialize(&block) = @block = block
+        def to_time = @block.call
+      end
+
+      context = MiniRacer::Context.new
+      context.eval("function f() { return 42 }")
+      big = "x" * 4_000_000
+      error = ArgumentError.new("boom")
+      call =
+        proc do |method|
+          context.public_send(method, "f", big, Boom.new { raise error })
+          raise "expected an exception"
+        rescue ArgumentError => e
+          raise "wrong exception" unless e.equal?(error)
+        end
+      before = nil
+      110.times do |i|
+        before = rss_mb if i == 10
+        %i[call call_await].each(&call)
+        unless catch(:done) { context.call("f", big, Boom.new { throw :done, 1 }) } == 1
+          raise "expected the thrown value"
+        end
+      end
+      growth = rss_mb - before
+      raise "leaked #{growth} MB" if growth > 100
+      check(42, context.call("f", 1))
+    RUBY
+  end
+
+  # The 32-bit length of the response overflows, after a part of it was written.
+  def test_values_over_4_gib
+    unless ENV["BIG_MEMORY_TESTS"]
+      skip "needs over 10 GiB, set BIG_MEMORY_TESTS=1"
+    end
+    assert_script <<~'RUBY', modes: %i[default], timeout: 120
+      context = MiniRacer::Context.new
+      context.attach("f", proc { 1 })
+      context.eval("var a = new ArrayBuffer(2 ** 31), b = new ArrayBuffer(2 ** 31); 0")
+      begin
+        context.eval("[a, b]")
+        raise "expected an error"
+      rescue MiniRacer::InternalError => e
+        raise unless e.message.include?("too big")
+      end
+      js = "try { f(a, b) } catch (e) { e instanceof RangeError && e.message }"
+      raise unless context.eval(js).include?("too big")
+      raise unless context.eval("f()") == 1
+
+      # The same in a nested call. The callback handles it, and V8 gets its result.
+      context.eval("function big() { return [a, b] }; 0")
+      context.attach("nested", proc do |method, source|
+        context.public_send(method, source)
+      rescue MiniRacer::InternalError => e
+        e.message.include?("too big") ? "rescued #{method}" : e.message
+      end)
+      [%w[eval big()], %w[call big]].each do |method, source|
+        result = context.eval("[nested(#{method.dump}, #{source.dump}), 1 + 1]")
+        raise "unexpected #{result.inspect}" unless result == ["rescued #{method}", 2]
+      end
+    RUBY
+  end
+
+  def test_dispose_frees_v8_memory_right_away
+    skip "needs Linux" unless File.exist?("/proc/self/status")
+    assert_script <<~'RUBY'
+      dispose = {
+        thread: :dispose.to_proc,
+        fiber: proc { |context| Fiber.new { context.dispose }.resume },
+        # doesn't have a thread for V8 yet in single-threaded mode
+        unused: :dispose.to_proc
+      }
+      contexts =
+        dispose.map do |kind, dispose_context|
+          context = MiniRacer::Context.new
+          before = rss_mb
+          unless kind == :unused
+            context.eval("var big = new Uint8Array(100_000_000).fill(1); 0")
+            raise "expected V8 to use memory" if rss_mb - before < 90
+          end
+          dispose_context.call(context)
+          growth = rss_mb - before
+          raise "#{kind}: V8 still has #{growth} MB" if growth > 30
+          context
+        end
+      contexts.each do |context|
+        context.dispose
+        begin
+          context.eval("1")
+          raise "expected an error"
+        rescue MiniRacer::ContextDisposedError
+        end
+      end
+    RUBY
+  end
+
+  def test_disposed_contexts_have_no_threads_and_callbacks
+    skip "needs Linux" unless File.directory?("/proc/self/task")
+    assert_script <<~'RUBY'
+      threads = -> { Dir.children("/proc/self/task").size }
+      snapshot = MiniRacer::Snapshot.new("var a = 1")
+      MiniRacer::Context.new.dispose
+      before = threads.call
+      contexts =
+        30.times.map do
+          context = MiniRacer::Context.new(snapshot: snapshot)
+          context.attach("f", callback(41))
+          check(42, context.eval("a + f()"))
+          context.dispose
+          context
+        end
+      # A thread can still be listed for a moment after it ended.
+      100.times { sleep 0.01 if threads.call > before }
+      raise "#{threads.call - before} threads are left" if threads.call > before
+      assert_few_markers
+      raise unless contexts.size == 30
+    RUBY
+  end
+
+  def test_dispose_while_other_threads_use_and_dispose_the_context
+    assert_script <<~'RUBY', timeout: 60
+      60.times do |i|
+        context = MiniRacer::Context.new(timeout: i.odd? ? 1000 : 0)
+        context.attach("f", proc { sleep 0.0005; 1 })
+        users =
+          4.times.map do |j|
+            Thread.new do
+              loop { context.eval(j.zero? ? "while (true) f()" : "f()") }
+            rescue MiniRacer::ContextDisposedError
+              :disposed
+            end
+          end
+        killed = Thread.new { context.eval("while (true) f()") rescue nil }
+        stopper = Thread.new { 5.times { context.stop rescue nil; sleep 0.0002 } }
+        sleep 0.002 * rand
+        killed.kill
+        3.times.map { Thread.new { context.dispose } }.each { |t| promptly { t.join } }
+        users.each do |user|
+          result = promptly { user.value rescue $! }
+          next if result == :disposed
+          raise result unless MiniRacer::ScriptTerminatedError === result
+        end
+        [killed, stopper].each(&:join)
+        MiniRacer.pause(timeout: 5) { nil }
+      end
+    RUBY
+  end
+
+  def test_callbacks_that_were_replaced_are_freed
+    assert_script <<~'RUBY'
+      context = MiniRacer::Context.new
+      context.attach("f", callback("saved"))
+      context.attach("o.f", callback("old"))
+      context.eval("const saved = f; 0")
+      1000.times { |i| context.attach("f", callback(i)) }
+      200.times { |i| context.attach("o.f", callback(i)) }
+      # No JavaScript ran meanwhile, and nothing asked V8 for a GC.
+      assert_few_markers(50)
+      check(["saved", 999, 199], context.eval("[saved(), f(), o.f()]"))
+
+      context.eval("delete globalThis.f; delete o.f; 0")
+      context.low_memory_notification
+      assert_few_markers(4)
+      check("saved", context.eval("saved()"))
+
+      # The ids get used again, but not the one of the callback that JS saved.
+      100.times { |i| context.attach("g#{i}", callback(i)) }
+      results = context.eval("[saved(), ...Array.from({length: 100}, (_, i) => globalThis['g' + i]())]")
+      raise "wrong callbacks: #{results}" unless results == ["saved", *0...100]
+    RUBY
+  end
+
+  def test_callback_that_is_collected_while_it_runs
+    assert_script <<~'RUBY'
+      context = MiniRacer::Context.new
+      collect = proc do |value|
+        context.attach("f", callback(:new))
+        context.low_memory_notification
+        20.times { |i| context.attach("f", callback(i)) }
+        3.times { GC.start }
+        "#{value} #{context.eval("f()")}"
+      end
+      100.times do
+        context.attach("f", collect)
+        js = "(() => { const g = f; delete globalThis.f; globalThis.f = 0; return g })()('done')"
+        raise unless context.eval(js) == "done 19"
+      end
+    RUBY
+  end
+
+  def test_failed_attach_does_not_keep_the_callback
+    assert_script <<~'RUBY'
+      context = MiniRacer::Context.new
+      context.eval(<<~JS)
+        Object.defineProperty(globalThis, "getter", { get() { throw new Error("no") } })
+        Object.defineProperty(globalThis, "setter", { set(f) { globalThis.saved = f; throw new Error("no") } })
+        globalThis.frozen = Object.freeze({}); 0
+      JS
+      attach = proc do |name, result|
+        context.attach(name, callback(result))
+        raise "expected an error"
+      rescue MiniRacer::RuntimeError
+      end
+      200.times do |i|
+        attach.call("getter.f", i)
+        attach.call("setter", i)
+        begin
+          context.attach(:not_a_string, callback(i))
+          raise "expected an error"
+        rescue TypeError
+        end
+      end
+      # JS can still have the callback after its setter failed.
+      check(199, context.eval("saved()"))
+      context.eval("saved = null")
+      context.low_memory_notification
+      assert_few_markers
+
+      100.times { context.attach("frozen.f", callback(1)) }
+      raise unless context.eval("typeof globalThis.frozen.f === 'undefined'")
+      context.low_memory_notification
+      assert_few_markers
+
+      context.dispose
+      100.times do
+        context.attach("f", callback(1))
+        raise "expected an error"
+      rescue MiniRacer::ContextDisposedError
+      end
+      assert_few_markers
+    RUBY
+  end
+
+  def test_large_callback_result_is_freed_after_the_call
+    skip "needs Linux" unless File.exist?("/proc/self/status")
+    assert_script <<~'RUBY'
+      context = MiniRacer::Context.new
+      context.attach("big", proc { "x" * 100_000_000 })
+      context.eval("0")
+      before = rss_mb
+      check(100_000_000, context.eval("big().length"))
+      context.low_memory_notification
+      GC.start
+      growth = rss_mb - before
+      raise "still uses #{growth} MB" if growth > 50
+    RUBY
+  end
+
+  # The V8 thread used to wake up again and again to look for something to collect.
+  def test_idle_context_stays_asleep_after_its_gc
+    skip "needs Linux" unless File.directory?("/proc/self/task")
+    assert_script <<~'RUBY', modes: %i[default]
+      switches = proc do
+        Dir["/proc/self/task/*/status"].sum do |file|
+          File.read(file)[/^voluntary_ctxt_switches:\s*(\d+)/, 1].to_i
+        end
+      end
+      context = MiniRacer::Context.new(ensure_gc_after_idle: 1)
+      used = context.heap_stats[:used_heap_size]
+      context.eval("'#{"x" * 10_000_000}'; 0")
+      sleep 0.3
+      before = switches.call
+      sleep 0.5
+      count = switches.call - before
+      raise "woke up #{count} times" if count > 100
+      raise "expected a GC" if context.heap_stats[:used_heap_size] - used > 1_000_000
+    RUBY
+  end
+
+  # Creating a callback can run V8's GC, which removes others from the same list.
+  def test_callbacks_that_are_collected_while_v8_allocates
+    assert_script <<~'RUBY'
+      MiniRacer::Platform.set_flags!(
+        :gc_global,
+        :no_incremental_marking,
+        :no_opt,
+        max_semi_space_size: 1,
+        min_semi_space_size: 1
+      )
+      context = MiniRacer::Context.new
+      context.attach("kept", callback("kept"))
+      context.eval(<<~JS)
+        let last;
+        // Allocates 8 bytes per unit.
+        function fill(units) {
+          for (; units > 500; units -= 500) last = new Array(994);
+          last = new Array(units * 2);
+        }
+      JS
+      # Uses up most of the memory that V8 can allocate before its next GC. Returns whether
+      # that was too much.
+      fill = proc do |units|
+        context.low_memory_notification
+        8.times { |i| context.attach("f", callback(i)) }
+        before = context.heap_stats[:used_heap_size]
+        context.call("fill", units)
+        context.heap_stats[:used_heap_size] < before + units * 4
+      end
+      low, high = 1000, 1_000_000
+      while high - low > 1
+        middle = (low + high) / 2
+        fill.call(middle) ? high = middle : low = middle
+      end
+      # So one of these runs the GC during each allocation that attach makes.
+      2.times do
+        200.times do |i|
+          fill.call(low - i)
+          context.attach("f", callback(i))
+          context.attach("later#{i}", callback(-i)) # still there when |f| is freed
+          check([i, -i, "kept"], context.eval("[f(), later#{i}(), kept()]"))
+        end
+      end
+      context.low_memory_notification
+      assert_few_markers(205)
+      check(-199, context.eval("later199()"))
+      context.dispose
+    RUBY
+  end
+
+  # A fiber that waits in the conversion of its arguments must not run the callback that
+  # has the same id by then.
+  def test_ended_call_does_not_run_a_new_callback_with_the_same_id
+    assert_script <<~'RUBY'
+      class MiniRacer::JavaScriptFunction
+        def self.new(...)
+          Fiber.yield if $suspend
+          super
+        end
+      end
+
+      context = MiniRacer::Context.new
+      calls = []
+      context.attach("old", proc { calls << :old })
+      inner = nil
+      context.attach("outer", proc do
+        inner = Fiber.new do
+          context.eval("old(() => {})")
+        rescue MiniRacer::RuntimeError => e
+          e
+        end
+        $suspend = true
+        inner.resume
+        $suspend = false
+        1
+      end)
+      raise unless context.eval("outer()") == 1
+      raise unless inner.alive?
+
+      context.eval("delete globalThis.old; 0")
+      context.low_memory_notification
+      20.times { |i| context.attach("new#{i}", proc { calls << i }) }
+      error = inner.resume
+      raise "unexpected #{error.inspect}" unless error in MiniRacer::RuntimeError
+      raise "wrong callback: #{calls}" unless calls.empty?
+      context.eval("new0(() => {}); 0")
+      raise unless calls == [0]
+    RUBY
+  end
+
+  # V8 still waits for the callback, although nothing in ruby is left of the call.
+  def test_fork_after_a_suspended_callback_was_collected
+    skip "fork is not available" unless Process.respond_to?(:fork)
+    assert_script <<~'RUBY', modes: %i[single_threaded], timeout: 40
+      MiniRacer.install_fork_hooks!(timeout: 5)
+      context = MiniRacer::Context.new
+      context.attach("suspend", proc { Fiber.yield })
+      drop = proc do |level|
+        next drop.call(level - 1) if level > 0
+        Fiber.new { context.eval("suspend()") }.resume
+      end
+      10.times do
+        drop.call(20)
+        200.times { Fiber.new { recurse(60) }.resume }
+        4.times { GC.start }
+        pid =
+          fork do
+            Thread.new { sleep 5; exit!(9) }
+            raise unless context.eval("1 + 1") == 2
+            raise unless MiniRacer.pause(timeout: 1) { :paused } == :paused
+            context.dispose
+            exit!(0)
+          end
+        _, status = Process.wait2(pid)
+        raise "child failed: #{status.inspect}" unless status.success?
+        raise unless context.eval("1 + 2") == 3
+      end
+    RUBY
+  end
+
+  # Without a pause, the context goes together with the fiber.
+  def test_contexts_with_a_suspended_callback_are_freed
+    skip "needs Linux" unless File.directory?("/proc/self/task")
+    assert_script <<~'RUBY'
+      MiniRacer::Context.new.eval("0") # starts V8's own threads
+      before = Dir.children("/proc/self/task").size
+      30.times do
+        context = MiniRacer::Context.new
+        context.attach("suspend", proc { Fiber.yield })
+        Fiber.new { context.eval("suspend()") }.resume
+      end
+      200.times { Fiber.new { recurse(60) }.resume }
+      4.times { GC.start }
+      100.times { sleep 0.01 if Dir.children("/proc/self/task").size > before + 3 }
+      left = Dir.children("/proc/self/task").size - before
+      raise "#{left} threads are left" if left > 3
+      check(:paused, MiniRacer.pause(timeout: 5) { :paused })
+    RUBY
+  end
+
+  # Thread.list forks here, so in the child it returns the threads of the parent. The
+  # child must not take that to mean that its own threads have ended.
+  def test_fork_while_a_pause_looks_for_ended_threads
+    skip "fork is not available" unless Process.respond_to?(:fork)
+    assert_script <<~'RUBY', modes: %i[single_threaded]
+      class Thread
+        class << self
+          alias original_list list
+          def list
+            threads = original_list
+            hook, $hook = $hook, nil
+            hook&.call
+            threads
+          end
+        end
+      end
+
+      started = Queue.new
+      go = Queue.new
+      busy, idle, suspended = 3.times.map { MiniRacer::Context.new }
+      [busy, idle].each { |c| c.attach("wait", proc { started << 1; go.pop }) }
+      suspended.attach("suspend", proc { Fiber.yield })
+      idle.eval("0")
+      caller = Thread.new { busy.eval("wait()") }
+      started.pop
+
+      # MiniRacer counts calls to notice new ones. The child makes a different number of
+      # them each time, so that at some point the count is the same as in the parent.
+      24.times do |i|
+        fiber = orphan_fiber { suspended.eval("suspend()") } if i % 4 == 0
+        pid = child_caller = nil
+        $hook = proc do
+          next if (pid = fork)
+          Thread.new { sleep 5; exit!(9) }
+          (3 * i).times { idle.eval("0") }
+          child_caller = Thread.new { idle.eval("wait()") }
+          started.pop
+        end
+        begin
+          MiniRacer.pause(timeout: 0.01) { raise "paused during a call" }
+        rescue MiniRacer::PauseTimeoutError
+        end
+        unless pid
+          go << i
+          result = child_caller.value
+          raise "unexpected #{result.inspect}" unless result == i
+          exit!(0)
+        end
+        _, status = Process.wait2(pid)
+        raise "child #{i} failed: #{status.inspect}" unless status.success?
+        raise if fiber && !fiber.alive?
+      end
+      go << 1
+      raise unless caller.value == 1
+      raise unless suspended.eval("1 + 1") == 2
+    RUBY
+  end
+
+  def test_suspended_argument_conversions_do_not_leak
+    skip "needs Linux" unless File.exist?("/proc/self/status")
+    assert_script <<~'RUBY'
+      class Suspended
+        def to_time = Fiber.yield(1)
+      end
+
+      class Hidden
+        def respond_to_missing?(*) = Fiber.yield(1)
+      end
+
+      context = MiniRacer::Context.new
+      context.attach("f", proc { ["x" * 4_000_000, Suspended.new] })
+      drop = proc do
+        Fiber.new { context.call("f", "x" * 4_000_000, Suspended.new) }.resume
+        Fiber.new { context.call("f", "x" * 4_000_000, Hidden.new) }.resume
+        Fiber.new { context.eval("f()") }.resume
+        GC.start
+      end
+      10.times(&drop)
+      before = rss_mb
+      60.times(&drop)
+      growth = rss_mb - before
+      raise "leaked #{growth} MB" if growth > 150
+
+      # Resumed ones go on as usual.
+      context.attach("size", proc { |s, time| [s.size, time.class.name] })
+      fiber = Fiber.new { context.call("size", "x" * 4_000_000, Suspended.new) }
+      fiber.resume
+      3.times { GC.start }
+      result = fiber.resume(Time.now)
+      raise "unexpected #{result.inspect}" unless result == [4_000_000, "Time"]
+    RUBY
+  end
+
+  # When dispose ends |wait|, V8 goes on to copy the arguments for the other callback. That
+  # call has ended, so nobody uses them.
+  def test_dispose_frees_the_buffers_of_unfinished_calls
+    skip "needs Linux" unless File.exist?("/proc/self/status")
+    assert_script <<~'RUBY'
+      contexts = []
+      js = "wait({ get a() { try { wait() } catch {} return 1 }, big })"
+      dispose = proc do
+        context = MiniRacer::Context.new
+        started = Queue.new
+        context.attach("wait", proc { started << 1; sleep })
+        context.eval("const big = 'x'.repeat(4e6); 0")
+        thread =
+          Thread.new { context.eval(js) rescue nil }
+        started.pop
+        context.dispose
+        thread.kill.join
+        contexts << context
+      end
+      5.times(&dispose)
+      GC.start
+      before = rss_mb
+      40.times(&dispose)
+      GC.start
+      growth = rss_mb - before
+      raise "leaked #{growth} MB" if growth > 80
+      raise unless contexts.size == 45
+    RUBY
+  end
+
+  def test_dispose_can_be_retried_if_no_thread_can_start
+    unless RUBY_PLATFORM.include?("linux")
+      skip "RLIMIT_NPROC only limits threads on Linux"
+    end
+    assert_script <<~'RUBY', modes: %i[single_threaded]
+      exit if Process.uid == 0 || !Process.const_defined?(:RLIMIT_NPROC) # has no limit
+      context = MiniRacer::Context.new
+      soft, hard = Process.getrlimit(:NPROC)
+      Process.setrlimit(:NPROC, 1, hard)
+      begin
+        context.dispose
+        raise "expected an error"
+      rescue MiniRacer::RuntimeError => e
+        raise unless e.message.include?("dispose")
+      end
+      Process.setrlimit(:NPROC, soft, hard)
+      raise unless context.eval("1 + 1") == 2
+
+      context = MiniRacer::Context.new
+      Process.setrlimit(:NPROC, 1, hard)
+      (context.dispose rescue nil)
+      Process.setrlimit(:NPROC, soft, hard)
+      before = Dir.children("/proc/self/task").size if File.directory?("/proc/self/task")
+      context.dispose
+      begin
+        context.eval("1")
+        raise "expected an error"
+      rescue MiniRacer::ContextDisposedError
+      end
+    RUBY
+  end
+
+  # A callback can handle an error of a nested call. V8 must still get its result.
+  def test_callback_result_after_a_nested_call_failed
+    assert_script <<~'RUBY'
+      context = MiniRacer::Context.new
+      context.attach("f", proc do |source|
+        context.eval(source)
+      rescue MiniRacer::RuntimeError, MiniRacer::InternalError, RangeError => e
+        "rescued"
+      end)
+      ["'x'.repeat(2 ** 29)", "new Date(NaN)", "({ get a() { throw 1 } })"].each do |js|
+        2.times { check(["rescued", 2], context.eval("[f(#{js.dump}), 1 + 1]")) }
+      end
+      check(20_000_000, context.eval("f(\"'x'.repeat(2e7)\").length"))
+    RUBY
+  end
+
+  # Ruby strings share the memory of the buffer until either one is modified.
+  def test_views_of_a_large_buffer_do_not_copy_it
+    skip "needs Linux" unless File.exist?("/proc/self/status")
+    assert_script <<~'RUBY', modes: %i[default]
+      context = MiniRacer::Context.new
+      context.eval("const big = new Uint8Array(4 << 20).fill(65).buffer; 0")
+      size = 4 << 20
+      ["", "big, "].each do |first|
+        js = "[#{first}...Array.from({length: 256}, (_, i) => new Uint8Array(big, i))]"
+        context.eval(js)
+        before = rss_mb
+        views = context.eval(js)
+        growth = rss_mb - before
+        raise "the views use #{growth} MB" if growth > 50
+
+        buffer = views.shift unless first.empty?
+        views[1].setbyte(0, 66)
+        views[2] << "!"
+        buffer&.setbyte(5, 67)
+        raise unless views[0] == "A" * size
+        raise unless views[1] == "B" + "A" * (size - 2)
+        raise unless views[2] == "A" * (size - 2) + "!"
+        raise unless views.drop(3).each_with_index.all? { |v, i| v == "A" * (size - 3 - i) }
+        raise unless buffer.nil? || buffer == "AAAAAC" + "A" * (size - 6)
+      end
+
+      # Small views don't keep the rest of a large buffer, even when multiple views
+      # reference the same backing buffer.
+      GC.start
+      before = rss_mb
+      views = 50.times.map { context.eval("new Uint8Array(big, (4 << 20) - 1000)") }
+      pair_views =
+        50.times.map do
+          context.eval("[new Uint8Array(big, 0, 1), new Uint8Array(big, (4 << 20) - 1000)]")
+        end
+      GC.start
+      growth = rss_mb - before
+      raise "small views use #{growth} MB" if growth > 50
+      raise unless views.all? { |v| v == "A" * 1000 }
+      raise unless pair_views.all? { |a, b| a == "A" && b == "A" * 1000 }
+    RUBY
+  end
+
+  def test_abandoned_unsent_attach_releases_callback_and_buffer
+    assert_script <<~'RUBY'
+      context = MiniRacer::Context.new
+      # Suspend inside Thread.list while waiting on another thread's pause, then drop
+      # the fiber so attach never reaches V8.
+      class Thread
+        class << self
+          alias original_list list
+          def list
+            Fiber.yield(:waiting) if $yield_in_list
+            original_list
+          end
+        end
+      end
+
+      paused = Queue.new
+      release = Queue.new
+      pauser = Thread.new do
+        MiniRacer.pause do
+          paused << 1
+          release.pop
+        end
+      end
+      paused.pop
+
+      60.times do |i|
+        fiber =
+          Fiber.new do
+            $yield_in_list = true
+            context.attach("x" * 4096, callback(i))
+          end
+        raise "did not suspend" unless fiber.resume == :waiting
+        $yield_in_list = false
+        fiber = nil
+      end
+      release << 1
+      pauser.join
+      4.times { GC.start(full_mark: true, immediate_sweep: true) }
+      # Trigger collection of freed IDs on the context.
+      context.attach("probe", proc { 42 })
+      check(42, context.eval("probe()"))
+      assert_few_markers
+    RUBY
+  end
+
+  def test_fork_while_waiting_on_busy_context_raises_fork_error
+    skip "fork is not available" unless Process.respond_to?(:fork)
+    assert_script <<~'RUBY'
+      class Thread
+        class << self
+          alias original_list list
+          def list
+            threads = original_list
+            hook, $hook = $hook, nil
+            hook&.call
+            threads
+          end
+        end
+      end
+
+      started = Queue.new
+      go = Queue.new
+      context = MiniRacer::Context.new
+      context.attach("wait", proc { started << 1; go.pop })
+      holder = Thread.new { context.eval("wait()") }
+      started.pop
+
+      pid = nil
+      $hook = proc do
+        pid = fork
+        go << 1 if pid
+      end
+      begin
+        res = context.eval("1 + 1")
+        raise "expected ForkError in child" if pid.nil?
+        raise "unexpected #{res.inspect}" unless res == 2
+      rescue MiniRacer::ForkError
+        exit!(0) if pid.nil?
+        raise
+      end
+      raise unless holder.value == 1
+      _, status = Process.wait2(pid)
+      raise "child failed: #{status.inspect}" unless status.success?
+    RUBY
+  end
+
+  # Views that end before their buffer does are copies. A small response could have so
+  # many that they take up all memory.
+  def test_views_that_are_too_big_together
+    unless ENV["BIG_MEMORY_TESTS"]
+      skip "needs over 4 GiB, set BIG_MEMORY_TESTS=1"
+    end
+    assert_script <<~'RUBY', modes: %i[default], timeout: 60
+      context = MiniRacer::Context.new
+      begin
+        context.eval(<<~JS)
+          const big = new ArrayBuffer(4 << 20);
+          Array.from({length: 1100}, (_, i) => new Uint8Array(big, 0, (4 << 20) - 1));
+        JS
+        raise "expected an error"
+      rescue MiniRacer::RuntimeError => e
+        raise unless e.message.include?("too big")
+      end
+      raise unless context.eval("1 + 1") == 2
     RUBY
   end
 end
