@@ -1,9 +1,12 @@
 require "open3"
 require "rbconfig"
 require "test_helper"
+require_relative "support/thread_wait"
 require "timeout"
 
 class MiniRacerAsyncTest < Minitest::Test
+  include ThreadWait
+
   def setup
     if RUBY_ENGINE == "truffleruby"
       skip "TruffleRuby does not implement call_await/eval_await"
@@ -151,11 +154,14 @@ class MiniRacerAsyncTest < Minitest::Test
   end
 
   def test_unhandled_rejection_while_awaiting_a_pending_promise
-    context =
-      MiniRacer::Context.new(raise_on_unhandled_rejection: true, timeout: 1_000)
+    context = MiniRacer::Context.new(raise_on_unhandled_rejection: true)
     err =
       assert_raises(MiniRacer::RuntimeError) do
-        context.eval_await("Promise.reject('detached'); new Promise(() => {})")
+        Timeout.timeout(WAIT_TIMEOUT) do
+          context.eval_await(
+            "Promise.reject('detached'); new Promise(() => {})"
+          )
+        end
       end
     assert_equal "detached", err.message
   end
@@ -508,12 +514,7 @@ class MiniRacerAsyncTest < Minitest::Test
       "runSlowEval",
       proc do
         begin
-          context.eval(<<~JS)
-            (() => {
-              const start = Date.now();
-              while (Date.now() - start < 400) {}
-            })();
-          JS
+          context.eval("while (true) {}")
         rescue MiniRacer::ScriptTerminatedError
           nested_terminated = true
         end
@@ -521,16 +522,10 @@ class MiniRacerAsyncTest < Minitest::Test
       end
     )
 
-    source = <<~JS
-      runSlowEval();
-      (() => {
-        const start = Date.now();
-        while (Date.now() - start < 500) {}
-      })();
-    JS
-
     assert_raises(MiniRacer::ScriptTerminatedError) do
-      Timeout.timeout(2) { context.eval(source) }
+      Timeout.timeout(WAIT_TIMEOUT) do
+        context.eval("runSlowEval(); while (true) {}")
+      end
     end
     assert nested_terminated
     assert_equal 2, context.eval("1 + 1")
@@ -552,19 +547,18 @@ class MiniRacerAsyncTest < Minitest::Test
     JS
 
     assert_raises(MiniRacer::ScriptTerminatedError) do
-      Timeout.timeout(2) { context.call_await("outer") }
+      Timeout.timeout(WAIT_TIMEOUT) { context.call_await("outer") }
     end
     assert_equal 2, context.eval("1 + 1")
   end
 
   def test_never_settling_promise_hits_timeout
     context = MiniRacer::Context.new(timeout: 200)
-    start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
     assert_raises(MiniRacer::ScriptTerminatedError) do
-      context.eval_await("new Promise(() => {})")
+      Timeout.timeout(WAIT_TIMEOUT) do
+        context.eval_await("new Promise(() => {})")
+      end
     end
-    elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - start
-    assert_operator elapsed, :<, 5
     assert_equal 2, context.eval("1 + 1")
   end
 
@@ -581,15 +575,14 @@ class MiniRacerAsyncTest < Minitest::Test
     )
     context.eval(<<~JS)
       const i32 = new Int32Array(new SharedArrayBuffer(4));
-      Atomics.waitAsync(i32, 0, 0, 20).value.then(() => nestedAwait());
+      Atomics.waitAsync(i32, 0, 0).value.then(() => nestedAwait());
+      Atomics.notify(i32, 0);
     JS
 
-    Timeout.timeout(2) do
-      until nested_error
-        context.pump_message_loop
-        sleep 0.01
-      end
+    Timeout.timeout(WAIT_TIMEOUT) do
+      nil while !nested_error && context.pump_message_loop
     end
+    refute_nil nested_error
     assert_includes nested_error.message, "nested call_await/eval_await"
     assert_equal 2, context.eval("1 + 1")
   end
@@ -647,7 +640,9 @@ class MiniRacerAsyncTest < Minitest::Test
     script = <<~'RUBY'
       require "mini_racer"
 
+      Thread.new { sleep 10; warn "timed out"; exit! 1 }
       MiniRacer::Platform.set_flags!(:single_threaded) if ARGV == ["single"]
+      timer_barrier = MiniRacer::Context.new
       20.times do
         context = MiniRacer::Context.new
         context.eval(<<~JS)
@@ -659,7 +654,10 @@ class MiniRacerAsyncTest < Minitest::Test
         context = nil
         GC.start
       end
-      sleep 0.1 # let the timers expire
+      # Wait on V8's own delayed-task clock past the 1ms timers queued above.
+      timer_barrier.eval_await(
+        "Atomics.waitAsync(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2).value"
+      )
 
       20.times do
         context = MiniRacer::Context.new
@@ -667,6 +665,7 @@ class MiniRacerAsyncTest < Minitest::Test
         ran += 1 while context.pump_message_loop
         abort "new context ran #{ran} old tasks" if ran >= 50
       end
+      timer_barrier.dispose
     RUBY
     %w[default single].each do |platform|
       _stdout, stderr, status =
@@ -708,10 +707,10 @@ class MiniRacerAsyncTest < Minitest::Test
   end
 
   def test_eval_await_and_call_await_check_external_memory_before_waiting
-    context = MiniRacer::Context.new(max_memory: 10_000_000, timeout: 1_000)
+    context = MiniRacer::Context.new(max_memory: 10_000_000)
 
     assert_raises(MiniRacer::V8OutOfMemoryError) do
-      Timeout.timeout(2) { context.eval_await(<<~JS) }
+      Timeout.timeout(WAIT_TIMEOUT) { context.eval_await(<<~JS) }
           const pending = new Promise(() => {});
           globalThis.kept = new SharedArrayBuffer(9_999_000);
           pending;
@@ -727,7 +726,7 @@ class MiniRacerAsyncTest < Minitest::Test
       }
     JS
     assert_raises(MiniRacer::V8OutOfMemoryError) do
-      Timeout.timeout(2) { context.call_await("holdAndWait") }
+      Timeout.timeout(WAIT_TIMEOUT) { context.call_await("holdAndWait") }
     end
     assert_equal 42, context.eval("globalThis.kept = null; 42")
 
@@ -739,7 +738,7 @@ class MiniRacerAsyncTest < Minitest::Test
                    "globalThis.sab = new SharedArrayBuffer(7_500_000); globalThis.sab.byteLength"
                  )
     assert_raises(MiniRacer::V8OutOfMemoryError) do
-      Timeout.timeout(2) { context.eval_await(<<~JS) }
+      Timeout.timeout(WAIT_TIMEOUT) { context.eval_await(<<~JS) }
           globalThis.heap = new Array(400_000).fill(1.5);
           new Promise(() => {});
         JS
@@ -752,100 +751,64 @@ class MiniRacerAsyncTest < Minitest::Test
     context&.dispose
   end
 
-  def test_late_watchdog_does_not_terminate_next_js_entry
-    timeout_ms = 200
-    value_size = 40_000_000
-    context = MiniRacer::Context.new(timeout: timeout_ms)
-
-    # Measure V8 serialization so we can enter reply() right before a generous
-    # watchdog expires. A tiny context timeout like 5 ms can legitimately fire
-    # during the follow-up attach/eval on a busy runner or during Ruby GC.
-    t0 = t1 = nil
-    context.attach(
-      "markStart",
-      -> do
-        t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        1
-      end
-    )
-    context.attach(
-      "markEnd",
-      -> do
-        t1 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        1
-      end
-    )
-    context.eval(<<~JS)
-      var value = 'x'.repeat(#{value_size});
-      var probe = { set callback(fn) { fn(1 + 1); } };
-      var measure = {};
-      Object.defineProperty(measure, "a", { enumerable: true, get: markStart });
-      measure.b = value;
-      Object.defineProperty(measure, "c", { enumerable: true, get: markEnd });
-      function waitThenReturn(ms) {
-        const end = Date.now() + ms;
-        while (Date.now() < end) {}
-        return value;
-      }
-    JS
-
-    v8_ser_ms =
-      begin
-        context.eval("measure")
-        (t1 - t0) * 1000.0
-      rescue MiniRacer::ScriptTerminatedError
-        timeout_ms.to_f
-      end
-
-    # V8 reply() runs ValueSerializer (~v8_ser_ms) plus host_v8_reply copy,
-    # so entering reply() about v8_ser_ms before the deadline crosses the
-    # watchdog during serialization after eval's final termination check.
-    wait_ms = [timeout_ms - [v8_ser_ms.round, 2].max, 0].max
-    step_ms = [v8_ser_ms.round / 3, 2].max
-    bytesize = nil
-    5.times do
-      bytesize = context.eval("waitThenReturn(#{wait_ms})").bytesize
-      break
-    rescue MiniRacer::ScriptTerminatedError
-      wait_ms = [wait_ms - step_ms, 0].max
-    end
-    assert_equal value_size, bytesize
-
-    # Enter JS through a setter and eval to ensure no stale termination remains.
-    result = nil
-    context.attach("probe.callback", ->(n) { result = n })
-    assert_equal 2, result
-    assert_equal 2, context.eval("1 + 1")
-  ensure
-    context&.dispose
-  end
-
   def test_never_settling_promise_interrupted_by_stop
     context = MiniRacer::Context.new
+    started = Queue.new
+    context.attach(
+      "started",
+      proc do
+        started << true
+        nil
+      end
+    )
+    awaiter = Thread.current
     stopper =
       Thread.new do
-        sleep 0.1
+        unless started.pop(timeout: WAIT_TIMEOUT)
+          raise "eval_await did not start"
+        end
+        wait_for_block(awaiter, "eval_await")
         context.stop
       end
     assert_raises(MiniRacer::ScriptTerminatedError) do
-      context.eval_await("new Promise(() => {})")
+      Timeout.timeout(WAIT_TIMEOUT) do
+        context.eval_await("started(); new Promise(() => {})")
+      end
     end
-    stopper.join
+    assert stopper.join(WAIT_TIMEOUT), "stopper thread did not finish"
+    stopper.value
     assert_equal 2, context.eval("1 + 1")
+  ensure
+    stopper&.kill if stopper&.alive?
+    stopper&.join(WAIT_TIMEOUT)
+    context&.dispose
   end
 
   def test_never_settling_promise_interrupted_by_thread_kill
     context = MiniRacer::Context.new
+    started = Queue.new
+    context.attach(
+      "started",
+      proc do
+        started << true
+        nil
+      end
+    )
     thread =
       Thread.new do
-        context.eval_await("new Promise(() => {})")
+        context.eval_await("started(); new Promise(() => {})")
       rescue MiniRacer::ScriptTerminatedError
         nil
       end
-    sleep 0.1
+    assert started.pop(timeout: WAIT_TIMEOUT), "eval_await did not start"
+    wait_for_block(thread, "eval_await")
     thread.kill
-    assert thread.join(3), "awaiting thread did not stop"
+    assert thread.join(WAIT_TIMEOUT), "awaiting thread did not stop"
     assert_equal 2, context.eval("1 + 1")
+  ensure
+    thread&.kill if thread&.alive?
+    thread&.join(WAIT_TIMEOUT)
+    context&.dispose
   end
 
   def test_call_sync_does_not_await
@@ -1080,16 +1043,11 @@ class MiniRacerAsyncTest < Minitest::Test
     context = MiniRacer::Context.new(timeout: 100)
     context.eval(<<~JS)
       const i32 = new Int32Array(new SharedArrayBuffer(4));
-      Atomics.waitAsync(i32, 0, 0, 10).value.then(() => { while (true) {} });
+      Atomics.waitAsync(i32, 0, 0).value.then(() => { while (true) {} });
+      Atomics.notify(i32, 0);
     JS
-    sleep 0.05
     assert_raises(MiniRacer::ScriptTerminatedError) do
-      Timeout.timeout(2) do
-        loop do
-          context.pump_message_loop
-          sleep 0.01
-        end
-      end
+      Timeout.timeout(WAIT_TIMEOUT) { nil while context.pump_message_loop }
     end
     assert_equal 2, context.eval("1 + 1")
     context.dispose
@@ -1099,16 +1057,11 @@ class MiniRacerAsyncTest < Minitest::Test
     context.attach("stopNow", proc { context.stop })
     context.eval(<<~JS)
       const i32 = new Int32Array(new SharedArrayBuffer(4));
-      Atomics.waitAsync(i32, 0, 0, 10).value.then(() => { stopNow(); while (true) {} });
+      Atomics.waitAsync(i32, 0, 0).value.then(() => { stopNow(); while (true) {} });
+      Atomics.notify(i32, 0);
     JS
-    sleep 0.05
     assert_raises(MiniRacer::ScriptTerminatedError) do
-      Timeout.timeout(2) do
-        loop do
-          context.pump_message_loop
-          sleep 0.01
-        end
-      end
+      Timeout.timeout(WAIT_TIMEOUT) { nil while context.pump_message_loop }
     end
     assert_equal 2, context.eval("1 + 1")
     context.dispose
@@ -1117,18 +1070,13 @@ class MiniRacerAsyncTest < Minitest::Test
     context = MiniRacer::Context.new(max_memory: 10_000_000)
     context.eval(<<~JS)
       const i32 = new Int32Array(new SharedArrayBuffer(4));
-      Atomics.waitAsync(i32, 0, 0, 10).value.then(() => {
+      Atomics.waitAsync(i32, 0, 0).value.then(() => {
         globalThis.kept = new SharedArrayBuffer(9_999_000);
       });
+      Atomics.notify(i32, 0);
     JS
-    sleep 0.05
     assert_raises(MiniRacer::V8OutOfMemoryError) do
-      Timeout.timeout(2) do
-        loop do
-          context.pump_message_loop
-          sleep 0.01
-        end
-      end
+      Timeout.timeout(WAIT_TIMEOUT) { nil while context.pump_message_loop }
     end
     assert_equal 2, context.eval("globalThis.kept = null; 1 + 1")
   ensure

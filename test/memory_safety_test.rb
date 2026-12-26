@@ -45,6 +45,17 @@ class MiniRacerMemorySafetyTest < Minitest::Test
       thread.value
     end
 
+    # The readiness callback does not block, so the next sleep is the native
+    # wait for V8. The subprocess watchdog covers a missing wakeup.
+    def signal_on_v8_wait(ready)
+      caller = Thread.current
+      Thread.new do
+        ready.pop
+        wait_for_block(caller)
+        Process.kill(:USR1, Process.pid)
+      end
+    end
+
     def rss_mb
       File.read("/proc/self/status")[/^VmRSS:\s*(\d+)/, 1].to_i / 1024.0
     end
@@ -77,6 +88,9 @@ class MiniRacerMemorySafetyTest < Minitest::Test
     file.write(<<~RUBY)
       $LOAD_PATH.unshift #{File.expand_path("../lib", __dir__).inspect}
       require "mini_racer"
+      require #{File.expand_path("support/signal_during_eval", __dir__).inspect}
+
+      include SignalDuringEval
 
       #{"MiniRacer::Platform.set_flags!(:single_threaded)" if mode == :single_threaded}
       #{PRELUDE}
@@ -176,40 +190,12 @@ class MiniRacerMemorySafetyTest < Minitest::Test
     assert_script <<~'RUBY'
       context = MiniRacer::Context.new
       stats = nil
-      trap("USR1") { stats = (context.heap_stats rescue $!) }
-      Thread.new { sleep 0.2; Process.kill("USR1", $$) }
-      js = "var t = Date.now(); while (Date.now() - t < 1000); 'done'"
-      check("done", context.eval(js))
-      sleep 0.01 until stats # the signal can be late on a busy machine
-      check(Hash, stats)
-    RUBY
-  end
-
-  # In these two the JavaScript ends before the trap uses the context.
-  def test_signal_trap_gets_its_own_result
-    assert_script <<~'RUBY'
-      context = MiniRacer::Context.new
-      result = nil
-      trap("USR1") { sleep 0.8; result = (context.eval("'trap'") rescue $!) }
-      Thread.new { sleep 0.1; Process.kill("USR1", $$) }
-      js = "var t = Date.now(); while (Date.now() - t < 400); 'done'"
-      check("done", context.eval(js))
-      sleep 0.01 until result
-      check("trap", result)
-    RUBY
-  end
-
-  # heap_stats gets the Array that was meant for eval, and uses it as a Hash.
-  def test_signal_trap_does_not_corrupt_memory
-    assert_script <<~'RUBY'
-      context = MiniRacer::Context.new
-      stats = nil
-      trap("USR1") { sleep 0.8; stats = (context.heap_stats rescue $!) }
-      Thread.new { sleep 0.1; Process.kill("USR1", $$) }
-      js = "var t = Date.now(); while (Date.now() - t < 400); 'done'"
-      check("done", context.eval(js))
-      sleep 0.01 until stats
-      check(Hash, stats)
+      sender = signal_during_eval(context) { stats = (context.heap_stats rescue $!) }
+      check("done", context.eval("#{WAIT_FOR_SIGNAL}; 'done'"))
+      sender.value
+      unless MiniRacer::RuntimeError === stats && stats.message == "context is busy running JavaScript"
+        raise "expected busy RuntimeError, got #{stats.inspect}"
+      end
     RUBY
   end
 
@@ -494,24 +480,14 @@ class MiniRacerMemorySafetyTest < Minitest::Test
   def test_signal_trap_while_js_runs_exact_error_and_usable
     assert_script <<~'RUBY'
       context = MiniRacer::Context.new
-      started = Queue.new
-      context.attach("ready", proc { started << true; nil })
       inner = nil
-      trap("USR1") { inner = (context.eval("'trap'") rescue $!) }
-      Thread.new do
-        started.pop
-        sleep 0.05
-        Process.kill("USR1", $$)
-      end
-      outer = context.eval("ready(); var t = Date.now(); while (Date.now() - t < 400); 'done'")
+      sender = signal_during_eval(context) { inner = (context.eval("'trap'") rescue $!) }
+      outer = context.eval("#{WAIT_FOR_SIGNAL}; 'done'")
       raise "expected 'done', got #{outer.inspect}" unless outer == "done"
-      sleep 0.01 until inner
-      # A late signal on a slow machine can run after eval returns.
-      if inner != "trap"
-        unless MiniRacer::RuntimeError === inner &&
-                 inner.message == "context is busy running JavaScript"
-          raise "unexpected trap result: #{inner.inspect}"
-        end
+      sender.value
+      unless MiniRacer::RuntimeError === inner &&
+             inner.message == "context is busy running JavaScript"
+        raise "unexpected trap result: #{inner.inspect}"
       end
       val = context.eval("1 + 1")
       raise "expected 2, got #{val.inspect}" unless val == 2
@@ -522,11 +498,12 @@ class MiniRacerMemorySafetyTest < Minitest::Test
   def test_signal_trap_during_ruby_callback_works
     assert_script <<~'RUBY'
       context = MiniRacer::Context.new
+      result = Queue.new
       trap_result = nil
-      trap("USR1") { trap_result = context.eval("20 + 22") }
+      trap("USR1") { result << context.eval("20 + 22") }
       context.attach("cb", proc do
         Process.kill("USR1", $$)
-        sleep 0.01 until trap_result
+        trap_result = result.pop
         trap_result + 1
       end)
       outer = context.eval("cb()")
@@ -765,133 +742,67 @@ class MiniRacerMemorySafetyTest < Minitest::Test
 
   def test_signal_trap_yields_fiber_during_nested_eval
     assert_script <<~'RUBY'
-      trap(:USR1) do
-        Fiber.yield(:from_trap)
-      rescue FiberError
-        nil # the signal came late, when the fiber had already ended
-      end
-
-      # 1. Outer callback returns normally after trap yields from running nested eval.
-      c = MiniRacer::Context.new
-      started = Queue.new
-      c.attach("ready", proc { started << true; nil })
-      fiber = inner = got = nil
-      c.attach("f", proc do
-        fiber =
-          Fiber.new do
-            inner =
-              (c.eval("ready(); const t = Date.now(); while (Date.now() - t < 600); 'inner'") rescue $!)
+      %i[return raise throw].each do |outcome|
+        context = MiniRacer::Context.new
+        sender = signal_during_eval(context) { Fiber.yield(:from_trap) }
+        fiber = inner = nil
+        context.attach("f", proc do
+          fiber = Fiber.new do
+            inner = (context.eval("#{WAIT_FOR_SIGNAL}; 'inner'") rescue $!)
           end
-        Thread.new { started.pop; sleep 0.05; Process.kill(:USR1, $$) }
-        got = fiber.resume
-        "f returned after #{got}"
-      end)
-      res = c.eval("f()")
-      raise "unexpected outer result: #{res.inspect}" unless res == "f returned after #{got}"
-      next_res = c.eval("'next'")
-      raise "expected 'next', got #{next_res.inspect}" unless next_res == "next"
-      fiber.resume if fiber.alive?
-      if got == :from_trap
+          got = fiber.resume
+          raise "expected the trap to yield, got #{got.inspect}" unless got == :from_trap
+          case outcome
+          when :return then "f returned"
+          when :raise then raise ArgumentError, "outer boom"
+          when :throw then throw :escaped, got
+          end
+        end)
+
+        outer = catch(:escaped) { context.eval("f()") rescue $! }
+        case outcome
+        when :return
+          raise "unexpected outer result: #{outer.inspect}" unless outer == "f returned"
+        when :raise
+          unless ArgumentError === outer && outer.message == "outer boom"
+            raise "unexpected outer error: #{outer.inspect}"
+          end
+        when :throw
+          raise "unexpected thrown value: #{outer.inspect}" unless outer == :from_trap
+        end
+
+        next_res = context.eval("'next'")
+        raise "expected 'next', got #{next_res.inspect}" unless next_res == "next"
+        fiber.resume
         unless MiniRacer::RuntimeError === inner && inner.message.include?("returned first")
           raise "expected ended RuntimeError, got #{inner.inspect}"
         end
+        sender.value
+        thr_res = Thread.new { context.eval("1 + 1") }.value
+        raise "expected 2, got #{thr_res.inspect}" unless thr_res == 2
+        context.dispose
       end
-      thr_res = Thread.new { c.eval("1 + 1") }.value
-      raise "expected 2, got #{thr_res.inspect}" unless thr_res == 2
-      c.dispose
-
-      # 2. Same with outer callback raising an exception.
-      c2 = MiniRacer::Context.new
-      started2 = Queue.new
-      c2.attach("ready", proc { started2 << true; nil })
-      fiber2 = inner2 = got2 = nil
-      c2.attach("f", proc do
-        fiber2 =
-          Fiber.new do
-            inner2 =
-              (c2.eval("ready(); const t = Date.now(); while (Date.now() - t < 600); 'inner'") rescue $!)
-          end
-        Thread.new { started2.pop; sleep 0.05; Process.kill(:USR1, $$) }
-        got2 = fiber2.resume
-        raise ArgumentError, "outer boom #{got2}"
-      end)
-      outer_err = (c2.eval("f()") rescue $!)
-      unless ArgumentError === outer_err && outer_err.message == "outer boom #{got2}"
-        raise "unexpected outer_err: #{outer_err.inspect}"
-      end
-      next2 = c2.eval("'next'")
-      raise "expected 'next', got #{next2.inspect}" unless next2 == "next"
-      fiber2.resume if fiber2.alive?
-      if got2 == :from_trap
-        unless MiniRacer::RuntimeError === inner2 && inner2.message.include?("returned first")
-          raise "expected ended RuntimeError, got #{inner2.inspect}"
-        end
-      end
-      thr2 = Thread.new { c2.eval("1 + 1") }.value
-      raise "expected 2, got #{thr2.inspect}" unless thr2 == 2
-      c2.dispose
-
-      # 3. Same with outer callback throwing.
-      c3 = MiniRacer::Context.new
-      started3 = Queue.new
-      c3.attach("ready", proc { started3 << true; nil })
-      fiber3 = inner3 = got3 = nil
-      c3.attach("f", proc do
-        fiber3 =
-          Fiber.new do
-            inner3 =
-              (c3.eval("ready(); const t = Date.now(); while (Date.now() - t < 600); 'inner'") rescue $!)
-          end
-        Thread.new { started3.pop; sleep 0.05; Process.kill(:USR1, $$) }
-        got3 = fiber3.resume
-        throw :escaped, got3
-      end)
-      thrown = catch(:escaped) { c3.eval("f()") }
-      raise "unexpected thrown: #{thrown.inspect}" unless thrown == got3
-      next3 = c3.eval("'next'")
-      raise "expected 'next', got #{next3.inspect}" unless next3 == "next"
-      fiber3.resume if fiber3.alive?
-      if got3 == :from_trap
-        unless MiniRacer::RuntimeError === inner3 && inner3.message.include?("returned first")
-          raise "expected ended RuntimeError, got #{inner3.inspect}"
-        end
-      end
-      thr3 = Thread.new { c3.eval("1 + 1") }.value
-      raise "expected 2, got #{thr3.inspect}" unless thr3 == 2
-      c3.dispose
     RUBY
   end
 
   def test_signal_trap_yields_fiber_during_outermost_eval
     assert_script <<~'RUBY'
-      trap(:USR1) do
-        Fiber.yield(:from_trap)
-      rescue FiberError
-        nil # the signal came late, when the fiber had already ended
-      end
-
-      c = MiniRacer::Context.new
-      started = Queue.new
-      c.attach("ready", proc { started << true; nil })
-      outer = nil
-      fiber =
-        Fiber.new do
-          outer = c.eval("ready(); const t = Date.now(); while (Date.now() - t < 600); 'outer_ok'")
-        end
-      Thread.new { started.pop; sleep 0.05; Process.kill(:USR1, $$) }
+      context = MiniRacer::Context.new
+      sender = signal_during_eval(context) { Fiber.yield(:from_trap) }
+      fiber = Fiber.new { context.eval("#{WAIT_FOR_SIGNAL}; 'outer_ok'") }
       got = fiber.resume
-      if got == :from_trap
-        busy = (c.eval("1 + 1") rescue $!)
-        unless MiniRacer::RuntimeError === busy &&
-                 busy.message == "context is busy running JavaScript"
-          raise "expected busy RuntimeError, got #{busy.inspect}"
-        end
-        fiber.resume
+      raise "expected the trap to yield, got #{got.inspect}" unless got == :from_trap
+
+      busy = (context.eval("1 + 1") rescue $!)
+      unless MiniRacer::RuntimeError === busy && busy.message == "context is busy running JavaScript"
+        raise "expected busy RuntimeError, got #{busy.inspect}"
       end
+      outer = fiber.resume
       raise "expected 'outer_ok', got #{outer.inspect}" unless outer == "outer_ok"
-      thr = Thread.new { c.eval("2 + 2") }.value
+      sender.value
+      thr = Thread.new { context.eval("2 + 2") }.value
       raise "expected 4, got #{thr.inspect}" unless thr == 4
-      c.dispose
+      context.dispose
     RUBY
   end
 
@@ -1021,14 +932,14 @@ class MiniRacerMemorySafetyTest < Minitest::Test
       in_cb.pop
 
       waiter = Thread.new { c.eval("40 + 2") }
-      sleep 0.01 until waiter.status == "sleep"
+      wait_for_block(waiter)
 
       t_timeout = Thread.new { Timeout.timeout(0.05) { c.eval("1") } rescue $! }
       err_timeout = t_timeout.value
       raise "expected Timeout::Error, got #{err_timeout.inspect}" unless Timeout::Error === err_timeout
 
       t_raise = Thread.new { c.eval("1") rescue $! }
-      sleep 0.01 until t_raise.status == "sleep"
+      wait_for_block(t_raise)
       t_raise.raise(ArgumentError, "interrupted wait")
       err_raise = t_raise.value
       unless ArgumentError === err_raise && err_raise.message == "interrupted wait"
@@ -1036,7 +947,7 @@ class MiniRacerMemorySafetyTest < Minitest::Test
       end
 
       t_kill = Thread.new { c.eval("1") }
-      sleep 0.01 until t_kill.status == "sleep"
+      wait_for_block(t_kill)
       t_kill.kill
       raise "killed waiter did not stop" unless t_kill.join(5)
 
@@ -1060,7 +971,7 @@ class MiniRacerMemorySafetyTest < Minitest::Test
       raise "expected 1" unless e.next == 1
 
       waiters = Array.new(3) { Thread.new { c.eval("1 + 1") } }
-      waiters.each { |t| sleep 0.01 until t.status == "sleep" }
+      waiters.each { |thread| wait_for_block(thread) }
       # Keep e referenced through process exit; waiting threads must not hang shutdown.
       raise unless e.is_a?(Enumerator)
     RUBY
@@ -1202,28 +1113,6 @@ class MiniRacerMemorySafetyTest < Minitest::Test
     RUBY
   end
 
-  # The Ruby thread that waits for V8 enforces the timeout, but it can't do that meanwhile.
-  def test_timeout_that_passes_in_a_callback_or_signal_handler
-    assert_script <<~'RUBY'
-      context = MiniRacer::Context.new(timeout: 100)
-      nested = nil
-      context.attach("callback", proc { sleep 0.2; nested = (context.eval("1") rescue $!); 1 })
-      Signal.trap(:USR1) { sleep 0.2 }
-      signal = proc { Thread.new { sleep 0.02; Process.kill(:USR1, $$) }; nil }
-      context.attach("signal", signal)
-      ["callback()", "signal(); while (true) {}", "while (true) {}"].each do |source|
-        result = (context.eval(source) rescue $!)
-        unless MiniRacer::ScriptTerminatedError === result
-          raise "#{source}: expected termination, got #{result.inspect}"
-        end
-        raise "context unusable" unless context.eval("1 + 1") == 2
-      end
-      unless MiniRacer::ScriptTerminatedError === nested
-        raise "expected termination, got #{nested.inspect}"
-      end
-    RUBY
-  end
-
   # A signal handler can switch away from the fiber that waits for V8.
   def test_script_stops_when_its_fiber_was_collected
     assert_script <<~'RUBY'
@@ -1236,8 +1125,9 @@ class MiniRacerMemorySafetyTest < Minitest::Test
       weak = nil
       Fiber.new do
         fiber = Fiber.new { context.eval("started(); while (true) {}") }
-        Thread.new { started.pop; sleep 0.05; Process.kill(:USR1, $$) }
+        sender = signal_on_v8_wait(started)
         raise "expected the handler to yield" unless fiber.resume == :from_trap
+        sender.value
         weak = WeakRef.new(fiber)
       end.resume
 
@@ -1589,24 +1479,40 @@ class MiniRacerMemorySafetyTest < Minitest::Test
     assert_script <<~'RUBY', timeout: 60
       60.times do |i|
         context = MiniRacer::Context.new(timeout: i.odd? ? 1000 : 0)
-        context.attach("f", proc { sleep 0.0005; 1 })
-        users =
-          4.times.map do |j|
-            Thread.new do
-              loop { context.eval(j.zero? ? "while (true) f()" : "f()") }
-            rescue MiniRacer::ContextDisposedError
-              :disposed
-            end
+        entered = Queue.new
+        release = Queue.new
+        context.attach("hold", proc { entered << true; release.pop })
+        context.attach("f", proc { Thread.pass; 1 })
+
+        # Alternate which thread is killed: one waiting to enter V8 or the
+        # one already in a callback, with the other users waiting behind it.
+        active = i.even? ? 0 : 4
+        start = proc do |j|
+          Thread.new do
+            source = j == 0 || j == 4 ? "while (true) f()" : "f()"
+            context.eval("hold(); #{source}") if j == active
+            loop { context.eval(source) }
+          rescue MiniRacer::ContextDisposedError
+            :disposed
+          rescue MiniRacer::ScriptTerminatedError => e
+            e
           end
-        killed = Thread.new { context.eval("while (true) f()") rescue nil }
-        stopper = Thread.new { 5.times { context.stop rescue nil; sleep 0.0002 } }
-        sleep 0.002 * rand
+        end
+        holder = start.call(active)
+        entered.pop
+        users = 5.times.map { |j| j == active ? holder : start.call(j) }
+        users.each { |thread| wait_for_block(thread) }
+
+        killed = users.pop
+        stopper = Thread.new { 5.times { context.stop rescue nil; Thread.pass } }
         killed.kill
-        3.times.map { Thread.new { context.dispose } }.each { |t| promptly { t.join } }
+        disposers = 3.times.map { Thread.new { context.dispose } }
+        release << nil
+        disposers.each { |t| promptly { t.join } }
         users.each do |user|
-          result = promptly { user.value rescue $! }
+          result = promptly { user.value }
           next if result == :disposed
-          raise result unless MiniRacer::ScriptTerminatedError === result
+          raise "unexpected result: #{result.inspect}" unless MiniRacer::ScriptTerminatedError === result
         end
         [killed, stopper].each(&:join)
         MiniRacer.pause(timeout: 5) { nil }

@@ -1,66 +1,107 @@
 # frozen_string_literal: true
 
 require "test_helper"
+require_relative "support/thread_wait"
 require "timeout"
 
 class MiniRacerPauseTest < Minitest::Test
+  include ThreadWait
+
   def setup
     unless MiniRacer.respond_to?(:pause)
       skip "MiniRacer.pause is only implemented for CRuby"
     end
     @context = MiniRacer::Context.new
+    @threads = []
     @started = Queue.new
     @release = Queue.new
     @context.attach(
       "block",
       proc do
         @started << true
-        @release.pop
+        @release.pop(timeout: WAIT_TIMEOUT) ||
+          raise("callback was not released")
       end
     )
   end
 
-  # Runs JavaScript in another thread, which ends after @release gets a value.
-  def busy_thread(script = "block()")
-    thread = Thread.new { @context.eval(script) }
-    @started.pop
+  def teardown
+    @release << true if @release
+    @threads&.each { |thread| thread.kill if thread.alive? }
+  end
+
+  private def start_thread(&block)
+    Thread.new(&block).tap { |thread| @threads << thread }
+  end
+
+  private def thread_value(thread)
+    assert thread.join(WAIT_TIMEOUT), "thread did not finish"
+    thread.value
+  end
+
+  # A normal V8 call can also report "sleep". Observe the thread-list check
+  # in the closed gate so a short-lived native call cannot masquerade as waiting.
+  private def start_gate_waiter(&operation)
+    waiting = Queue.new
+    thread =
+      start_thread do
+        trace =
+          TracePoint.new(:c_call) do |event|
+            if event.self.equal?(Thread) && event.method_id == :list
+              waiting << true
+              trace.disable
+            end
+          end
+        trace.enable(target_thread: Thread.current, &operation)
+      end
+    assert waiting.pop(timeout: WAIT_TIMEOUT),
+           "operation did not reach the closed gate"
     thread
   end
 
-  def assert_not_paused
-    assert_equal 2, Timeout.timeout(5) { MiniRacer::Context.new.eval("1 + 1") }
-    assert MiniRacer.pause(timeout: 5) { true }
+  # Runs JavaScript in another thread, which ends after @release gets a value.
+  private def busy_thread(script = "block()")
+    thread = start_thread { @context.eval(script) }
+    assert @started.pop(timeout: WAIT_TIMEOUT), "callback did not start"
+    thread
+  end
+
+  private def assert_not_paused
+    assert_equal 2,
+                 Timeout.timeout(WAIT_TIMEOUT) {
+                   MiniRacer::Context.new.eval("1 + 1")
+                 }
+    assert MiniRacer.pause(timeout: WAIT_TIMEOUT) { true }
   end
 
   def test_pause_blocks_other_threads
     other = MiniRacer::Context.new
     threads = nil
     result =
-      MiniRacer.pause(timeout: 1) do
+      MiniRacer.pause(timeout: WAIT_TIMEOUT) do
         # nested, and this thread can still use MiniRacer and create Contexts
-        MiniRacer.pause(timeout: 1) do
+        MiniRacer.pause(timeout: WAIT_TIMEOUT) do
           assert_equal 2, @context.eval("1 + 1")
           c = MiniRacer::Context.new
           assert_equal 3, c.eval("1 + 2")
           c.dispose
         end
         threads = [
-          Thread.new { @context.eval("20 + 22") },
-          Thread.new { other.dispose },
-          Thread.new do
+          start_gate_waiter { @context.eval("20 + 22") },
+          start_gate_waiter { other.dispose },
+          start_gate_waiter do
             c = MiniRacer::Context.new
             val = c.eval("2 + 3")
             c.dispose
             val
           end,
-          Thread.new { MiniRacer::Snapshot.new("var s = 1").size > 0 }
+          start_gate_waiter { MiniRacer::Snapshot.new("var s = 1").size > 0 }
         ]
-        sleep 0.1
-        assert threads.all?(&:alive?), "operations did not wait"
         :result
       end
     assert_equal :result, result
-    assert_equal [42, nil, 5, true], threads.map(&:value)
+    results = threads.map { |thread| thread_value(thread) }
+    assert_equal [42, nil, 5, true], results
   end
 
   def test_exception_ends_the_pause
@@ -69,16 +110,18 @@ class MiniRacerPauseTest < Minitest::Test
   end
 
   def test_only_one_thread_pauses_at_a_time
+    waiter = nil
     MiniRacer.pause do
-      Thread
-        .new do
+      contender =
+        start_thread do
           assert_raises(MiniRacer::PauseTimeoutError) do
             MiniRacer.pause(timeout: 0.05) { flunk "did not wait" }
           end
         end
-        .join
-      assert Thread.new { @context.eval("1") }.join(0.05).nil?
+      thread_value(contender)
+      waiter = start_gate_waiter { @context.eval("1") }
     end
+    assert_equal 1, thread_value(waiter)
     assert_not_paused
   end
 
@@ -91,7 +134,7 @@ class MiniRacerPauseTest < Minitest::Test
     end
     assert_equal 2, MiniRacer::Context.new.eval("1 + 1")
     @release << 42
-    assert_equal 42, worker.value
+    assert_equal 42, thread_value(worker)
   end
 
   def test_pause_lets_callbacks_use_mini_racer
@@ -104,12 +147,11 @@ class MiniRacerPauseTest < Minitest::Test
       end
     @context.attach("nested", nested)
     worker = busy_thread("block(); nested()")
-    pauser = Thread.new { MiniRacer.pause(timeout: 5) { true } }
-    sleep 0.1
-    assert pauser.alive?, "pause did not wait"
+    pauser = start_thread { MiniRacer.pause(timeout: WAIT_TIMEOUT) { true } }
+    wait_for_block(pauser, "pause")
     @release << true
-    assert_equal 43, worker.value
-    pauser.value # raises if it timed out
+    assert_equal 43, thread_value(worker)
+    assert thread_value(pauser)
   end
 
   def test_pause_inside_callback_raises
@@ -126,7 +168,7 @@ class MiniRacerPauseTest < Minitest::Test
     @context.attach("dispose", proc { @context.dispose })
 
     assert_equal 42, catch(:done) { @context.eval("jump()") }
-    assert Thread.new { @context.eval("kill()") }.join(5)
+    assert_nil thread_value(start_thread { @context.eval("kill()") })
     assert_raises(ArgumentError) { @context.eval("fail()") }
     assert_raises(MiniRacer::RuntimeError) { @context.eval("dispose()") }
     assert_raises(Timeout::Error) do
@@ -140,16 +182,26 @@ class MiniRacerPauseTest < Minitest::Test
 
   def test_interrupts_end_the_wait_for_operations
     worker = busy_thread
-    assert_raises(Timeout::Error) do
-      Timeout.timeout(0.05) { MiniRacer.pause { flunk "did not wait" } }
-    end
-    pauser = Thread.new { MiniRacer.pause { flunk "did not wait" } }
-    sleep 0.05
+    pauser =
+      start_thread do
+        assert_raises(Timeout::Error) do
+          MiniRacer.pause { flunk "did not wait" }
+        end
+      end
+    wait_for_block(pauser, "pause")
+    pauser.raise(Timeout::Error)
+    thread_value(pauser)
+
+    pauser = start_thread { MiniRacer.pause { flunk "did not wait" } }
+    wait_for_block(pauser, "pause")
     pauser.kill
-    assert pauser.join(5)
-    assert_equal 2, Timeout.timeout(5) { MiniRacer::Context.new.eval("1 + 1") }
+    assert_nil thread_value(pauser)
+    assert_equal 2,
+                 Timeout.timeout(WAIT_TIMEOUT) {
+                   MiniRacer::Context.new.eval("1 + 1")
+                 }
     @release << 42
-    assert_equal 42, worker.value
+    assert_equal 42, thread_value(worker)
     assert_not_paused
   end
 
@@ -160,11 +212,9 @@ class MiniRacerPauseTest < Minitest::Test
         proc { @context.dispose },
         proc { MiniRacer::Context.new }
       ].each do |operation|
-        Thread
-          .new do
-            assert_raises(Timeout::Error) { Timeout.timeout(0.05, &operation) }
-          end
-          .join
+        waiter = start_gate_waiter { assert_raises(Timeout::Error, &operation) }
+        waiter.raise(Timeout::Error)
+        thread_value(waiter)
       end
     end
     assert_equal 2, @context.eval("1 + 1")
@@ -175,39 +225,47 @@ class MiniRacerPauseTest < Minitest::Test
     worker = busy_thread
     result = nil
     other = MiniRacer::Context.new
-    previous = Signal.trap("USR1") { result = other.eval("6 * 7") }
+    handled_r, handled_w = IO.pipe
+    previous =
+      Signal.trap("USR1") do
+        result = other.eval("6 * 7")
+        handled_w.write_nonblock(".")
+      end
+    pausing_thread = Thread.current
     sender =
-      Thread.new do
-        sleep 0.05
+      start_thread do
+        wait_for_block(pausing_thread, "pause")
         Process.kill("USR1", Process.pid)
-        sleep 0.005 until result
+        assert handled_r.wait_readable(WAIT_TIMEOUT), "USR1 was not handled"
         @release << true
       end
-    assert MiniRacer.pause(timeout: 10) { true }
+    assert MiniRacer.pause(timeout: WAIT_TIMEOUT) { true }
     assert_equal 42, result
-    [sender, worker].each(&:join)
+    [sender, worker].each { |thread| thread_value(thread) }
   ensure
+    sender&.kill if sender&.alive?
     Signal.trap("USR1", previous) if previous
+    handled_r&.close
+    handled_w&.close
   end
 
   def test_dispose_stops_the_script_that_a_pause_waits_for
     worker =
-      Thread.new do
+      start_thread do
         @context.eval("block(); while (true) {}")
       rescue MiniRacer::Error => e
         e
       end
+    assert @started.pop(timeout: WAIT_TIMEOUT), "callback did not start"
     @release << true
-    @started.pop
+    wait_for_block(worker, "eval")
 
-    pauser = Thread.new { MiniRacer.pause(timeout: 10) { true } }
-    sleep 0.1
-    assert pauser.alive?, "pause did not wait"
-    disposer = Thread.new { @context.dispose }
-    assert pauser.join(5), "dispose and pause wait for each other"
-    assert pauser.value
-    assert disposer.join(5)
-    assert_kind_of MiniRacer::Error, worker.value
+    pauser = start_thread { MiniRacer.pause(timeout: WAIT_TIMEOUT) { true } }
+    wait_for_block(pauser, "pause")
+    disposer = start_thread { @context.dispose }
+    assert thread_value(pauser)
+    assert_nil thread_value(disposer)
+    assert_kind_of MiniRacer::Error, thread_value(worker)
   end
 
   def test_invalid_arguments
@@ -232,9 +290,9 @@ class MiniRacerPauseTest < Minitest::Test
   def test_pause_gets_past_a_callback_of_an_ended_thread
     @context.attach("suspend", proc { Fiber.yield })
     fiber =
-      Thread
-        .new { Fiber.new { @context.eval("suspend()") }.tap(&:resume) }
-        .value
+      thread_value(
+        start_thread { Fiber.new { @context.eval("suspend()") }.tap(&:resume) }
+      )
     assert_not_paused
     assert fiber.alive?
     assert_equal 2, @context.eval("1 + 1")

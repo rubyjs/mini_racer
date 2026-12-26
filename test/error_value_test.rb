@@ -228,13 +228,13 @@ class MiniRacerErrorValueTest < Minitest::Test
 
   def test_parse_errors_and_termination_have_no_value
     skip "V8 only" unless RUBY_ENGINE == "ruby"
-    @context = MiniRacer::Context.new(capture_error_values: true, timeout: 100)
+    context.attach("stopNow", -> { context.stop })
     parse = assert_raises(MiniRacer::ParseError) { context.eval("const =") }
     refute parse.error_value_captured?
     assert_nil parse.error_value
     stopped =
       assert_raises(MiniRacer::ScriptTerminatedError) do
-        context.eval("while (true) {}")
+        context.eval("stopNow()")
       end
     refute stopped.error_value_captured?
     assert_nil stopped.error_value

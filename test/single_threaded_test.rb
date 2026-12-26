@@ -16,6 +16,24 @@ class MiniRacerSingleThreadedTest < Minitest::Test
       $LOAD_PATH.unshift #{File.expand_path("../lib", __dir__).inspect}
       require "mini_racer"
 
+      require #{File.expand_path("support/thread_wait", __dir__).inspect}
+      include ThreadWait
+
+      def wait_for_eval(context, script = "while (true) {}", &on_error)
+        started = Queue.new
+        context.attach("started", proc { started << true; nil })
+        thread =
+          Thread.new do
+            context.eval("started(); \#{script}")
+          rescue StandardError => e
+            raise unless on_error
+            on_error.call(e)
+          end
+        raise "eval did not start" unless started.pop(timeout: WAIT_TIMEOUT)
+        wait_for_block(thread, "eval")
+        thread
+      end
+
       MiniRacer::Platform.set_flags!(:single_threaded)
 
       #{script}
@@ -212,8 +230,7 @@ class MiniRacerSingleThreadedTest < Minitest::Test
       end
 
       context = MiniRacer::Context.new
-      Thread.new { context.eval("while (true) {}") }
-      sleep 0.1
+      wait_for_eval(context)
       # Fall off the end. Ruby will interrupt the eval thread during VM shutdown.
     RUBY
   end
@@ -222,8 +239,7 @@ class MiniRacerSingleThreadedTest < Minitest::Test
     assert_single_threaded_script <<~'RUBY'
       Thread.report_on_exception = false
       context = MiniRacer::Context.new
-      thread = Thread.new { context.eval("while (true) {}") }
-      sleep 0.1
+      thread = wait_for_eval(context)
       thread.kill
       raise "thread did not stop" unless thread.join(3)
       raise "context should still be usable" unless context.eval("1 + 1") == 2
@@ -234,17 +250,15 @@ class MiniRacerSingleThreadedTest < Minitest::Test
     assert_single_threaded_script <<~'RUBY'
       Thread.report_on_exception = false
       context = MiniRacer::Context.new
-      thread = Thread.new do
-        begin
-          context.eval("while (true) {}")
-          raise "expected interrupt"
-        rescue RuntimeError => e
-          raise unless e.message == "interrupt"
+      interrupted = false
+      thread =
+        wait_for_eval(context) do |e|
+          raise unless e.is_a?(RuntimeError) && e.message == "interrupt"
+          interrupted = true
         end
-      end
-      sleep 0.1
       thread.raise RuntimeError, "interrupt"
       raise "thread did not stop" unless thread.join(3)
+      raise "expected interrupt" unless interrupted
       raise "context should still be usable" unless context.eval("1 + 1") == 2
     RUBY
   end
@@ -253,25 +267,46 @@ class MiniRacerSingleThreadedTest < Minitest::Test
     assert_single_threaded_script <<~'RUBY'
       Thread.report_on_exception = false
       context = MiniRacer::Context.new
-      terminated = false
+
+      # While an active eval is paused in a Ruby callback, killing a waiter must
+      # not arm termination or abort the active call when JS resumes.
+      started = Queue.new
+      release = Queue.new
+      context.attach("block", proc do
+        started << true
+        release.pop(timeout: WAIT_TIMEOUT) || raise("callback was not released")
+      end)
       active = Thread.new do
-        begin
-          context.eval("while (true) {}")
-        rescue MiniRacer::ScriptTerminatedError
-          terminated = true
-        end
+        context.eval("const x = block(); for (let i = 0; i < 1000; i++) {} x + 1")
       end
-      sleep 0.1
+      raise "callback did not start" unless started.pop(timeout: WAIT_TIMEOUT)
 
       waiter = Thread.new { context.eval("1 + 1") rescue nil }
-      sleep 0.1
+      wait_for_block(waiter, "eval")
       waiter.kill
-      sleep 0.2
-      raise "killing waiter terminated active eval" if terminated
-
-      context.stop
-      raise "active thread did not stop" unless active.join(3)
       raise "waiting thread did not stop" unless waiter.join(3)
+
+      release << 41
+      raise "active thread did not stop" unless active.join(3)
+      raise "killing waiter terminated active eval" unless active.value == 42
+
+      # Also kill a waiter while the active thread is in its native eval wait.
+      # Let JS finish normally so a late termination cannot hide behind stop.
+      released = false
+      context.attach("released", -> { released })
+      active = wait_for_eval(context, <<~JS)
+        const cell = new Int32Array(new SharedArrayBuffer(4));
+        while (!released()) Atomics.wait(cell, 0, 0, 10);
+        42;
+      JS
+      waiter = Thread.new { context.eval("1 + 1") }
+      wait_for_block(waiter, "eval")
+      wait_for_block(active, "eval")
+      waiter.kill
+      raise "waiting thread did not stop" unless waiter.join(WAIT_TIMEOUT)
+      released = true
+      raise "active eval hung" unless active.join(WAIT_TIMEOUT)
+      raise "active eval did not survive" unless active.value == 42
     RUBY
   end
 
@@ -279,13 +314,13 @@ class MiniRacerSingleThreadedTest < Minitest::Test
     assert_single_threaded_script <<~'RUBY'
       Thread.report_on_exception = false
       context = MiniRacer::Context.new
-      thread = Thread.new do
-        begin
-          context.eval("while (true) {}")
-        rescue MiniRacer::ScriptTerminatedError, MiniRacer::ContextDisposedError
+      thread =
+        wait_for_eval(context) do |e|
+          unless e.is_a?(MiniRacer::ScriptTerminatedError) ||
+                   e.is_a?(MiniRacer::ContextDisposedError)
+            raise
+          end
         end
-      end
-      sleep 0.1
       context.dispose
       raise "thread did not stop" unless thread.join(3)
     RUBY
@@ -312,13 +347,12 @@ class MiniRacerSingleThreadedTest < Minitest::Test
   def test_dispose_while_callback_is_running
     assert_single_threaded_script <<~'RUBY'
       Thread.report_on_exception = false
-      started_r, started_w = IO.pipe
-      release_r, release_w = IO.pipe
+      started = Queue.new
+      release = Queue.new
       context = MiniRacer::Context.new
       context.attach("block", proc do
-        started_w.write("x")
-        started_w.flush
-        release_r.read(1)
+        started << true
+        release.pop(timeout: WAIT_TIMEOUT) || raise("callback was not released")
         42
       end)
 
@@ -328,15 +362,16 @@ class MiniRacerSingleThreadedTest < Minitest::Test
         rescue MiniRacer::RuntimeError, MiniRacer::ContextDisposedError
         end
       end
-      started_r.read(1)
+      raise "callback did not start" unless started.pop(timeout: WAIT_TIMEOUT)
 
       dispose_thread = Thread.new { context.dispose }
-      sleep 0.1
-      release_w.write("x")
-      release_w.flush
+      begin
+        raise "dispose thread did not finish" unless dispose_thread.join(3)
+      ensure
+        release << true
+      end
 
       raise "eval thread did not finish" unless eval_thread.join(3)
-      raise "dispose thread did not finish" unless dispose_thread.join(3)
     RUBY
   end
 
@@ -356,8 +391,7 @@ class MiniRacerSingleThreadedTest < Minitest::Test
       Thread.report_on_exception = false
       20.times do
         context = MiniRacer::Context.new
-        thread = Thread.new { context.eval("while (true) {}") }
-        sleep 0.001
+        thread = wait_for_eval(context)
         thread.raise("interrupt")
         disposer = Thread.new { context.dispose }
         disposer.join(5) or exit!(1)
@@ -420,38 +454,38 @@ class MiniRacerSingleThreadedTest < Minitest::Test
     assert_single_threaded_script <<~'RUBY'
       exit 0 unless Process.respond_to?(:fork)
 
-      started_r, started_w = IO.pipe
-      release_r, release_w = IO.pipe
+      started = Queue.new
+      release = Queue.new
       context = MiniRacer::Context.new
       context.attach("block", proc do
-        started_w.write("x")
-        started_w.flush
-        release_r.read(1)
+        started << true
+        release.pop(timeout: WAIT_TIMEOUT) || raise("callback was not released")
         42
       end)
 
       worker = Thread.new do
         raise "bad callback result" unless context.eval("block()") == 42
       end
-      started_r.read(1)
+      raise "callback did not start" unless started.pop(timeout: WAIT_TIMEOUT)
 
-      pid = fork do
-        Thread.new do
-          sleep 3
-          warn "child timed out"
-          exit! 99
+      begin
+        pid = fork do
+          Thread.new do
+            sleep 3
+            warn "child timed out"
+            exit! 99
+          end
+
+          context = nil
+          GC.start
+          GC.compact if GC.respond_to?(:compact)
+          exit! 0
         end
-
-        context = nil
-        GC.start
-        GC.compact if GC.respond_to?(:compact)
-        exit! 0
+        _, status = Process.wait2(pid)
+        raise "child failed with status #{status.inspect}" unless status.success?
+      ensure
+        release << true
       end
-      _, status = Process.wait2(pid)
-      raise "child failed with status #{status.inspect}" unless status.success?
-
-      release_w.write("x")
-      release_w.flush
       raise "worker did not finish" unless worker.join(3)
     RUBY
   end
@@ -597,7 +631,7 @@ class MiniRacerSingleThreadedTest < Minitest::Test
       jobs = Queue.new
       results = Queue.new
       old_thread = Thread.new { while (job = jobs.pop); results << job.call; end }
-      Thread.pass until old_thread.status == "sleep"
+      wait_for_block(old_thread, "pop")
 
       compile = <<~JS
         function f(n) {
@@ -615,10 +649,12 @@ class MiniRacerSingleThreadedTest < Minitest::Test
 
       # the runner thread of |unused| starts here, as a child of the old thread
       jobs << proc { unused.eval(compile) }
-      raise "bad eval" unless results.pop == 42
+      raise "bad eval" unless results.pop(timeout: WAIT_TIMEOUT) == 42
       jobs << proc { contexts[0].low_memory_notification; contexts[0].eval("f(42)") }
-      raise "bad eval" unless results.pop == 42
+      raise "bad eval" unless results.pop(timeout: WAIT_TIMEOUT) == 42
 
+      jobs.close
+      raise "old thread did not stop" unless old_thread.join(WAIT_TIMEOUT)
       # the main thread is older too, and frees the contexts when it exits
       contexts.each(&:dispose)
     RUBY
@@ -629,7 +665,7 @@ class MiniRacerSingleThreadedTest < Minitest::Test
       200.times do |i|
         context = MiniRacer::Context.new
         thread = Thread.new { context.eval("while (true) {}") }
-        Thread.pass until thread.status == "sleep" || i.odd?
+        wait_for_block(thread, "eval") if i.even?
         thread.kill
         unless thread.join(5)
           warn "thread #{i} did not stop"

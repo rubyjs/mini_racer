@@ -7,6 +7,9 @@ root=$PWD
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cp -R test "$work/"
+# Only the isolated native race fixture builds a test adapter against the installed engine.
+mkdir -p "$work/ext/mini_racer_extension"
+cp ext/mini_racer_extension/*.c ext/mini_racer_extension/*.h "$work/ext/mini_racer_extension/"
 cd "$work"
 gem install --no-document --local "$root"/pkg/*-"$EXPECTED_PLATFORM".gem
 ruby test/smoke/minimal.rb
