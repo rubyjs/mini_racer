@@ -1,4 +1,4 @@
-- 0.23.0.pre8 - 25-12-2026
+- 0.23.0.pre8 - 27-12-2026
   - Raise `MiniRacer::V8OutOfMemoryError` on CRuby when V8 reaches its heap limit (or `MiniRacer::SnapshotError` during `Snapshot.new` and `Snapshot#warmup!`), instead of aborting the process. Enforce `max_memory:` for single large pure-heap allocations, oversized `MiniRacer::Binary` arguments, and limits above 1 GiB (raising V8's old-generation limit up to 3 GiB), while bounding further heap growth after an OOM until memory is freed
   - Enforce `timeout:` on CRuby during `Context#attach` (when getters or setters run JavaScript), `Context#perform_microtask_checkpoint` and `Context#pump_message_loop`, and enforce `max_memory:` in `Context#perform_microtask_checkpoint` and `Context#pump_message_loop`. Fix `Context#pump_message_loop` hanging after a rescued nested timeout
   - Let `Timeout`, `Thread#raise`, `Thread#kill` and Ctrl-C interrupt `Snapshot.new` and `Snapshot#warmup!` on CRuby, disposing the temporary context without swallowing asynchronous interrupts or kills
@@ -6,9 +6,8 @@
   - Support arbitrary Ruby string encodings (such as `Shift_JIS` and `UTF-16BE`) on CRuby, reject odd-length `UTF-16LE` strings instead of truncating, serialize `Time` subclasses as JavaScript `Date`s, transcode Ruby callback exception messages to UTF-8 for JavaScript, and safely decode JavaScript `Error` objects whose `message` or `stack` contains unpaired UTF-16 surrogates or matches the internal function marker
   - Fix the uncloneable-value filter on CRuby to handle cyclic objects, arrays, `Map`s and `Set`s without stack overflow, preserve built-in values (such as `Date`, `RegExp`, `ArrayBuffer`, typed arrays, `Error` and boxed primitives), and filter callback arguments as well
   - Support `//# sourceURL=` directives and non-UTF-8 filenames with `source_maps: true` on CRuby, snapshot per-call source maps so concurrent or nested `eval`s, mutable filenames and `Context#dispose` can't corrupt backtraces, and keep `source_maps: true` contexts usable inside Ruby signal (`trap`) handlers
+  - Release obsolete source maps on CRuby when the last call using them finishes, even if a Ruby callback raises an exception
   - Make `Context.new` participate in `MiniRacer.pause` on CRuby, validate keyword arguments before mutating the context, reject reentrant or concurrent initialization of the same `Context`, and avoid leaking callback slots if `Context#attach` fails or is interrupted while encoding the callback name
-
-- 0.23.0.pre7 - 25-12-2026
   - Return only the bytes of a typed array or `DataView` that covers a part of its `ArrayBuffer` on CRuby, instead of the whole buffer
   - `Context#dispose` now frees V8's memory, its thread and the attached Ruby callbacks before it returns on CRuby, instead of when the `Context` is garbage collected
   - Free Ruby callbacks that JavaScript can't call anymore on CRuby, for example after `Context#attach` replaced them, and don't keep those that failed to attach
@@ -19,7 +18,7 @@
   - Raise `MiniRacer::RuntimeError` on CRuby, instead of `MiniRacer::InternalError`, when a getter or setter that `Context#attach` runs throws a JavaScript error
   - Raise JavaScript errors from `FinalizationRegistry` callbacks as `MiniRacer::RuntimeError` in `Context#pump_message_loop` on CRuby, instead of printing them
   - Raise `MiniRacer::RuntimeError` on CRuby, instead of `MiniRacer::ContextDisposedError`, when JavaScript throws an exception again that a Ruby callback raised during an earlier nested call
-  - Fix garbage collection after a `MiniRacer::V8OutOfMemoryError` ending the evaluation that would free the memory on CRuby
+  - Allow a small amount of heap growth on CRuby after a `MiniRacer::V8OutOfMemoryError` so V8 can compile and run the script that frees the memory, even if garbage collection runs first
   - Raise the original exception on CRuby if a Ruby callback fails while `Context#attach` runs a getter or setter, or in a `FinalizationRegistry` callback during `Context#pump_message_loop`
   - Raise an exception on CRuby when a request or response is too big or memory runs out, instead of aborting or using incomplete data
   - Stop waking up idle CRuby contexts again and again with `ensure_gc_after_idle:`
