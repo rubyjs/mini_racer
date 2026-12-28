@@ -117,7 +117,7 @@ jobs:
           esac
           ruby tools/v8/matrix.rb "$OP" >> "$GITHUB_OUTPUT"
           echo 'run=true' >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.plan.outputs.run == 'true'
         with:
           name: pin
@@ -228,7 +228,7 @@ jobs:
         with:
           path: .v8-build/ccache/
           key: ${{ steps.compiled.outputs.cache-primary-key }}
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: engine-${{ matrix.platform }}
           path: .v8-build/engines/${{ matrix.platform }}/
@@ -265,7 +265,7 @@ jobs:
           name: engine-${{ matrix.platform }}
           path: tmp/${{ matrix.platform }}/stage/lib/mini_racer/engine
       - run: ruby tools/v8/package.rb "$RCD_PLATFORM" "tmp/$RCD_PLATFORM/stage/lib/mini_racer"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: gem-${{ matrix.platform }}
           path: pkg/*.gem
@@ -296,11 +296,11 @@ jobs:
           gem build mini_racer.gemspec
           MINI_RACER_ENGINE_DIR="$PWD/built/engine-x86_64-linux-gnu" gem install --local --no-document ./*.gem
           ruby test/smoke/minimal.rb
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: gem-ruby
           path: '*.gem'
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: digests
           path: engines.lock
