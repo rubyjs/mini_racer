@@ -85,4 +85,55 @@ class BuildTest < Minitest::Test
   ensure
     ENV["V8_CC_WRAPPER"] = saved
   end
+
+  def test_compile_adapters_pins_images_and_overlays_ruby_4_1_only_for_gnu
+    Dir.mktmpdir("mini-racer-adapters-") do |dir|
+      bin = File.join(dir, "bin")
+      log = File.join(dir, "docker.log")
+      FileUtils.mkdir_p(bin)
+      File.write(File.join(bin, "docker"), <<~'SH', perm: 0o755)
+        #!/bin/sh
+        printf '%s' "$*" | tr '\n' ' ' >> "$DOCKER_LOG"
+        printf '\n' >> "$DOCKER_LOG"
+      SH
+      File.write(
+        File.join(bin, "tar"),
+        "#!/bin/sh\ncat >/dev/null\n",
+        perm: 0o755
+      )
+      env = { "PATH" => "#{bin}:#{ENV.fetch("PATH")}", "DOCKER_LOG" => log }
+      script = File.join(V8Build::ROOT, "tools/v8/compile-adapters")
+
+      V8Build::MATRIX
+        .fetch("platforms")
+        .each do |platform|
+          File.write(log, "")
+          _, err, status = Open3.capture3(env, script, platform)
+          assert status.success?, "#{platform}: #{err}"
+          calls = File.readlines(log, chomp: true)
+          if platform.end_with?("-linux-gnu")
+            assert_equal 2, calls.size, platform
+            assert_match(
+              /rake-compiler-dock-image:1\.13\.0-mri-#{Regexp.escape(platform)}@sha256:[0-9a-f]{64}/,
+              calls[0]
+            )
+            assert_match(
+              /rake-compiler-dock-image:1\.12\.0-mri-#{Regexp.escape(platform)}@sha256:[0-9a-f]{64}/,
+              calls[1]
+            )
+            assert_includes calls[1], "ruby-4.1.0:ro"
+          else
+            assert_equal 1, calls.size, platform
+            assert_match(
+              /rake-compiler-dock-image:1\.13\.0-mri-#{Regexp.escape(platform)}@sha256:[0-9a-f]{64}/,
+              calls[0]
+            )
+          end
+        end
+
+      _, err, status = Open3.capture3(env, script, "bogus-platform")
+      refute status.success?
+      assert_includes err, "Unknown platform"
+    end
+  end
 end

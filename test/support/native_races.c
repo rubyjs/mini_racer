@@ -139,6 +139,60 @@ static VALUE reply_ready(VALUE self)
     return ready ? Qtrue : Qfalse;
 }
 
+static void (*real_single_threaded_enter)(struct State *, struct Context *,
+                                          void (*)(struct Context *));
+static Barrier pre_eval_gate;
+static atomic_bool at_pre_eval_gate;
+
+static void hold_before_eval_cb(struct State *pst, const uint8_t *p, size_t n)
+{
+    engine_api.v8_eval = real_eval;
+    atomic_store(&at_pre_eval_gate, true);
+    barrier_wait(&pre_eval_gate);
+    real_eval(pst, p, n);
+}
+
+static void hold_before_enter_cb(struct State *pst, struct Context *c,
+                                 void (*f)(struct Context *))
+{
+    engine_api.v8_single_threaded_enter = real_single_threaded_enter;
+    // single_threaded_runner holds |c->mtx| here; release it so the stopper
+    // thread can call Context#stop before v8_single_threaded_enter locks V8.
+    pthread_mutex_unlock(&c->mtx);
+    atomic_store(&at_pre_eval_gate, true);
+    barrier_wait(&pre_eval_gate);
+    pthread_mutex_lock(&c->mtx);
+    real_single_threaded_enter(pst, c, f);
+}
+
+static VALUE hold_before_next_eval(VALUE self)
+{
+    (void)self;
+    if (barrier_init(&pre_eval_gate, 2)) rb_raise(rb_eRuntimeError, "barrier_init");
+    atomic_store(&at_pre_eval_gate, false);
+    if (single_threaded) {
+        real_single_threaded_enter = engine_api.v8_single_threaded_enter;
+        engine_api.v8_single_threaded_enter = hold_before_enter_cb;
+    } else {
+        real_eval = engine_api.v8_eval;
+        engine_api.v8_eval = hold_before_eval_cb;
+    }
+    return Qnil;
+}
+
+static VALUE pre_eval_blocked(VALUE self)
+{
+    (void)self;
+    return atomic_load(&at_pre_eval_gate) ? Qtrue : Qfalse;
+}
+
+static VALUE release_pre_eval(VALUE self)
+{
+    (void)self;
+    barrier_wait(&pre_eval_gate);
+    return Qnil;
+}
+
 MINI_RACER_ENGINE_EXPORT void Init_native_races(void)
 {
     Init_mini_racer_extension();
@@ -150,4 +204,7 @@ MINI_RACER_ENGINE_EXPORT void Init_native_races(void)
     rb_define_method(context_class, "release_reply", release_reply, 0);
     rb_define_method(context_class, "reply_ready?", reply_ready, 0);
     rb_define_method(context_class, "eval_with_late_timeout", eval_with_late_timeout, 1);
+    rb_define_method(context_class, "hold_before_next_eval", hold_before_next_eval, 0);
+    rb_define_method(context_class, "pre_eval_blocked?", pre_eval_blocked, 0);
+    rb_define_method(context_class, "release_pre_eval", release_pre_eval, 0);
 }

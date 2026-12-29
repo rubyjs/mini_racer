@@ -690,6 +690,366 @@ class MiniRacerSourceMapsTest < Minitest::Test
     assert status.success?, "trap handler failed: #{stderr}"
   end
 
+  def test_source_maps_error_in_signal_trap_uncontended_and_contended
+    skip "V8 only" unless RUBY_ENGINE == "ruby"
+    skip "USR1 trap not supported" unless Signal.list.key?("USR1")
+
+    script = <<~'RUBY'
+      require "json"
+      require "mini_racer"
+
+      source_maps_cls = MiniRacer::Context.const_get(:SourceMaps)
+      cache = source_maps_cls.const_get(:CACHE)
+      global_lock = source_maps_cls.const_get(:LOCK)
+
+      ctx = MiniRacer::Context.new(source_maps: true)
+      map_data = [JSON.generate(version: 3, sources: ["trap.ts"], mappings: "AAME")].pack("m0")
+      ctx.eval(
+        "function boom() { throw new Error('trap boom') }\n//# sourceMappingURL=data:application/json;base64,#{map_data}",
+        filename: "t.js"
+      )
+
+      run_in_trap = proc do |&blk|
+        result = nil
+        err = nil
+        done = false
+        trap(:USR1) do
+          begin
+            result = blk.call
+          rescue Exception => e
+            err = e
+          ensure
+            done = true
+          end
+        end
+        Process.kill(:USR1, Process.pid)
+        sleep 0.005 until done
+        raise err if err
+        result
+      end
+
+      # 1. Uncontended trap: mapped error stays MiniRacer::RuntimeError and resolves to original location.
+      bt1 = run_in_trap.call do
+        ctx.call("boom")
+        raise "expected RuntimeError"
+      rescue MiniRacer::RuntimeError => e
+        e.backtrace
+      end
+      abort "uncontended trap did not map frame: #{bt1.inspect}" unless bt1.first.include?("trap.ts:7:3")
+
+      # 2. Contended global LOCK in trap: stays MiniRacer::RuntimeError with unmapped fallback,
+      # and registering a new mapped script in trap also stays usable.
+      bt2 = nil
+      bt2_new = nil
+      global_lock.synchronize do
+        bt2, bt2_new = run_in_trap.call do
+          first_bt =
+            begin
+              ctx.call("boom")
+              raise "expected RuntimeError"
+            rescue MiniRacer::RuntimeError => e
+              e.backtrace
+            end
+          new_map = [JSON.generate(version: 3, sources: ["new_trap.ts"], mappings: "AAME")].pack("m0")
+          second_bt =
+            begin
+              ctx.eval(
+                "throw new Error('new trap boom')\n//# sourceMappingURL=data:application/json;base64,#{new_map}",
+                filename: "new_t.js"
+              )
+              raise "expected RuntimeError"
+            rescue MiniRacer::RuntimeError => e
+              e.backtrace
+            end
+          [first_bt, second_bt]
+        end
+      end
+      abort "contended LOCK trap lost frame: #{bt2.inspect}" unless bt2.first.include?("t.js:1:")
+      abort "contended LOCK new map failed: #{bt2_new.inspect}" unless bt2_new.first.include?("new_trap.ts:7:3")
+
+      # 3. Contended per-Map @lock in trap: stays MiniRacer::RuntimeError with unmapped fallback.
+      files = ctx.instance_variable_get(:@source_maps).instance_variable_get(:@files)
+      map_obj = cache[files["t.js"]]
+      map_lock = map_obj.instance_variable_get(:@lock)
+      bt3 = nil
+      map_lock.synchronize do
+        bt3 = run_in_trap.call do
+          ctx.call("boom")
+          raise "expected RuntimeError"
+        rescue MiniRacer::RuntimeError => e
+          e.backtrace
+        end
+      end
+      abort "contended Map @lock trap lost frame: #{bt3.inspect}" unless bt3.first.include?("t.js:1:")
+
+      # 4. After locks are released, mapped resolution still works normally.
+      begin
+        ctx.call("boom")
+        abort "expected RuntimeError"
+      rescue MiniRacer::RuntimeError => e
+        abort "post-trap mapping broken: #{e.backtrace.inspect}" unless e.backtrace.first.include?("trap.ts:7:3")
+      end
+
+      ctx.dispose
+    RUBY
+
+    _stdout, stderr, status =
+      Open3.capture3(
+        RbConfig.ruby,
+        "-I#{File.expand_path("../lib", __dir__)}",
+        "-e",
+        script
+      )
+    assert status.success?, "trap source maps test failed: #{stderr}"
+  end
+
+  def test_source_maps_interrupted_first_parse_does_not_disable_map
+    skip "V8 only" unless RUBY_ENGINE == "ruby"
+
+    script = <<~'RUBY'
+      require "json"
+      require "mini_racer"
+
+      ctx = MiniRacer::Context.new(source_maps: true)
+      map_data = [JSON.generate(version: 3, sources: ["retry.ts"], mappings: "AAME")].pack("m0")
+      ctx.eval(
+        "function boom() { throw new Error('boom') }\n//# sourceMappingURL=data:application/json;base64,#{map_data}",
+        filename: "retry.js"
+      )
+
+      # Simulate an asynchronous interrupt during the first JSON.parse.
+      interrupted_once = false
+      JSON.singleton_class.prepend(Module.new do
+        define_method(:parse) do |*args, **kwargs|
+          unless interrupted_once
+            interrupted_once = true
+            raise Interrupt, "simulated interrupt during first parse"
+          end
+          super(*args, **kwargs)
+        end
+      end)
+
+      begin
+        ctx.call("boom")
+        abort "expected Interrupt on first parse"
+      rescue Interrupt
+      end
+
+      # Map must not be permanently disabled and its lock must not be leaked.
+      files = ctx.instance_variable_get(:@source_maps).instance_variable_get(:@files)
+      map_obj = MiniRacer::Context.const_get(:SourceMaps).const_get(:CACHE)[files["retry.js"]]
+      abort "map lock was leaked" if map_obj.instance_variable_get(:@lock).locked?
+
+      begin
+        ctx.call("boom")
+        abort "expected RuntimeError on second call"
+      rescue MiniRacer::RuntimeError => e
+        abort "map was disabled after interrupted parse: #{e.backtrace.inspect}" unless e.backtrace.first.include?("retry.ts:7:3")
+      end
+
+      # A genuinely corrupt map still disables itself without masking the JS error.
+      bad = ["not valid json"].pack("m0")
+      ctx.eval(
+        "function badBoom() { throw new Error('bad') }\n//# sourceMappingURL=data:application/json;base64,#{bad}",
+        filename: "bad.js"
+      )
+      begin
+        ctx.call("badBoom")
+        abort "expected RuntimeError for bad map"
+      rescue MiniRacer::RuntimeError => e
+        abort "expected unmapped frame: #{e.backtrace.inspect}" unless e.backtrace.first.include?("bad.js:1:")
+      end
+
+      ctx.dispose
+    RUBY
+
+    _stdout, stderr, status =
+      Open3.capture3(
+        RbConfig.ruby,
+        "-I#{File.expand_path("../lib", __dir__)}",
+        "-e",
+        script
+      )
+    assert status.success?, "interrupted parse test failed: #{stderr}"
+  end
+
+  def test_source_maps_with_lock_edge_cases
+    skip "V8 only" unless RUBY_ENGINE == "ruby"
+
+    source_maps_cls = MiniRacer::Context.const_get(:SourceMaps)
+    mutex = Mutex.new
+
+    # Normal acquisition yields true once and unlocks.
+    calls = 0
+    res =
+      source_maps_cls.with_lock(mutex) do |locked|
+        calls += 1
+        assert locked
+        assert mutex.owned?
+        :ok
+      end
+    assert_equal :ok, res
+    assert_equal 1, calls
+    refute mutex.locked?
+
+    # Recursive acquisition on same thread yields false once and keeps outer lock held.
+    inner_calls = 0
+    mutex.synchronize do
+      inner_res =
+        source_maps_cls.with_lock(mutex) do |locked|
+          inner_calls += 1
+          refute locked
+          :recursive_fallback
+        end
+      assert_equal :recursive_fallback, inner_res
+      assert mutex.owned?
+    end
+    assert_equal 1, inner_calls
+    refute mutex.locked?
+
+    # ThreadError raised inside the block must propagate and never re-run the block.
+    calls = 0
+    err =
+      assert_raises(ThreadError) do
+        source_maps_cls.with_lock(mutex) do |locked|
+          calls += 1
+          assert locked
+          raise ThreadError, "from block"
+        end
+      end
+    assert_equal "from block", err.message
+    assert_equal 1, calls
+    refute mutex.locked?
+
+    # break inside block must run once and unlock.
+    calls = 0
+    val =
+      source_maps_cls.with_lock(mutex) do |locked|
+        calls += 1
+        break :broke, locked
+      end
+    assert_equal [:broke, true], val
+    assert_equal 1, calls
+    refute mutex.locked?
+
+    # Contended by another thread: waits and acquires.
+    holding = Queue.new
+    release = Queue.new
+    holder =
+      Thread.new do
+        mutex.synchronize do
+          holding << true
+          release.pop
+        end
+      end
+    holding.pop
+    waiter =
+      Thread.new do
+        source_maps_cls.with_lock(mutex) { |locked| [locked, mutex.owned?] }
+      end
+    wait_until_sleeping(waiter)
+    release << true
+    holder.join
+    assert_equal [true, true], waiter.value
+    refute mutex.locked?
+
+    # Exercise the trap-context fallback path directly as well (synchronize raises ThreadError).
+    trap_mutex_cls =
+      Class.new do
+        def initialize(real)
+          @real = real
+        end
+
+        def owned?
+          @real.owned?
+        end
+
+        def try_lock
+          @real.try_lock
+        end
+
+        def unlock
+          @real.unlock
+        end
+
+        def synchronize
+          raise ThreadError, "can't be called from trap context"
+        end
+      end
+    trap_mutex = trap_mutex_cls.new(mutex)
+
+    # Uncontended trap fallback: acquires via try_lock, yields true once, unlocks.
+    calls = 0
+    res =
+      source_maps_cls.with_lock(trap_mutex) do |locked|
+        calls += 1
+        assert locked
+        assert mutex.owned?
+        :trap_ok
+      end
+    assert_equal :trap_ok, res
+    assert_equal 1, calls
+    refute mutex.locked?
+
+    # Trap fallback with block raising ThreadError must propagate and run once.
+    calls = 0
+    err =
+      assert_raises(ThreadError) do
+        source_maps_cls.with_lock(trap_mutex) do |locked|
+          calls += 1
+          assert locked
+          raise ThreadError, "from trap block"
+        end
+      end
+    assert_equal "from trap block", err.message
+    assert_equal 1, calls
+    refute mutex.locked?
+
+    # Contended trap fallback (held by another thread): yields false once without unlocking holder.
+    holding = Queue.new
+    release = Queue.new
+    holder =
+      Thread.new do
+        mutex.synchronize do
+          holding << true
+          release.pop
+          assert mutex.owned?
+        end
+      end
+    holding.pop
+    calls = 0
+    res =
+      source_maps_cls.with_lock(trap_mutex) do |locked|
+        calls += 1
+        refute locked
+        :contended_fallback
+      end
+    assert_equal :contended_fallback, res
+    assert_equal 1, calls
+    release << true
+    holder.join
+    refute mutex.locked?
+
+    # Asynchronous exceptions must never leak the mutex on either path.
+    [mutex, trap_mutex].each do |target|
+      40.times do
+        started = Queue.new
+        t =
+          Thread.new do
+            started << true
+            loop { source_maps_cls.with_lock(target) { Thread.pass } }
+          rescue Interrupt
+            :interrupted
+          end
+        started.pop
+        Thread.pass
+        t.raise(Interrupt)
+        assert t.join(5), "thread did not exit after async Interrupt"
+        refute mutex.locked?, "mutex leaked on async exception"
+      end
+    end
+  end
+
   private
 
   def wait_until_sleeping(thread)

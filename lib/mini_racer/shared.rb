@@ -28,7 +28,7 @@ module MiniRacer
               "snapshot must be a Snapshot object, passed a #{snapshot.inspect}"
       end
 
-      # defined in the C class
+      # defined in truffleruby.rb
       init_with_snapshot(snapshot)
     end
   end
@@ -37,7 +37,7 @@ module MiniRacer
     class << self
       def set_flags!(*args, **kwargs)
         flags_to_strings([args, kwargs]).each do |flag|
-          # defined in the C class
+          # defined in truffleruby.rb
           set_flag_as_str!(flag)
         end
       end
@@ -61,39 +61,45 @@ module MiniRacer
     end
   end
 
-  # eval is defined in the C class
   class Context
+    INT32_MAX = (1 << 31) - 1
+    UINT32_MAX = (1 << 32) - 1
+    FIXNUM_MIN = -(1 << 62)
+    FIXNUM_MAX = (1 << 62) - 1
+    private_constant :INT32_MAX, :UINT32_MAX, :FIXNUM_MIN, :FIXNUM_MAX
+
+    @max_memory_warning_mutex = Mutex.new
+    @max_memory_warned = false
+
+    def self.warn_max_memory_once
+      should_warn =
+        @max_memory_warning_mutex.synchronize do
+          if @max_memory_warned
+            false
+          else
+            @max_memory_warned = true
+            true
+          end
+        end
+      return unless should_warn
+
+      MiniRacer.__send__(
+        :log_warning,
+        "mini_racer: max_memory is not enforced on TruffleRuby"
+      )
+    end
+    private_class_method :warn_max_memory_once
+
     class ExternalFunction
       def initialize(name, callback, parent)
         unless String === name
           raise ArgumentError, "parent_object must be a String"
         end
+        @full_name = name
         parent_object, _, @name = name.rpartition(".")
         @callback = callback
         @parent = parent
-        @parent_object_eval = nil
-        @parent_object = nil
-
-        unless parent_object.empty?
-          @parent_object = parent_object
-
-          @parent_object_eval = ""
-          prev = ""
-          first = true
-          parent_object
-            .split(".")
-            .each do |obj|
-              prev << obj
-              if first
-                @parent_object_eval << "if (typeof #{prev} !== 'object' || typeof #{prev} !== 'function') { #{prev} = {} };\n"
-              else
-                @parent_object_eval << "#{prev} = #{prev} || {};\n"
-              end
-              prev << "."
-              first = false
-            end
-          @parent_object_eval << "#{parent_object};"
-        end
+        @parent_object = parent_object.empty? ? nil : parent_object
         notify_v8
       end
     end
@@ -102,6 +108,7 @@ module MiniRacer
       max_memory: nil,
       timeout: nil,
       isolate: nil,
+      verbose_exceptions: false,
       raise_on_unhandled_rejection: false,
       capture_error_values: false,
       source_maps: false,
@@ -109,6 +116,10 @@ module MiniRacer
       snapshot: nil,
       marshal_stack_depth: nil
     )
+      if verbose_exceptions
+        raise MiniRacer::Error,
+              "verbose_exceptions is not supported on TruffleRuby"
+      end
       if raise_on_unhandled_rejection
         raise MiniRacer::Error,
               "raise_on_unhandled_rejection is not supported on TruffleRuby"
@@ -136,17 +147,15 @@ module MiniRacer
       )
 
       @functions = {}
-      @timeout = nil
-      @max_memory = nil
-      @current_exception = nil
-      @timeout = timeout
-      @max_memory = max_memory
+      @timeout = timeout&.positive? ? timeout : nil
+      @max_memory = max_memory&.positive? ? max_memory : nil
       @marshal_stack_depth = marshal_stack_depth
 
       # false signals it should be fetched if requested
       @isolate = isolate || false
 
-      @ensure_gc_after_idle = ensure_gc_after_idle
+      @ensure_gc_after_idle =
+        ensure_gc_after_idle&.positive? ? ensure_gc_after_idle : nil
 
       if @ensure_gc_after_idle
         @last_eval = nil
@@ -155,61 +164,50 @@ module MiniRacer
       end
 
       @disposed = false
-
-      @callback_mutex = Mutex.new
-      @callback_running = false
-      @thread_raise_called = false
+      @state_mutex = Mutex.new
+      @nesting_depth = 0
       @eval_thread = nil
+      @stop_threads = []
 
-      # defined in the C class
+      # defined in truffleruby.rb
       init_unsafe(isolate, snapshot)
+
+      self.class.__send__(:warn_max_memory_once) if @max_memory
     end
 
     def isolate
       return @isolate if @isolate != false
-      # defined in the C class
+      # defined in truffleruby.rb
       @isolate = create_isolate_value
     end
 
-    def eval(str, options = nil)
-      if options && options[:module]
-        raise ArgumentError, "module: true requires eval_await"
+    def eval(str, filename: nil, **kwargs)
+      is_module = kwargs.delete(:module)
+      unless kwargs.empty?
+        keys = kwargs.keys.map(&:inspect).join(", ")
+        plural = kwargs.size > 1 ? "s" : ""
+        raise ArgumentError, "unknown keyword#{plural}: #{keys}"
+      end
+      raise ArgumentError, "module: true requires eval_await" if is_module
+
+      unless str.is_a?(String)
+        raise TypeError, "wrong type argument #{str.class} (should be a string)"
+      end
+      unless filename.nil? || filename.is_a?(String)
+        raise TypeError,
+              "wrong type argument #{filename.class} (should be a string)"
       end
 
-      if @disposed
-        raise(
-          ContextDisposedError,
-          "attempted to call eval on a disposed context!"
-        )
-      end
-
-      filename = options && options[:filename].to_s
-
-      @eval_thread = Thread.current
-      isolate_mutex.synchronize do
-        @current_exception = nil
-        timeout { eval_unsafe(str, filename) }
-      end
-    ensure
-      @eval_thread = nil
-      ensure_gc_thread if @ensure_gc_after_idle
+      with_execution_scope("eval") { eval_unsafe(str, filename) }
     end
 
     def call(function_name, *arguments)
-      if @disposed
-        raise(
-          ContextDisposedError,
-          "attempted to call function on a disposed context!"
-        )
+      unless function_name.is_a?(String)
+        raise TypeError,
+              "wrong type argument #{function_name.class} (should be a string)"
       end
 
-      @eval_thread = Thread.current
-      isolate_mutex.synchronize do
-        timeout { call_unsafe(function_name, *arguments) }
-      end
-    ensure
-      @eval_thread = nil
-      ensure_gc_thread if @ensure_gc_after_idle
+      with_execution_scope("call") { call_unsafe(function_name, *arguments) }
     end
 
     def eval_await(*, **)
@@ -221,53 +219,85 @@ module MiniRacer
     end
 
     def dispose
-      return if @disposed
+      return if @state_mutex.synchronize { @disposed }
+
       isolate_mutex.synchronize do
-        return if @disposed
+        @state_mutex.synchronize do
+          return if @disposed
+          if @nesting_depth > 0
+            raise MiniRacer::RuntimeError,
+                  "context dispose: Device or resource busy"
+          end
+        end
         dispose_unsafe
-        @disposed = true
-        @isolate = nil # allow it to be garbage collected, if set
+        @state_mutex.synchronize do
+          @disposed = true
+          @isolate = nil # allow it to be garbage collected, if set
+        end
       end
     end
 
     def attach(name, callback)
-      if @disposed
-        raise(
-          ContextDisposedError,
-          "attempted to call function on a disposed context!"
-        )
+      unless String === name
+        raise ArgumentError, "parent_object must be a String"
       end
 
-      wrapped =
-        lambda do |*args|
-          begin
-            r = nil
-
-            begin
-              @callback_mutex.synchronize { @callback_running = true }
-              r = callback.call(*args)
-            ensure
-              @callback_mutex.synchronize { @callback_running = false }
-            end
-
-            # wait up to 2 seconds for this to be interrupted
-            # will very rarely be called cause #raise is called
-            # in another mutex
-            @callback_mutex.synchronize { sleep 2 if @thread_raise_called }
-
-            r
-          ensure
-            @callback_mutex.synchronize { @thread_raise_called = false }
-          end
-        end
-
-      isolate_mutex.synchronize do
-        external = ExternalFunction.new(name, wrapped, self)
+      with_execution_scope("attach") do
+        external = ExternalFunction.new(name, callback, self)
         @functions["#{name}"] = external
       end
     end
 
     private
+
+    def with_execution_scope(op_name)
+      outermost = false
+      disposed_label = op_name == "eval" ? "eval" : "function"
+
+      isolate_mutex.synchronize do
+        @state_mutex.synchronize do
+          if @disposed
+            raise(
+              ContextDisposedError,
+              "attempted to call #{disposed_label} on a disposed context!"
+            )
+          end
+          if @stopped
+            raise MiniRacer::RuntimeError,
+                  "TruffleRuby does not support #{op_name} after stop"
+          end
+
+          outermost = (@nesting_depth == 0)
+          @nesting_depth += 1
+          @eval_thread = Thread.current if outermost
+        end
+
+        begin
+          if outermost
+            timeout { yield }
+          else
+            yield
+          end
+        ensure
+          stop_threads = nil
+          @state_mutex.synchronize do
+            if outermost
+              @nesting_depth = 0
+              @eval_thread = nil
+              unless @stop_threads.empty?
+                stop_threads = @stop_threads.dup
+                @stop_threads.clear
+              end
+            elsif @nesting_depth > 0
+              @nesting_depth -= 1
+            end
+          end
+          stop_threads&.each(&:join)
+        end
+      end
+    ensure
+      ensure_gc_thread if outermost && @ensure_gc_after_idle
+    end
 
     def ensure_gc_thread
       @last_eval = Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -281,17 +311,19 @@ module MiniRacer
             while !done
               now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 
-              if @disposed
+              if @state_mutex.synchronize { @disposed }
                 @ensure_gc_thread = nil
                 break
               end
 
-              if !@eval_thread &&
+              if !@state_mutex.synchronize { @eval_thread } &&
                    ensure_gc_after_idle_seconds < now - @last_eval
                 @ensure_gc_mutex.synchronize do
                   isolate_mutex.synchronize do
-                    if !@eval_thread
-                      low_memory_notification if !@disposed
+                    if !@state_mutex.synchronize { @eval_thread }
+                      unless @state_mutex.synchronize { @disposed }
+                        low_memory_notification
+                      end
                       @ensure_gc_thread = nil
                       done = true
                     end
@@ -301,15 +333,6 @@ module MiniRacer
               sleep ensure_gc_after_idle_seconds if !done
             end
           end
-      end
-    end
-
-    def stop_attached
-      @callback_mutex.synchronize do
-        if @callback_running
-          @eval_thread.raise ScriptTerminatedError, "Terminated during callback"
-          @thread_raise_called = true
-        end
       end
     end
 
@@ -338,6 +361,7 @@ module MiniRacer
       mutex.synchronize { done = true }
 
       wp.close
+      wp = nil
 
       # ensure we do not leak a thread in state
       t.join
@@ -346,6 +370,7 @@ module MiniRacer
       rval
     ensure
       # exceptions need to be handled
+      mutex&.synchronize { done = true }
       wp&.close
       t&.join
       rp&.close
@@ -362,44 +387,46 @@ module MiniRacer
       assert_option_is_nil_or_a("isolate", isolate, Isolate)
       assert_option_is_nil_or_a("snapshot", snapshot, Snapshot)
 
-      assert_numeric_or_nil(
+      assert_integer_option(
         "max_memory",
         max_memory,
-        min_value: 10_000,
-        max_value: (2**32) - 1
+        min_value: 0,
+        max_value: UINT32_MAX - 1
       )
-      assert_numeric_or_nil(
+      assert_integer_option(
         "marshal_stack_depth",
         marshal_stack_depth,
-        min_value: 1,
-        max_value: MARSHAL_STACKDEPTH_MAX_VALUE
+        min_value: FIXNUM_MIN,
+        max_value: FIXNUM_MAX
       )
-      assert_numeric_or_nil(
+      assert_integer_option(
         "ensure_gc_after_idle",
         ensure_gc_after_idle,
-        min_value: 1
+        min_value: 0,
+        max_value: INT32_MAX
       )
-      assert_numeric_or_nil("timeout", timeout, min_value: 1)
+      assert_integer_option(
+        "timeout",
+        timeout,
+        min_value: 0,
+        max_value: INT32_MAX
+      )
 
       if isolate && snapshot
         raise ArgumentError, "can only pass one of isolate and snapshot options"
       end
     end
 
-    def assert_numeric_or_nil(option_name, object, min_value:, max_value: nil)
-      if max_value && object.is_a?(Numeric) && object > max_value
-        raise ArgumentError,
-              "#{option_name} must be less than or equal to #{max_value}"
+    def assert_integer_option(option_name, object, min_value:, max_value:)
+      return if object.nil?
+
+      unless object.is_a?(Integer)
+        raise TypeError,
+              "wrong argument type #{object.class} (expected Integer)"
       end
 
-      if object.is_a?(Numeric) && object < min_value
-        raise ArgumentError,
-              "#{option_name} must be larger than or equal to #{min_value}"
-      end
-
-      if !object.nil? && !object.is_a?(Numeric)
-        raise ArgumentError,
-              "#{option_name} must be a number, passed a #{object.inspect}"
+      if object < min_value || object > max_value
+        raise ArgumentError, "bad #{option_name}"
       end
     end
 
@@ -411,33 +438,38 @@ module MiniRacer
     end
   end
 
-  # `size` and `warmup!` public methods are defined in the C class
   class Snapshot
     def initialize(str = "")
       # ensure it first can load
+      ctx = nil
       begin
         ctx = MiniRacer::Context.new
         ctx.eval(str)
-      rescue MiniRacer::RuntimeError => e
+      rescue MiniRacer::RuntimeError, MiniRacer::ParseError => e
         raise MiniRacer::SnapshotError, e.message, e.backtrace
+      ensure
+        ctx&.dispose
       end
 
       @source = str
 
-      # defined in the C class
+      # defined in truffleruby.rb
       load(str)
     end
 
     def warmup!(src)
       # we have to do something here
       # we are bloating memory a bit but it is more correct
-      # than hitting an exception when attempty to compile invalid source
+      # than hitting an exception when attempting to compile invalid source
+      ctx = nil
       begin
         ctx = MiniRacer::Context.new
         ctx.eval(@source)
         ctx.eval(src)
-      rescue MiniRacer::RuntimeError => e
+      rescue MiniRacer::RuntimeError, MiniRacer::ParseError => e
         raise MiniRacer::SnapshotError, e.message, e.backtrace
+      ensure
+        ctx&.dispose
       end
 
       warmup_unsafe!(src)

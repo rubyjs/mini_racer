@@ -190,9 +190,10 @@ bumping again if you need each prerelease to ship.
   exercises Beta weekly on x64 glibc and musl. `verify` tests the checkout, and on
   `main` it also releases a new version. `extended` checks for an update
   immediately. Locked targets are downloaded and verified. Changed targets build
-  from upstream, once per target. The adapter-only rake-compiler-dock tasks and
-  `package.rb` assemble native gems. Installed tests run outside the checkout,
-  including offline Linux smoke tests before installing build tools. `source`
+  from upstream, once per target. `tools/v8/compile-adapters` (using digest-pinned
+  `rake-compiler-dock` images) and `package.rb` assemble native gems. Installed
+  tests run outside the checkout, including offline Linux smoke tests before
+  installing build tools, and `audit` enforces the glibc 2.27 floor. `source`
   builds the generic gem with the generated lock and tests a local-engine
   installation.
 * **Promotion is disabled by default.** Protect `main`, release tags, and

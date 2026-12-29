@@ -210,6 +210,28 @@ module MiniRacer
         SourceMaps.resolve_with(@files, frame)
       end
 
+      def self.with_lock(mutex)
+        return yield false if mutex.owned?
+
+        entered = false
+        begin
+          mutex.synchronize do
+            entered = true
+            return yield true
+          end
+        rescue ThreadError
+          raise if entered
+        end
+
+        locked = false
+        begin
+          Thread.handle_interrupt(Object => :never) { locked = mutex.try_lock }
+          yield locked
+        ensure
+          Thread.handle_interrupt(Object => :never) { mutex.unlock if locked }
+        end
+      end
+
       def self.resolve_with(files, frame)
         if files.empty? || !frame.start_with?(FRAME_PREFIX) ||
              !frame.valid_encoding?
@@ -224,7 +246,12 @@ module MiniRacer
         key, name_start = find_file(files, frame, loc, !match[3].empty?)
         return frame unless key
 
-        map = LOCK.synchronize { CACHE[key] }
+        map =
+          if key.is_a?(Map)
+            key
+          else
+            with_lock(LOCK) { |locked| CACHE[key] if locked }
+          end
         return frame unless map
 
         location = map.lookup(match[1].to_i - 1, match[2].to_i - 1)
@@ -299,7 +326,8 @@ module MiniRacer
 
       def cache_key(encoded)
         key = Digest::SHA256.digest(encoded)
-        LOCK.synchronize do
+        SourceMaps.with_lock(LOCK) do |locked|
+          return Map.new(encoded) unless locked
           existing = CACHE.getkey(key)
           return existing if existing
           CACHE[key] = Map.new(encoded)
@@ -319,9 +347,10 @@ module MiniRacer
 
         def lookup(line, column)
           return if line.negative? || column.negative?
-          @lock.synchronize do
+          SourceMaps.with_lock(@lock) do |locked|
+            next unless locked
             parse if @encoded
-            return unless @checkpoints
+            next unless @checkpoints
 
             @recent.fetch([line, column]) do |key|
               result = resolve_position(line, column)
@@ -337,22 +366,29 @@ module MiniRacer
         private
 
         def parse
-          encoded = @encoded
-          @encoded = nil
-          data = JSON.parse(encoded.unpack1("m0"))
+          data = JSON.parse(@encoded.unpack1("m0"))
           unless data.is_a?(Hash) && data["version"] == 3 &&
                    data["sources"].is_a?(Array) &&
                    data["mappings"].is_a?(String)
+            @encoded = nil
             return
           end
 
-          @sources = data["sources"]
+          sources = data["sources"]
           root = data["sourceRoot"]
           if root.is_a?(String) && !root.empty? && root.valid_encoding?
-            @root = "#{root.delete_suffix("/")}/"
+            root = "#{root.delete_suffix("/")}/"
+          else
+            root = nil
           end
-          @checkpoints = [Cursor.new(data["mappings"])]
-          @recent = {}
+          checkpoints = [Cursor.new(data["mappings"])]
+          recent = {}
+
+          @sources = sources
+          @root = root
+          @checkpoints = checkpoints
+          @recent = recent
+          @encoded = nil
         end
 
         def resolve_position(line, column)

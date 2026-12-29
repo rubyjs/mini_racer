@@ -32,6 +32,14 @@ enum
 // was too big.
 enum { TOO_BIG = 'o' };
 
+// In-band warning kinds sent with a leading 'w' byte from the V8 thread to Ruby.
+enum Warning
+{
+    WARN_BAD_REQUEST = 0,
+    WARN_RECURSION   = 1,
+    WARN_MESSAGE     = 2,
+};
+
 MINI_RACER_ENGINE_UNUSED
 static const uint16_t js_function_marker[] = {
     0xBFF,'J','a','v','a','S','c','r','i','p','t','F','u','n','c','t','i','o','n'

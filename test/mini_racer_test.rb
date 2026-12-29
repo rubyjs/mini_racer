@@ -300,7 +300,10 @@ class MiniRacerTest < Minitest::Test
     context = MiniRacer::Context.allocate
     error =
       assert_raises(MiniRacer::RuntimeError) do
-        context.send(:translate) { raise error_class, "Error: first\nsecond" }
+        context.send(
+          :translate_js_error,
+          error_class.new("Error: first\nsecond")
+        )
       end
 
     assert_equal "Error: first\nsecond", error.message
@@ -324,10 +327,6 @@ class MiniRacerTest < Minitest::Test
   end
 
   def test_it_can_timeout_during_serialization
-    if RUBY_ENGINE == "truffleruby"
-      skip "TruffleRuby needs a fix for timing out during translation"
-    end
-
     assert_ruby_script <<~'RUBY'
       context = MiniRacer::Context.new(timeout: 500)
       begin
@@ -516,10 +515,6 @@ class MiniRacerTest < Minitest::Test
   end
 
   def test_nested_eval_does_not_clear_outer_callback_exception
-    if RUBY_ENGINE == "truffleruby"
-      skip "TruffleRuby does not support nested eval from callbacks"
-    end
-
     context = MiniRacer::Context.new
     context.attach("boom", proc { raise ArgumentError, "mine" })
     context.attach("nested", proc { context.eval("1") })
@@ -660,9 +655,6 @@ class MiniRacerTest < Minitest::Test
   end
 
   def test_date_nan
-    # NoMethodError: undefined method `source_location' for "<internal:core>
-    # core/float.rb:114:in `to_i'":Thread::Backtrace::Location
-    skip "TruffleRuby bug" if RUBY_ENGINE == "truffleruby"
     context = MiniRacer::Context.new
     assert_raises(RangeError) { context.eval("new Date(NaN)") } # should not crash process
   end
@@ -768,9 +760,6 @@ class MiniRacerTest < Minitest::Test
   end
 
   def test_datetime_missing
-    # NoMethodError: undefined method `source_location' for
-    # #<Thread::Backtrace::Location:0x4e88>
-    skip "TruffleRuby bug" if RUBY_ENGINE == "truffleruby"
     date_time_backup = Object.send(:remove_const, :DateTime)
 
     begin
@@ -1840,19 +1829,24 @@ class MiniRacerTest < Minitest::Test
   end
 
   def test_bad_params
-    assert_raises { MiniRacer::Context.new(random: :thing) }
+    error =
+      assert_raises(ArgumentError) { MiniRacer::Context.new(random: :thing) }
+    assert_equal "unknown keyword: :random", error.message
   end
 
   def test_non_symbol_keywords_raise
-    if RUBY_ENGINE == "truffleruby"
-      skip "C extension is not used on TruffleRuby"
-    end
-
     assert_ruby_script <<~'RUBY'
-      begin
-        MiniRacer::Context.new(**{ "timeout" => 100 })
-        abort "expected TypeError"
-      rescue TypeError
+      [
+        -> { MiniRacer::Context.new(**{ "timeout" => 100 }) },
+        -> { MiniRacer::Context.new(**{ 1 => 2 }) },
+        -> { MiniRacer::Context.new(**{ Object.new => 1 }) }
+      ].each do |call|
+        begin
+          call.call
+          abort "expected ArgumentError"
+        rescue ArgumentError => e
+          abort "unexpected message: #{e.message.inspect}" unless e.message.start_with?("unknown keyword:")
+        end
       end
     RUBY
   end
@@ -3658,11 +3652,7 @@ class MiniRacerTest < Minitest::Test
 
   def test_function_property
     context = MiniRacer::Context.new
-    if RUBY_ENGINE == "truffleruby"
-      expected = { "m" => { 1 => 2, 3 => 4 }, "s" => {}, "x" => 42 }
-    else
-      expected = { "m" => { 1 => 2, 3 => 4 }, "s" => [5, 7, 11, 13], "x" => 42 }
-    end
+    expected = { "m" => { 1 => 2, 3 => 4 }, "s" => [5, 7, 11, 13], "x" => 42 }
     script = <<~JS
       ({
         f: () => {},
@@ -3905,18 +3895,10 @@ class MiniRacerTest < Minitest::Test
       assert_equal(result.class, big_int.class)
       assert_equal(result, big_int)
     end
-    if RUBY_ENGINE == "truffleruby"
-      assert_equal(types, %w[number number number number])
-    else
-      assert_equal(types, %w[number bigint number bigint])
-    end
+    assert_equal(types, %w[number bigint number bigint])
   end
 
   def test_fixnum_bigint_serialization
-    if RUBY_ENGINE == "truffleruby"
-      skip "C extension is not used on TruffleRuby"
-    end
-
     [-(2**62), (2**62) - 1].each do |integer|
       context = MiniRacer::Context.new
       context.attach("test", proc { integer })
@@ -3928,10 +3910,6 @@ class MiniRacerTest < Minitest::Test
   end
 
   def test_large_bigint_serialization_uses_all_packed_limbs
-    if RUBY_ENGINE == "truffleruby"
-      skip "C extension is not used on TruffleRuby"
-    end
-
     [
       (2**64) - 1,
       -((2**64) - 1),
@@ -3960,10 +3938,6 @@ class MiniRacerTest < Minitest::Test
   end
 
   def test_v8_bigint_deserialization_handles_zero_and_large_nested_values
-    if RUBY_ENGINE == "truffleruby"
-      skip "C extension is not used on TruffleRuby"
-    end
-
     context = MiniRacer::Context.new
     expected = (2**32_768) + (2**16_384) + 17
 
@@ -4235,8 +4209,6 @@ class MiniRacerTest < Minitest::Test
   end
 
   def test_ruby_exception_during_attach
-    skip "CRuby callback exceptions only" unless RUBY_ENGINE == "ruby"
-
     context = MiniRacer::Context.new
     context.attach("fail", proc { raise ReproError.new(Response.new(404)) })
     context.eval(<<~JS)
@@ -4404,8 +4376,11 @@ class MiniRacerTest < Minitest::Test
     %w[default single].each { |mode| assert_ruby_script(<<~RUBY, timeout: 15) }
         require "timeout"
 
+        $stdout.sync = true
+        puts "mode=#{mode} stage=start"
         MiniRacer::Platform.set_flags!(:single_threaded) if #{mode.inspect} == "single"
 
+        puts "mode=#{mode} stage=snapshot_timeout"
         begin
           Timeout.timeout(0.15) { MiniRacer::Snapshot.new("while (true) {}") }
           abort "Snapshot.new did not time out"
@@ -4413,6 +4388,7 @@ class MiniRacerTest < Minitest::Test
         end
 
         # FinalizationRegistry infinite loop during Snapshot.new must also interrupt.
+        puts "mode=#{mode} stage=snapshot_finalizer_timeout"
         begin
           Timeout.timeout(0.25) do
             MiniRacer::Snapshot.new(<<~JS)
@@ -4424,6 +4400,7 @@ class MiniRacerTest < Minitest::Test
         rescue Timeout::Error
         end
 
+        puts "mode=#{mode} stage=warmup_timeout"
         snap = MiniRacer::Snapshot.new("function spin() { while (true) {} }")
         begin
           Timeout.timeout(0.15) { snap.warmup!("spin()") }
@@ -4431,16 +4408,19 @@ class MiniRacerTest < Minitest::Test
         rescue Timeout::Error
         end
 
+        puts "mode=#{mode} stage=snapshot_thread_kill"
         thread = Thread.new { MiniRacer::Snapshot.new("while (true) {}") }
         wait_for_block(thread, "initialize")
         thread.kill
         abort "killed Snapshot.new thread did not exit" unless thread.join(3)
 
         # Verify Snapshot.new and Context.new still work cleanly after interrupts.
+        puts "mode=#{mode} stage=post_interrupt_verify"
         ok = MiniRacer::Snapshot.new("var x = 42")
         ctx = MiniRacer::Context.new(snapshot: ok)
         abort "post-interrupt snapshot failed" unless ctx.eval("x") == 42
         ctx.dispose
+        puts "mode=#{mode} stage=done"
       RUBY
   end
 
@@ -4566,8 +4546,6 @@ class MiniRacerTest < Minitest::Test
   end
 
   def test_time_subclass_serializes_as_js_date
-    skip "CRuby V8 only" unless RUBY_ENGINE == "ruby"
-
     sub_time = Class.new(Time)
     t = sub_time.at(1_700_000_000, 123_000)
     context = MiniRacer::Context.new
@@ -4974,6 +4952,1319 @@ class MiniRacerTest < Minitest::Test
       end
       ctx.dispose
     RUBY
+  ensure
+    context&.dispose
+  end
+
+  def test_snapshot_and_warmup_random_early_timeout_sweep
+    skip "CRuby V8 only" unless RUBY_ENGINE == "ruby"
+
+    %w[default single].each { |mode| assert_ruby_script(<<~RUBY, timeout: 30) }
+        require "timeout"
+
+        $stdout.sync = true
+        MiniRacer::Platform.set_flags!(:single_threaded) if #{mode.inspect} == "single"
+
+        snap = MiniRacer::Snapshot.new("1")
+
+        # Sweep many random 0-20 ms timeouts (floor at 0.1 ms because Timeout.timeout(0)
+        # disables the timer) so interrupts land across new_context/restore and script setup.
+        40.times do |i|
+          delay = 0.0001 + rand * 0.020
+          puts "mode=#{mode} stage=warmup iter=\#{i} delay=\#{format("%.4f", delay)}"
+          begin
+            Timeout.timeout(delay) { snap.warmup!("while (true) {}") }
+            abort "warmup iter \#{i} did not time out"
+          rescue Timeout::Error
+          end
+        end
+
+        15.times do |i|
+          delay = 0.0001 + rand * 0.020
+          puts "mode=#{mode} stage=snapshot_new iter=\#{i} delay=\#{format("%.4f", delay)}"
+          begin
+            Timeout.timeout(delay) { MiniRacer::Snapshot.new("while (true) {}") }
+            abort "Snapshot.new iter \#{i} did not time out"
+          rescue Timeout::Error
+          end
+        end
+
+        puts "mode=#{mode} stage=post_sweep_verify"
+        ctx = MiniRacer::Context.new(snapshot: snap)
+        abort "snap unusable after warmup sweep" unless ctx.eval("1 + 1") == 2
+        ctx.dispose
+
+        ok = MiniRacer::Snapshot.new("var ok = 7")
+        ctx = MiniRacer::Context.new(snapshot: ok)
+        abort "Snapshot.new unusable after sweep" unless ctx.eval("ok") == 7
+        ctx.dispose
+      RUBY
+  end
+
+  def test_callback_interrupts_cannot_be_caught_by_js_and_keep_context_usable
+    skip "CRuby V8 only" unless RUBY_ENGINE == "ruby"
+
+    %w[default single].each { |mode| assert_ruby_script(<<~RUBY, timeout: 20) }
+        require "timeout"
+
+        MiniRacer::Platform.set_flags!(:single_threaded) if #{mode.inspect} == "single"
+
+        ctx = MiniRacer::Context.new
+        ctx.eval("globalThis.after = false; globalThis.caught = false; globalThis.fin = false;")
+
+        reset = proc do
+          ctx.eval("globalThis.after = false; globalThis.caught = false; globalThis.fin = false;")
+        end
+
+        assert_not_caught = proc do |label|
+          state = ctx.eval("[after, caught, fin]")
+          abort "\#{label}: JS ran after interrupt: \#{state.inspect}" unless state == [false, false, false]
+          abort "\#{label}: context unusable" unless ctx.eval("1 + 1") == 2
+        end
+
+        # 1. Default Timeout during callback: uncatchable in try/catch/finally, straight-line, and Promise.
+        ctx.attach("sleepCb", proc { sleep 10 })
+        [
+          ["timeout_try_catch_finally", "try { sleepCb(); after = true; } catch (e) { caught = true; } finally { fin = true; }"],
+          ["timeout_straight_line", "sleepCb(); after = true;"]
+        ].each do |label, js|
+          reset.call
+          begin
+            Timeout.timeout(0.05) { ctx.eval(js) }
+            abort "\#{label}: expected Timeout::Error"
+          rescue Timeout::Error
+          end
+          assert_not_caught.call(label)
+        end
+
+        reset.call
+        begin
+          Timeout.timeout(0.05) do
+            ctx.eval_await(<<~JS)
+              Promise.resolve().then(() => { sleepCb(); after = true; }).catch(() => { caught = true; })
+            JS
+          end
+          abort "timeout_promise: expected Timeout::Error"
+        rescue Timeout::Error
+        end
+        assert_not_caught.call("timeout_promise")
+
+        # 2. Interrupt, SignalException, and SystemExit raised directly in callback.
+        [
+          ["interrupt", Interrupt, proc { raise Interrupt, "ctrl-c" }],
+          ["signal_exception", SignalException, proc { raise SignalException.new("TERM") }],
+          ["system_exit", SystemExit, proc { exit 7 }]
+        ].each do |label, klass, fn|
+          ctx.attach("boom", fn)
+          reset.call
+          err = nil
+          begin
+            ctx.eval("try { boom(); after = true; } catch (e) { caught = true; } finally { fin = true; }")
+            abort "\#{label}: expected \#{klass}"
+          rescue klass => e
+            err = e
+          end
+          abort "\#{label}: wrong exit status" if klass == SystemExit && err.status != 7
+          assert_not_caught.call(label)
+
+          reset.call
+          begin
+            ctx.eval_await("Promise.resolve().then(() => { boom(); after = true; }).catch(() => { caught = true; })")
+            abort "\#{label}_promise: expected \#{klass}"
+          rescue klass
+          end
+          assert_not_caught.call("\#{label}_promise")
+        end
+
+        # 3. Nested callbacks: rescued in outer callback, or propagating through outer JS try/catch.
+        ctx.attach("outerRescued", proc do
+          begin
+            Timeout.timeout(0.05) do
+              ctx.eval("try { sleepCb(); after = true; } catch (e) { caught = true; }")
+            end
+            "unexpected"
+          rescue Timeout::Error
+            "recovered"
+          end
+        end)
+        reset.call
+        res = ctx.eval("outerRescued()")
+        abort "nested_rescued: got \#{res.inspect}" unless res == "recovered"
+        assert_not_caught.call("nested_rescued")
+
+        ctx.attach("raiseInt", proc { raise Interrupt, "nested int" })
+        ctx.attach("outerPropagates", proc do
+          ctx.eval("try { raiseInt(); after = true; } catch (e) { caught = true; }")
+        end)
+        reset.call
+        begin
+          ctx.eval("try { outerPropagates(); after = true; } catch (e) { caught = true; } finally { fin = true; }")
+          abort "nested_propagates: expected Interrupt"
+        rescue Interrupt
+        end
+        assert_not_caught.call("nested_propagates")
+
+        # 4. Catchable Ruby exceptions stay catchable by JS (and still propagate if uncaught).
+        [
+          [RuntimeError, "std_err", proc { raise RuntimeError, "std_err" }],
+          [LoadError, "load_err", proc { raise LoadError, "load_err" }],
+          [NotImplementedError, "not_impl", proc { raise NotImplementedError, "not_impl" }],
+          [NoMemoryError, "no_mem", proc { raise NoMemoryError, "no_mem" }],
+          [SystemStackError, "sys_stack", proc { raise SystemStackError, "sys_stack" }]
+        ].each do |klass, msg, fn|
+          ctx.attach("catchable", fn)
+          got = ctx.eval("try { catchable(); 'missed' } catch (e) { e.message }")
+          abort "expected JS to catch \#{klass}, got \#{got.inspect}" unless got == msg
+          begin
+            ctx.eval("catchable()")
+            abort "expected uncaught \#{klass} to propagate to Ruby"
+          rescue klass => e
+            abort "wrong message for \#{klass}: \#{e.message}" unless e.message == msg
+          end
+        end
+
+        # Explicit StandardError timeout / Thread#raise(StandardError) stay catchable by JS.
+        ctx.attach("explicitTimeout", proc do
+          Timeout.timeout(0.02, Timeout::Error) { sleep 10 }
+        end)
+        got = ctx.eval("try { explicitTimeout(); 'missed' } catch (e) { 'caught:' + e.message }")
+        abort "expected explicit Timeout::Error to stay catchable, got \#{got.inspect}" unless got.start_with?("caught:")
+
+        entered = Queue.new
+        ctx.attach("waitRaise", proc { entered << true; sleep 10 })
+        t = Thread.new do
+          ctx.eval("try { waitRaise(); 'missed' } catch (e) { 'caught:' + e.message }")
+        end
+        entered.pop
+        sleep 0.02
+        t.raise(StandardError, "async_std")
+        got = t.value
+        abort "expected Thread#raise(StandardError) to stay catchable, got \#{got.inspect}" unless got == "caught:async_std"
+
+        abort "context unusable at end" unless ctx.eval("2 + 3") == 5
+        ctx.dispose
+      RUBY
+
+    # Verify real OS signals (SIGINT / SIGTERM) and unrescued exit inside callbacks in isolated subprocesses.
+    if Signal.list.key?("INT") && Signal.list.key?("TERM")
+      %w[default single].each do |mode|
+        %w[INT TERM].each { |sig| assert_ruby_script(<<~RUBY, timeout: 15) }
+            MiniRacer::Platform.set_flags!(:single_threaded) if #{mode.inspect} == "single"
+            trap(#{sig.inspect}, "DEFAULT")
+
+            ctx = MiniRacer::Context.new
+            ctx.eval("globalThis.caught = false; globalThis.after = false;")
+            ctx.attach("sendSig", proc { Process.kill(#{sig.inspect}, Process.pid); sleep 1 })
+
+            expected = #{sig.inspect} == "INT" ? Interrupt : SignalException
+            begin
+              ctx.eval("try { sendSig(); after = true; } catch (e) { caught = true; }")
+              abort "expected \#{expected} for SIG#{sig}"
+            rescue expected
+            end
+            state = ctx.eval("[after, caught]")
+            abort "SIG#{sig}: JS ran after signal: \#{state.inspect}" unless state == [false, false]
+            abort "SIG#{sig}: context unusable" unless ctx.eval("1 + 1") == 2
+            ctx.dispose
+          RUBY
+
+        stdout, stderr, status = run_ruby_script(<<~RUBY, timeout: 15)
+          MiniRacer::Platform.set_flags!(:single_threaded) if #{mode.inspect} == "single"
+          ctx = MiniRacer::Context.new
+          ctx.attach("bail", proc { exit 42 })
+          ctx.eval("try { bail(); } catch (e) { }")
+        RUBY
+        assert status.is_a?(Process::Status),
+               "#{mode}: expected Process::Status, got #{status.inspect}\n#{stdout}\n#{stderr}"
+        assert_equal 42,
+                     status.exitstatus,
+                     "#{mode}: expected exit status 42\n#{stdout}\n#{stderr}"
+      end
+    end
+  end
+
+  def test_ruby_hash_colliding_object_keys_collapse_last_write_wins
+    skip "CRuby V8 only" unless RUBY_ENGINE == "ruby"
+
+    context = MiniRacer::Context.new
+    context.eval(<<~JS)
+      function inspectObj(o) {
+        if (o instanceof Map) throw new Error("expected plain object, got Map");
+        return { keys: Object.keys(o), entries: Object.entries(o), obj: o };
+      }
+      function checkCb(name) {
+        return inspectObj(globalThis[name]());
+      }
+    JS
+
+    str_sub =
+      Class.new(String) do
+        def hash
+          object_id
+        end
+
+        def eql?(other)
+          equal?(other)
+        end
+      end
+
+    cbi_hash = {}.compare_by_identity
+    cbi_hash[+"a"] = 1
+    cbi_hash[+"b"] = 2
+    cbi_hash[+"a"] = 3
+
+    lying_hash_cls =
+      Class.new(Hash) do
+        def compare_by_identity?
+          false
+        end
+      end
+    lying_hash = lying_hash_cls.new.compare_by_identity
+    lying_hash[+"k"] = 10
+    lying_hash[+"k"] = 20
+
+    shared = [7, 8]
+    cases = {
+      "symAndStr" => [{ :a => 1, "a" => 2 }, ["a"], { "a" => 2 }],
+      "strAndSym" => [{ "a" => 1, :a => 2 }, ["a"], { "a" => 2 }],
+      "orderPreserved" => [
+        { :a => 1, :b => 2, "a" => 3 },
+        %w[a b],
+        { "a" => 3, "b" => 2 }
+      ],
+      "intAndStr" => [{ 1 => 1, "1" => 2 }, ["1"], { "1" => 2 }],
+      "strAndInt" => [{ "1" => 1, 1 => 2 }, ["1"], { "1" => 2 }],
+      "intSymStr" => [{ 1 => 1, :"1" => 2, "1" => 3 }, ["1"], { "1" => 3 }],
+      "diffEncodings" => [
+        {
+          "café" => 1,
+          "café".encode(Encoding::ISO_8859_1) => 2,
+          "café".encode(Encoding::UTF_16LE) => 3,
+          "café".encode(Encoding::UTF_16BE) => 4
+        },
+        ["café"],
+        { "café" => 4 }
+      ],
+      "sjisAndUtf8" => [
+        { "こんにちは" => 1, "こんにちは".encode(Encoding::Shift_JIS) => 2 },
+        ["こんにちは"],
+        { "こんにちは" => 2 }
+      ],
+      "binaryAndUtf8" => [
+        { "café".b => 1, "café" => 2, "a".b => 3, "a" => 4 },
+        %w[café a],
+        { "café" => 2, "a" => 4 }
+      ],
+      "invalidUtf8Scrub" => [
+        {
+          "\xFF".dup.force_encoding(Encoding::UTF_8) => 1,
+          "\xFE".dup.force_encoding(Encoding::UTF_8) => 2
+        },
+        ["\uFFFD"],
+        { "\uFFFD" => 2 }
+      ],
+      "diffEncodingSymbols" => [
+        { :é => 1, "é".encode(Encoding::ISO_8859_1).to_sym => 2 },
+        ["é"],
+        { "é" => 2 }
+      ],
+      "compareByIdentity" => [cbi_hash, %w[a b], { "a" => 3, "b" => 2 }],
+      "lyingHashSubclass" => [lying_hash, ["k"], { "k" => 20 }],
+      "stringSubclassUtf8" => [
+        { str_sub.new("x") => 1, str_sub.new("x") => 2 },
+        ["x"],
+        { "x" => 2 }
+      ],
+      "stringSubclassLatin1" => [
+        {
+          str_sub.new("é".encode(Encoding::ISO_8859_1)) => 1,
+          str_sub.new("é".encode(Encoding::ISO_8859_1)) => 2
+        },
+        ["é"],
+        { "é" => 2 }
+      ],
+      "overwrittenSharedValue" => [
+        { :a => shared, "a" => 99, :b => shared },
+        %w[a b],
+        { "a" => 99, "b" => [7, 8] }
+      ],
+      "emptyHash" => [{}, [], {}],
+      "singleKey" => [{ a: 1 }, ["a"], { "a" => 1 }]
+    }
+
+    cases.each do |name, (hash, expected_keys, expected_obj)|
+      res = context.call("inspectObj", hash)
+      assert_equal expected_keys, res["keys"], "call keys #{name}"
+      assert_equal expected_obj, res["obj"], "call obj #{name}"
+
+      context.attach(name, proc { hash })
+      cb_res = context.call("checkCb", name)
+      assert_equal expected_keys, cb_res["keys"], "callback keys #{name}"
+      assert_equal expected_obj, cb_res["obj"], "callback obj #{name}"
+    end
+  ensure
+    context&.dispose
+  end
+
+  def test_snapshot_dup_and_clone
+    skip "CRuby V8 only" unless RUBY_ENGINE == "ruby"
+
+    snap = MiniRacer::Snapshot.new("var x = 1; function inc() { return ++x; }")
+    duped = snap.dup
+    cloned = snap.clone
+
+    refute snap.respond_to?(:initialize_copy)
+    assert_equal snap.dump, duped.dump
+    assert_equal snap.dump, cloned.dump
+    assert_equal snap.size, duped.size
+    assert_equal snap.size, cloned.size
+
+    [snap, duped, cloned].each do |s|
+      ctx = MiniRacer::Context.new(snapshot: s)
+      assert_equal 2, ctx.eval("inc()")
+      ctx.dispose
+    end
+
+    # Warming up a dup must not mutate the original or clone.
+    orig_dump = snap.dump
+    duped.warmup!("inc()")
+    assert_equal orig_dump, snap.dump
+    assert_equal orig_dump, cloned.dump
+
+    ctx_duped = MiniRacer::Context.new(snapshot: duped)
+    assert_equal 2, ctx_duped.eval("inc()")
+    ctx_duped.dispose
+
+    # Frozen snapshot clone preserves frozen state; clone(freeze: false) and dup do not.
+    snap.freeze
+    frozen_clone = snap.clone
+    unfrozen_clone = snap.clone(freeze: false)
+    unfrozen_dup = snap.dup
+
+    assert frozen_clone.frozen?
+    refute unfrozen_clone.frozen?
+    refute unfrozen_dup.frozen?
+    assert_equal orig_dump, frozen_clone.dump
+    assert_equal orig_dump, unfrozen_clone.dump
+    assert_equal orig_dump, unfrozen_dup.dump
+    unfrozen_clone.warmup!("inc()")
+    unfrozen_dup.warmup!("inc()")
+  end
+
+  def test_idle_stop_does_not_affect_subsequent_calls
+    skip "CRuby V8 only" unless RUBY_ENGINE == "ruby"
+
+    fixture = File.expand_path("file.js", __dir__)
+    assert_termination_script(<<~RUBY)
+      require "tempfile"
+
+      # Stop on a brand new context does nothing.
+      fresh = MiniRacer::Context.new
+      assert_equal nil, fresh.stop
+      assert_equal 1, fresh.eval("1")
+      fresh.dispose
+
+      context = MiniRacer::Context.new
+      context.eval(<<~JS)
+        globalThis.add = (a, b) => a + b;
+        globalThis.addAsync = async (a, b) => a + b;
+        globalThis.hookTarget = {};
+        Object.defineProperty(globalThis.hookTarget, "fn", {
+          configurable: true,
+          set(v) { this._fn = v; },
+          get() { return this._fn; }
+        });
+      JS
+
+      # Repeated idle stops followed by every kind of Context call.
+      calls = [
+        ["eval", -> { assert_equal 2, context.eval("1 + 1") }],
+        ["call", -> { assert_equal 5, context.call("add", 2, 3) }],
+        ["eval_await", -> { assert_equal 7, context.eval_await("Promise.resolve(7)") }],
+        [
+          "eval_await module",
+          -> {
+            assert_equal(
+              { "x" => 9 },
+              context.eval_await("export const x = await Promise.resolve(9)", module: true)
+            )
+          }
+        ],
+        ["call_await", -> { assert_equal 11, context.call_await("addAsync", 5, 6) }],
+        [
+          "attach",
+          -> {
+            context.attach("idleCb", proc { 13 })
+            assert_equal 13, context.eval("idleCb()")
+          }
+        ],
+        [
+          "attach setter",
+          -> {
+            context.attach("hookTarget.fn", proc { 17 })
+            assert_equal 17, context.eval("hookTarget.fn()")
+          }
+        ],
+        [
+          "perform_microtask_checkpoint",
+          -> { assert_equal nil, context.perform_microtask_checkpoint }
+        ],
+        [
+          "pump_message_loop",
+          -> {
+            r = context.pump_message_loop
+            raise "bad pump result: \#{r.inspect}" unless r == true || r == false
+          }
+        ],
+        [
+          "heap_stats",
+          -> {
+            stats = context.heap_stats
+            raise "bad heap_stats" unless stats[:used_heap_size] > 0
+          }
+        ],
+        [
+          "heap_snapshot",
+          -> {
+            snap = context.heap_snapshot
+            raise "bad heap_snapshot" unless snap.include?("snapshot")
+          }
+        ],
+        [
+          "low_memory_notification",
+          -> { assert_equal nil, context.low_memory_notification }
+        ],
+        [
+          "load",
+          -> {
+            assert_equal nil, context.load(#{fixture.inspect})
+            assert_equal "world", context.eval("hello")
+          }
+        ],
+        [
+          "write_heap_snapshot",
+          -> {
+            Tempfile.create(%w[mini_racer_idle_stop .heapsnapshot]) do |file|
+              context.write_heap_snapshot(file.path)
+              raise "empty heap snapshot" if File.size(file.path) == 0
+            end
+          }
+        ]
+      ]
+
+      calls.each do |label, fn|
+        assert_equal 1, context.eval("1")
+        assert_equal nil, context.stop
+        assert_equal nil, context.stop
+        fn.call
+        assert_equal 2, context.eval("1 + 1")
+      rescue => e
+        raise "\#{label}: \#{e.class}: \#{e.message}"
+      end
+
+      # Watchdog thread finishing after a fast script must not fail the next call.
+      watchdog = Thread.new { sleep 0.01; context.stop }
+      assert_equal 42, context.eval("6 * 7")
+      watchdog.value
+      assert_equal 42, context.eval("6 * 7")
+      context.dispose
+    RUBY
+  end
+
+  def test_stop_during_call_before_javascript_starts
+    skip "CRuby V8 only" unless RUBY_ENGINE == "ruby"
+
+    assert_termination_script(<<~'RUBY')
+      # SourceMaps#commit runs after the call owns the context and before the
+      # request is even sent to the V8 thread. Stopping there must terminate the
+      # call before JavaScript runs and leave subsequent calls healthy.
+      source_maps_cls = MiniRacer::Context.const_get(:SourceMaps)
+      stop_ctx = nil
+      source_maps_cls.prepend(Module.new do
+        define_method(:commit) do |name, key|
+          if stop_ctx
+            ctx = stop_ctx
+            stop_ctx = nil
+            ctx.stop
+          end
+          super(name, key)
+        end
+      end)
+
+      context = MiniRacer::Context.new(source_maps: true)
+      context.eval("globalThis.ran = false")
+
+      stop_ctx = context
+      assert_raises(MiniRacer::ScriptTerminatedError) do
+        context.eval("ran = true; while (true) {}", filename: "pre_eval.js")
+      end
+      assert_equal false, context.eval("ran")
+      assert_equal 2, context.eval("1 + 1")
+
+      stop_ctx = context
+      assert_raises(MiniRacer::ScriptTerminatedError) do
+        context.eval_await("ran = true; new Promise(() => {})", filename: "pre_await.js")
+      end
+      assert_equal false, context.eval("ran")
+      assert_equal 2, context.eval("1 + 1")
+      context.dispose
+    RUBY
+  end
+
+  def test_stop_while_another_thread_waits_for_context
+    skip "CRuby V8 only" unless RUBY_ENGINE == "ruby"
+
+    assert_termination_script(<<~'RUBY')
+      context = MiniRacer::Context.new
+      ready = Queue.new
+      context.attach("ready", proc { ready << true; nil })
+
+      active = Thread.new do
+        context.eval("ready(); while (true) {}")
+      rescue MiniRacer::ScriptTerminatedError
+        :stopped
+      end
+      ready.pop
+      wait_for_block(active, "eval")
+
+      waiter = Thread.new { context.eval("6 * 7") }
+      wait_for_block(waiter, "eval")
+
+      # Stopping while |active| owns the context ends |active|, not |waiter|.
+      context.stop
+      assert_equal :stopped, active.value
+      assert_equal 42, waiter.value
+      assert_equal 2, context.eval("1 + 1")
+      context.dispose
+    RUBY
+  end
+
+  def test_stop_from_signal_trap_and_with_suspended_fibers
+    skip "CRuby V8 only" unless RUBY_ENGINE == "ruby"
+
+    signal_helper = File.expand_path("support/signal_during_eval", __dir__)
+    assert_termination_script(<<~RUBY)
+      require #{signal_helper.inspect}
+      include SignalDuringEval
+
+      context = MiniRacer::Context.new
+
+      # 1. Idle stop inside a trap handler does nothing.
+      trapped = false
+      prev = Signal.trap(:USR1) do
+        context.stop
+        trapped = true
+      end
+      Process.kill(:USR1, Process.pid)
+      Thread.pass until trapped
+      Signal.trap(:USR1, prev)
+      assert_equal 2, context.eval("1 + 1")
+
+      # 2. Active stop inside a trap handler ends the running eval without deadlocking.
+      sender = signal_during_eval(context) { context.stop }
+      assert_raises(MiniRacer::ScriptTerminatedError) do
+        context.eval("\#{WAIT_FOR_SIGNAL}; while (true) {}")
+      end
+      sender.value
+      assert_equal 2, context.eval("1 + 1")
+
+      # 3. Suspended fiber in a callback stopped, then resumed.
+      context.attach("pause", proc { Fiber.yield; 1 })
+      fiber = Fiber.new do
+        context.eval("pause(); while (true) {}")
+      rescue MiniRacer::ScriptTerminatedError
+        :stopped
+      end
+      fiber.resume
+      context.stop
+      assert_equal :stopped, fiber.resume
+      assert_equal 2, context.eval("1 + 1")
+
+      # 4. Suspended fiber stopped, then dropped and GC'd.
+      dropped = Fiber.new { context.eval("pause(); while (true) {}") }
+      dropped.resume
+      context.stop
+      dropped = nil
+      4.times { GC.start(full_mark: true, immediate_sweep: true) }
+      assert_equal 2, context.eval("1 + 1")
+
+      # 5. Orphaned fiber (owning thread exited) stopped, then next call runs.
+      orphan = Thread.new { Fiber.new { context.eval("pause(); while (true) {}") }.tap(&:resume) }.value
+      context.stop
+      assert_equal 2, context.eval("1 + 1")
+      # Keep orphan referenced until after the next call proves thread-exit cleanup worked.
+      raise "orphan unexpectedly dead" unless orphan.alive?
+      context.dispose
+    RUBY
+  end
+
+  def test_stop_racing_with_completion
+    skip "CRuby V8 only" unless RUBY_ENGINE == "ruby"
+
+    %w[default single].each { |mode| assert_ruby_script(<<~RUBY, timeout: 60) }
+        MiniRacer::Platform.set_flags!(:single_threaded) if #{mode.inspect} == "single"
+
+        [nil, 60_000].each do |timeout|
+          context = MiniRacer::Context.new(timeout: timeout)
+          context.eval(<<~JS)
+            globalThis.id = (x) => x;
+            globalThis.idAsync = async (x) => x;
+          JS
+
+          go = Queue.new
+          done = Queue.new
+          stopper = Thread.new do
+            while (iter = go.pop)
+              # Vary stop timing slightly so stops land before, during, and right after completion.
+              Thread.pass if (iter & 3) == 1
+              context.stop
+              context.stop if (iter & 7) == 0
+              done << true
+            end
+          end
+
+          iterations = 1250
+          iterations.times do |i|
+            go << i
+            begin
+              case i % 9
+              when 0
+                res = context.eval("1 + 1")
+                abort "iter \#{i}: bad eval \#{res.inspect}" unless res == 2
+              when 1
+                res = context.eval("{ let s = 0; for (let k = 0; k < 500; k++) s += k; s }")
+                abort "iter \#{i}: bad loop eval \#{res.inspect}" unless res == 124_750
+              when 2
+                res = context.call("id", i)
+                abort "iter \#{i}: bad call \#{res.inspect}" unless res == i
+              when 3
+                res = context.eval_await("Promise.resolve(42)")
+                abort "iter \#{i}: bad eval_await \#{res.inspect}" unless res == 42
+              when 4
+                res = context.call_await("idAsync", i)
+                abort "iter \#{i}: bad call_await \#{res.inspect}" unless res == i
+              when 5
+                context.attach("racedCb", proc { 1 })
+              when 6
+                context.perform_microtask_checkpoint
+              when 7
+                context.pump_message_loop
+              when 8
+                if (i % 90) == 8
+                  snap = context.heap_snapshot
+                  abort "iter \#{i}: bad heap_snapshot" unless snap.include?("snapshot")
+                elsif i.even?
+                  stats = context.heap_stats
+                  abort "iter \#{i}: bad heap_stats" unless stats[:used_heap_size] > 0
+                else
+                  context.low_memory_notification
+                end
+              end
+            rescue MiniRacer::ScriptTerminatedError
+              # Allowed when the racing stop landed while the call was in progress.
+            end
+            done.pop
+
+            # Once the racing stop has finished, the next call must always succeed.
+            check = context.eval("1 + 1")
+            abort "mode=#{mode} timeout=\#{timeout.inspect} iter=\#{i}: bad follow-up \#{check.inspect}" unless check == 2
+          end
+
+          go.close
+          stopper.value
+          context.dispose
+        end
+      RUBY
+  end
+
+  def test_context_option_errors
+    # Unknown keyword raises ArgumentError (Ruby's wording), not MiniRacer::EvalError.
+    caught_eval_error = false
+    error =
+      assert_raises(ArgumentError) do
+        begin
+          MiniRacer::Context.new(timeot: 1)
+        rescue MiniRacer::EvalError
+          caught_eval_error = true
+        end
+      end
+    refute caught_eval_error
+    assert_equal "unknown keyword: :timeot", error.message
+
+    multi =
+      assert_raises(ArgumentError) { MiniRacer::Context.new(foo: 1, bar: 2) }
+    assert_equal "unknown keywords: :foo, :bar", multi.message
+
+    # nil is treated as "not set" for optional integer and snapshot options.
+    ctx =
+      MiniRacer::Context.new(
+        timeout: nil,
+        max_memory: nil,
+        ensure_gc_after_idle: nil,
+        marshal_stack_depth: nil,
+        snapshot: nil
+      )
+    assert_equal 2, ctx.eval("1 + 1")
+    ctx.dispose
+
+    # 0 remains accepted for integer options.
+    ctx_zero =
+      MiniRacer::Context.new(
+        timeout: 0,
+        max_memory: 0,
+        ensure_gc_after_idle: 0,
+        marshal_stack_depth: 0
+      )
+    assert_equal 2, ctx_zero.eval("1 + 1")
+    ctx_zero.dispose
+
+    # Out-of-range Integers (including Bignums) raise ArgumentError "bad <option>".
+    {
+      timeout: [-1, 1 << 31, 1 << 70, -(1 << 70)],
+      ensure_gc_after_idle: [-1, 1 << 31, 1 << 70, -(1 << 70)],
+      max_memory: [-1, (1 << 32) - 1, 1 << 32, 1 << 70, -(1 << 70)],
+      marshal_stack_depth: [1 << 70, -(1 << 70)]
+    }.each do |opt, values|
+      values.each do |val|
+        err =
+          assert_raises(ArgumentError, "#{opt}: #{val}") do
+            MiniRacer::Context.new(**{ opt => val })
+          end
+        assert_equal "bad #{opt}", err.message
+      end
+    end
+
+    # Non-Integer values still raise TypeError.
+    %i[
+      timeout
+      ensure_gc_after_idle
+      max_memory
+      marshal_stack_depth
+    ].each do |opt|
+      ["100", 1.5, true, false].each do |val|
+        assert_raises(TypeError, "#{opt}: #{val.inspect}") do
+          MiniRacer::Context.new(**{ opt => val })
+        end
+      end
+    end
+
+    # Option validation runs before any V8 platform/isolate state is initialized.
+    assert_ruby_script <<~'RUBY'
+      [
+        -> { MiniRacer::Context.new(timeot: 1) },
+        -> { MiniRacer::Context.new(**{ "timeout" => 1 }) },
+        -> { MiniRacer::Context.new(timeout: 1 << 70) },
+        -> { MiniRacer::Context.new(max_memory: -1) },
+        -> { MiniRacer::Context.new(ensure_gc_after_idle: 1 << 70) },
+        -> { MiniRacer::Context.new(marshal_stack_depth: 1 << 70) }
+      ].each do |bad|
+        begin
+          bad.call
+          abort "expected ArgumentError"
+        rescue ArgumentError
+        end
+      end
+
+      # Still allowed because V8 was not initialized by any failed Context.new above.
+      MiniRacer::Platform.set_flags!(:single_threaded)
+      ctx = MiniRacer::Context.new
+      abort "context unusable" unless ctx.eval("1 + 1") == 2
+      ctx.dispose
+    RUBY
+  end
+
+  def test_eval_and_call_option_errors
+    context = MiniRacer::Context.new
+    context.eval(<<~JS)
+      globalThis.echo = (x) => x;
+      globalThis.echoAsync = async (x) => x;
+    JS
+
+    eval_methods = RUBY_ENGINE == "truffleruby" ? %i[eval] : %i[eval eval_await]
+    eval_methods.each do |method|
+      err =
+        assert_raises(ArgumentError) do
+          context.public_send(method, "1", timeot: 1)
+        end
+      assert_equal "unknown keyword: :timeot", err.message
+
+      err2 =
+        assert_raises(ArgumentError) do
+          context.public_send(method, "1", filename: "a.js", bad: 1)
+        end
+      assert_equal "unknown keyword: :bad", err2.message
+
+      # Non-Symbol keywords raise ArgumentError and never crash.
+      [
+        { "filename" => "a.js" },
+        { 1 => 2 },
+        { Object.new => 1 }
+      ].each do |bad_kw|
+        non_sym =
+          assert_raises(ArgumentError) do
+            context.public_send(method, "1", **bad_kw)
+          end
+        assert_operator non_sym.message, :start_with?, "unknown keyword:"
+      end
+
+      # filename: nil remains accepted.
+      assert_equal 1, context.public_send(method, "1", filename: nil)
+    end
+
+    # load accepts no keywords.
+    assert_raises(ArgumentError) do
+      context.load(File.expand_path("file.js", __dir__), filename: "x.js")
+    end
+
+    # call and call_await pass a trailing hash as a JavaScript argument.
+    assert_equal({ "a" => 1, "b" => 2 }, context.call("echo", a: 1, b: 2))
+    assert_equal({ "timeot" => 1 }, context.call("echo", { timeot: 1 }))
+    unless RUBY_ENGINE == "truffleruby"
+      assert_equal(
+        { "a" => 1, "b" => 2 },
+        context.call_await("echoAsync", a: 1, b: 2)
+      )
+      assert_equal(
+        { "timeot" => 1 },
+        context.call_await("echoAsync", { timeot: 1 })
+      )
+    end
+  ensure
+    context&.dispose
+  end
+
+  def test_attach_preserves_existing_objects_and_functions
+    context = MiniRacer::Context.new
+
+    context.attach("a.f", proc { 1 })
+    context.attach("a.g", proc { 2 })
+    assert_equal [1, 2], context.eval("[a.f(), a.g()]")
+
+    context.attach("Math.foo", proc { 99 })
+    assert_equal [99, 7], context.eval("[Math.foo(), Math.max(3, 7)]")
+
+    context.eval(<<~JS)
+      var nested = { existing: { keep: 10 }, prim: 2, nilVal: null };
+      var nilTop = null;
+      function fnTop() { return 5; }
+      var nsFn = { fn: function() { return 6; } };
+    JS
+
+    context.attach("nested.existing.added", proc { 11 })
+    context.attach("nested.prim.added", proc { 12 })
+    context.attach("nested.nilVal.added", proc { 13 })
+    context.attach("nilTop.added", proc { 14 })
+    context.attach("fnTop.helper", proc { 15 })
+    context.attach("nsFn.fn.helper", proc { 16 })
+
+    assert_equal(
+      [10, 11, 12, 13, 14, 5, 15, 6, 16],
+      context.eval(
+        "[nested.existing.keep, nested.existing.added(), nested.prim.added(), " \
+          "nested.nilVal.added(), nilTop.added(), fnTop(), fnTop.helper(), " \
+          "nsFn.fn(), nsFn.fn.helper()]"
+      )
+    )
+
+    assert_ruby_script <<~'RUBY'
+      MiniRacer::Platform.set_flags!(:use_strict)
+      ctx = MiniRacer::Context.new
+      ctx.attach("strictNs.fn", proc { 42 })
+      abort "strict attach failed" unless ctx.eval("strictNs.fn()") == 42
+      ctx.dispose
+    RUBY
+  ensure
+    context&.dispose
+  end
+
+  def test_caught_callback_exception_does_not_poison_later_errors
+    context = MiniRacer::Context.new
+    context.attach("boom", proc { raise FooError, "old ruby error" })
+    context.eval(
+      "function failInCall() { throw new RangeError('call error'); }"
+    )
+
+    # Caught callback exception followed by unrelated JS error in the same eval.
+    err =
+      assert_raises(MiniRacer::RuntimeError) do
+        context.eval("try { boom() } catch (e) {} throw new Error('unrelated')")
+      end
+    assert_equal "Error: unrelated", err.message
+
+    # Caught callback exception followed by unrelated JS error in a later eval.
+    assert_equal "caught", context.eval("try { boom() } catch (e) { 'caught' }")
+    err2 =
+      assert_raises(MiniRacer::RuntimeError) do
+        context.eval("throw new TypeError('later')")
+      end
+    assert_equal "TypeError: later", err2.message
+
+    # Caught callback exception followed by unrelated JS error in a later call.
+    assert_equal "caught", context.eval("try { boom() } catch (e) { 'caught' }")
+    err3 = assert_raises(MiniRacer::RuntimeError) { context.call("failInCall") }
+    assert_equal "RangeError: call error", err3.message
+
+    # Rethrowing the caught callback exception still raises the Ruby exception.
+    re =
+      assert_raises(FooError) do
+        context.eval("try { boom() } catch (e) { throw e }")
+      end
+    assert_equal "old ruby error", re.message
+  ensure
+    context&.dispose
+  end
+
+  def test_nested_eval_call_attach_and_dispose_in_callback
+    context = MiniRacer::Context.new
+    context.eval("function add(a, b) { return a + b; }")
+    context.attach("nestEval", proc { context.eval("20 + 22") })
+    context.attach("nestCall", proc { |a, b| context.call("add", a, b) })
+    context.attach(
+      "nestAttach",
+      proc do
+        context.attach("dynamic.fn", proc { 77 })
+        context.call("dynamic.fn")
+      end
+    )
+    context.attach(
+      "nestDispose",
+      proc do
+        context.dispose
+        "unexpected"
+      rescue MiniRacer::RuntimeError => e
+        e.message
+      end
+    )
+
+    assert_equal 42, context.eval("nestEval()")
+    assert_equal 9, context.eval("nestCall(4, 5)")
+    assert_equal 77, context.eval("nestAttach()")
+    assert_match(/busy/i, context.eval("nestDispose()"))
+    assert_equal 2, context.eval("1 + 1")
+
+    # Rescued JS exception in nested eval keeps outer eval and context healthy.
+    context.attach(
+      "nestRescued",
+      proc do
+        context.eval("throw new Error('inner')")
+      rescue MiniRacer::RuntimeError => e
+        "rescued: #{e.message}"
+      end
+    )
+    assert_equal "rescued: Error: inner", context.eval("nestRescued()")
+
+    # Unrescued JS and Ruby exceptions leaving a nested call must leave no lock held.
+    context.attach("nestThrowJs", proc { context.eval("throw new Error('x')") })
+    context.attach("nestThrowRb", proc { context.eval("raiseRb()") })
+    context.attach("raiseRb", proc { raise FooError, "nested ruby" })
+
+    assert_raises(MiniRacer::RuntimeError) { context.eval("nestThrowJs()") }
+    other1 = Thread.new { context.eval("10 + 1") }
+    assert other1.join(5), "lock remained held after nested JS error"
+    assert_equal 11, other1.value
+
+    assert_raises(FooError) { context.eval("nestThrowRb()") }
+    other2 = Thread.new { context.eval("10 + 2") }
+    assert other2.join(5), "lock remained held after nested Ruby error"
+    assert_equal 12, other2.value
+  ensure
+    context&.dispose
+  end
+
+  def test_timeout_and_stop_with_nested_eval_and_callbacks
+    assert_ruby_script <<~'RUBY'
+      # 1. Idle stop does nothing; disposed stop raises ContextDisposedError.
+      idle = MiniRacer::Context.new
+      abort "idle stop not nil" unless idle.stop.nil?
+      abort "eval after idle stop failed" unless idle.eval("1 + 1") == 2
+      idle.eval("function f() { return 3; }")
+      abort "idle stop 2 not nil" unless idle.stop.nil?
+      abort "call after idle stop failed" unless idle.call("f") == 3
+      idle.attach("g", proc { 4 })
+      abort "attach after idle stop failed" unless idle.eval("g()") == 4
+      idle.dispose
+      begin
+        idle.stop
+        abort "expected ContextDisposedError for stop after dispose"
+      rescue MiniRacer::ContextDisposedError
+      end
+
+      # 2. Timeout AFTER a nested eval returns must still fire (not hang).
+      ctx1 = MiniRacer::Context.new(timeout: 150)
+      ctx1.attach("nest", proc { ctx1.eval("20 + 22") })
+      begin
+        ctx1.eval("const v = nest(); if (v !== 42) throw new Error('bad'); while (true) {}")
+        abort "expected ScriptTerminatedError after nested eval"
+      rescue MiniRacer::ScriptTerminatedError
+      end
+      ctx1.dispose
+
+      # 3. Timeout DURING a nested eval must terminate and leave no lock held.
+      ctx2 = MiniRacer::Context.new(timeout: 150)
+      ctx2.attach("nestHang", proc { ctx2.eval("while (true) {}") })
+      begin
+        ctx2.eval("nestHang()")
+        abort "expected ScriptTerminatedError during nested eval"
+      rescue MiniRacer::ScriptTerminatedError
+      end
+      after_thread = Thread.new do
+        begin
+          ctx2.eval("1 + 1")
+        rescue MiniRacer::RuntimeError => e
+          e
+        end
+      end
+      abort "lock held after timeout during nested eval" unless after_thread.join(5)
+      if RUBY_ENGINE == "truffleruby"
+        abort "expected eval after stop error" unless after_thread.value.is_a?(MiniRacer::RuntimeError)
+        begin
+          ctx2.call("nestHang")
+          abort "expected call after stop error"
+        rescue MiniRacer::RuntimeError
+        end
+        begin
+          ctx2.attach("afterStop", proc {})
+          abort "expected attach after stop error"
+        rescue MiniRacer::RuntimeError
+        end
+      else
+        abort "expected reusable context on CRuby" unless after_thread.value == 2
+      end
+      ctx2.dispose
+
+      # 4. Same-thread stop inside a callback must terminate and leave no lock held.
+      ctx3 = MiniRacer::Context.new
+      ctx3.attach("stopSelf", proc { ctx3.stop })
+      begin
+        ctx3.eval("try { stopSelf(); } catch (e) {}")
+        abort "expected ScriptTerminatedError for same-thread stop in callback"
+      rescue MiniRacer::ScriptTerminatedError
+      end
+      dispose_thread = Thread.new { ctx3.dispose }
+      abort "lock held after same-thread stop" unless dispose_thread.join(5)
+
+      # 5. Cross-thread stop during a callback must terminate cleanly and leave no lock held.
+      ctx4 = MiniRacer::Context.new
+      entered = Queue.new
+      release = Queue.new
+      ctx4.attach("snooze", proc do
+        entered << true
+        if RUBY_ENGINE == "truffleruby"
+          sleep 5
+        else
+          release.pop
+        end
+        "woke"
+      end)
+      stopper = Thread.new do
+        entered.pop
+        sleep 0.05
+        ctx4.stop
+        release << true unless RUBY_ENGINE == "truffleruby"
+      end
+      t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      begin
+        ctx4.eval("snooze(); while (true) {}")
+        abort "expected ScriptTerminatedError for cross-thread stop during callback"
+      rescue MiniRacer::ScriptTerminatedError
+      end
+      elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0
+      abort "cross-thread stop took too long: #{elapsed}" if elapsed > 3
+      abort "stopper hung" unless stopper.join(5)
+      dispose_thread2 = Thread.new { ctx4.dispose }
+      abort "lock held after cross-thread stop" unless dispose_thread2.join(5)
+    RUBY
+  end
+
+  def test_concurrent_evals_and_errors_leave_no_lock_held
+    context = MiniRacer::Context.new
+    context.eval("var counter = 0; function inc() { return ++counter; }")
+    context.attach("nestedInc", proc { context.call("inc") })
+    context.attach("failRb", proc { |i| raise FooError, "rb #{i}" })
+
+    threads =
+      6.times.map do |tid|
+        Thread.new do
+          15.times do |i|
+            case i % 4
+            when 0
+              context.eval("inc()")
+            when 1
+              context.eval("nestedInc()")
+            when 2
+              err =
+                begin
+                  context.eval("throw new Error('js #{tid}-#{i}')")
+                  nil
+                rescue MiniRacer::RuntimeError => e
+                  e
+                end
+              unless err&.message == "Error: js #{tid}-#{i}"
+                raise "expected JS error"
+              end
+            when 3
+              err =
+                begin
+                  context.eval("failRb(#{i})")
+                  nil
+                rescue FooError => e
+                  e
+                end
+              raise "expected FooError" unless err&.message == "rb #{i}"
+            end
+          end
+        end
+      end
+    threads.each(&:value)
+
+    assert_equal 6 * 8, context.eval("counter")
+
+    saved_error =
+      assert_raises(MiniRacer::RuntimeError) do
+        context.eval("throw new Error('survives dispose')")
+      end
+    context.dispose
+    assert_equal "Error: survives dispose", saved_error.message
+    assert_nil saved_error.cause
+  ensure
+    context&.dispose
+  end
+
+  def test_max_memory_warning_on_truffleruby
+    skip "TruffleRuby only" unless RUBY_ENGINE == "truffleruby"
+
+    assert_ruby_script <<~'RUBY'
+      warnings = []
+      MiniRacer.logger = Struct.new(:warnings) do
+        def warn(msg)
+          warnings << msg
+        end
+      end.new(warnings)
+
+      c_nil = MiniRacer::Context.new(max_memory: nil)
+      c_zero = MiniRacer::Context.new(max_memory: 0)
+      abort "unexpected warning for nil/0: #{warnings.inspect}" unless warnings.empty?
+
+      c1 = MiniRacer::Context.new(max_memory: 10_000_000)
+      c2 = MiniRacer::Context.new(max_memory: 20_000_000)
+      unless warnings.size == 1 && warnings[0].include?("max_memory")
+        abort "expected one max_memory warning, got: #{warnings.inspect}"
+      end
+
+      [c_nil, c_zero, c1, c2].each(&:dispose)
+    RUBY
+  end
+
+  def test_js_builtin_and_cyclic_conversions
+    context = MiniRacer::Context.new
+
+    # BigInt (JS -> Ruby) and Ruby -> JS integer boundary
+    assert_equal 0, context.eval("0n")
+    assert_equal 42, context.eval("42n")
+    assert_equal(-42, context.eval("-42n"))
+    assert_equal 1 << 100, context.eval("1n << 100n")
+    assert_equal(-(1 << 100), context.eval("-(1n << 100n)"))
+
+    context.eval("function intType(x) { return [typeof x, String(x)]; }")
+    [
+      [-(2**53), "bigint"],
+      [-(2**53) + 1, "number"],
+      [(2**53) - 1, "number"],
+      [2**53, "bigint"]
+    ].each do |n, expected_type|
+      assert_equal [expected_type, n.to_s], context.call("intType", n)
+    end
+
+    # Set -> Array (skipping functions, preserving cycles)
+    assert_equal [1, "a", 3], context.eval("new Set([1, 'a', 3])")
+    assert_equal [1, 3], context.eval("new Set([1, () => {}, 3])")
+    cyclic_set = context.eval("const cs = new Set([1]); cs.add(cs); cs")
+    assert_equal 1, cyclic_set[0]
+    assert_same cyclic_set, cyclic_set[1]
+
+    # RegExp -> source String
+    assert_equal "abc", context.eval("/abc/gi")
+    assert_equal "(?:)", context.eval("new RegExp('')")
+
+    # ArrayBuffer, DataView, TypedArrays -> binary String (ASCII-8BIT)
+    ab_str =
+      context.eval(
+        "(() => { const b = new ArrayBuffer(4); new Uint8Array(b).set([1, 2, 3, 4]); return b; })()"
+      )
+    assert_equal "\x01\x02\x03\x04".b, ab_str
+    assert_equal Encoding::ASCII_8BIT, ab_str.encoding
+    assert_equal "".b, context.eval("new ArrayBuffer(0)")
+    assert_equal "\x02\x01\x03\x02".b,
+                 context.eval("new Int16Array([258, 515])")
+    assert_equal "\x14\x1E".b,
+                 context.eval(
+                   "new Uint8Array(new Uint8Array([10, 20, 30, 40]).buffer, 1, 2)"
+                 )
+    assert_equal "\x14\x1E".b,
+                 context.eval(
+                   "new DataView(new Uint8Array([10, 20, 30, 40]).buffer, 1, 2)"
+                 )
+    assert_equal "\x00\x00\xC0?".b, context.eval("new Float32Array([1.5])")
+    assert_equal "\x01\x00\x00\x00\x00\x00\x00\x00".b,
+                 context.eval("new BigInt64Array([1n])")
+    assert_equal(
+      {},
+      context.eval("const db = new ArrayBuffer(4); db.transfer(); db")
+    )
+
+    # Boxed primitives
+    assert_equal true, context.eval("new Boolean(true)")
+    assert_equal false, context.eval("new Boolean(false)")
+    assert_equal 7, context.eval("new Number(7)")
+    assert_equal 1.5, context.eval("new Number(1.5)")
+    assert_equal "hi", context.eval("new String('hi')")
+    assert_equal 123, context.eval("Object(123n)")
+
+    # Cyclic object, array, map, shared DAG, and callback argument
+    cyclic_obj = context.eval("const co = { a: 1, f() {} }; co.self = co; co")
+    assert_equal 1, cyclic_obj["a"]
+    refute cyclic_obj.key?("f")
+    assert_same cyclic_obj, cyclic_obj["self"]
+
+    cyclic_arr = context.eval("const ca = [1, () => {}]; ca.push(ca); ca")
+    assert_equal 1, cyclic_arr[0]
+    assert_same cyclic_arr, cyclic_arr[1]
+
+    cyclic_map = context.eval(<<~JS)
+      const cm = new Map();
+      const ck = { x: 2, f() {} };
+      ck.self = ck;
+      cm.set("fn", () => {});
+      cm.set("self", cm);
+      cm.set(ck, 3);
+      cm;
+    JS
+    refute cyclic_map.key?("fn")
+    assert_same cyclic_map, cyclic_map["self"]
+    obj_key = cyclic_map.keys.find { |k| k.is_a?(Hash) }
+    assert_equal 2, obj_key["x"]
+    refute obj_key.key?("f")
+    assert_same obj_key, obj_key["self"]
+    assert_equal 3, cyclic_map[obj_key]
+
+    shared_pair = context.eval("const so = { v: 1 }; [so, so]")
+    assert_same shared_pair[0], shared_pair[1]
+
+    received = nil
+    context.attach(
+      "recvCycle",
+      proc do |arg|
+        received = arg
+        "ok"
+      end
+    )
+    assert_equal "ok",
+                 context.eval(
+                   "const carg = { a: 1, f() {} }; carg.self = carg; recvCycle(carg)"
+                 )
+    assert_equal 1, received["a"]
+    refute received.key?("f")
+    assert_same received, received["self"]
   ensure
     context&.dispose
   end

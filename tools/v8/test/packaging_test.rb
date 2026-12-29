@@ -47,6 +47,7 @@ class PackagingTest < Minitest::Test
     assert_equal ["lib/mini_racer/engine/#{@engine.filename}"],
                  gem.contents.grep(/libmini_racer_v8/)
     abis = V8Build::MATRIX.fetch("ruby")
+    assert_includes abis, "4.1"
     assert_equal abis.size,
                  gem.contents.grep(%r{/mini_racer_extension.so$}).size
     abis.each do |abi|
@@ -54,6 +55,9 @@ class PackagingTest < Minitest::Test
                       "lib/mini_racer/#{abi}/mini_racer_extension.so"
       assert spec.required_ruby_version.satisfied_by?(Gem::Version.new(abi))
     end
+    refute spec.required_ruby_version.satisfied_by?(
+             Gem::Version.new("#{abis.last.succ}.0.preview1")
+           )
     refute spec.required_ruby_version.satisfied_by?(
              Gem::Version.new(abis.last.succ)
            )
@@ -241,5 +245,128 @@ class PackagingTest < Minitest::Test
       tools/v8/musl/sysroot
       ext/mini_racer_extension/mini_racer_engine.cc
     ].each { |path| assert_includes spec.files, path }
+  end
+
+  def test_extconf_explains_when_ruby_is_newer_than_native_gems
+    script = <<~'RUBY'
+      require_relative "tools/v8/engine"
+      V8Build::Engine.class_eval do
+        def output = File.join(ENV.fetch("EMPTY"), "cache")
+        def locked = nil
+      end
+      Object.send(:remove_const, :RUBY_VERSION)
+      Object.const_set(:RUBY_VERSION, ENV.fetch("FAKE_RUBY_VERSION"))
+      load File.expand_path("ext/mini_racer_extension/extconf.rb")
+    RUBY
+    run = ->(version, override: nil) do
+      Open3.capture3(
+        {
+          "EMPTY" => @dir,
+          "FAKE_RUBY_VERSION" => version,
+          "MINI_RACER_ENGINE_DIR" => override,
+          "MINI_RACER_DOWNLOAD_ENGINE" => nil
+        },
+        RbConfig.ruby,
+        "-e",
+        script,
+        chdir: V8Build::ROOT
+      )
+    end
+
+    newest = V8Build::MATRIX.fetch("ruby").last
+    _, err, status = run.call("9.9.0")
+    refute status.success?
+    assert_includes err,
+                    "only ships native gems up to Ruby #{newest} (running Ruby 9.9)"
+    assert_includes err, "MINI_RACER_DOWNLOAD_ENGINE=1"
+    refute_includes err, "update Bundler"
+    refute_includes err, "force_ruby_platform"
+
+    _, err, status = run.call("#{newest}.0")
+    refute status.success?
+    assert_includes err, "Prefer the native gem: update Bundler"
+
+    # Unrelated errors keep their original message even on a newer Ruby.
+    File.write(File.join(@source, "manifest.json"), "{}")
+    _, err, status = run.call("9.9.0", override: @source)
+    refute status.success?
+    assert_includes err, "Wrong or stale"
+    refute_includes err, "only ships native gems"
+  end
+
+  def test_audit_enforces_glibc_2_27_floor
+    unless RbConfig::CONFIG["host_os"].include?("linux")
+      skip "ELF audit only runs on Linux"
+    end
+    bin = File.join(@dir, "bin")
+    gem_root = File.join(@dir, "gem")
+    lib = File.join(gem_root, "lib/mini_racer")
+    FileUtils.mkdir_p([bin, File.join(lib, "engine"), File.join(lib, "4.1")])
+    File.write(File.join(lib, "engine/libmini_racer_v8.so"), "")
+    File.write(File.join(lib, "4.1/mini_racer_extension.so"), "")
+
+    File.write(
+      File.join(bin, "ruby"),
+      "#!/bin/sh\necho #{gem_root}\n",
+      perm: 0o755
+    )
+    File.write(
+      File.join(bin, "nm"),
+      "#!/bin/sh\necho '0000000000000000 T mini_racer_v8_get_api'\n",
+      perm: 0o755
+    )
+    File.write(File.join(bin, "readelf"), <<~'SH', perm: 0o755)
+      #!/bin/sh
+      case "$1" in
+        -dW) echo "0x0000000000000001 (NEEDED) Shared library: [libc.so.6]" ;;
+        -VW)
+          case "$2" in
+            *libmini_racer_v8.so) echo "$ENGINE_GLIBC" ;;
+            *) echo "$ADAPTER_GLIBC" ;;
+          esac ;;
+        -rW) echo "" ;;
+      esac
+    SH
+
+    run_audit = ->(platform, engine_glibc, adapter_glibc) do
+      Open3.capture3(
+        {
+          "PATH" => "#{bin}:#{ENV.fetch("PATH")}",
+          "EXPECTED_PLATFORM" => platform,
+          "ENGINE_GLIBC" => engine_glibc,
+          "ADAPTER_GLIBC" => adapter_glibc
+        },
+        File.join(V8Build::ROOT, "tools/v8/audit")
+      )
+    end
+
+    out, err, status =
+      run_audit.call("x86_64-linux-gnu", "GLIBC_2.2.5 GLIBC_2.27", "GLIBC_2.17")
+    assert status.success?, "#{out}#{err}"
+    assert_includes out, "engine/libmini_racer_v8.so requires GLIBC_2.27"
+    assert_includes out, "4.1/mini_racer_extension.so requires GLIBC_2.17"
+
+    _, err, status =
+      run_audit.call("x86_64-linux-gnu", "GLIBC_2.27", "GLIBC_2.34")
+    refute status.success?
+    assert_includes err,
+                    "4.1/mini_racer_extension.so requires GLIBC_2.34 (max allowed: GLIBC_2.27)"
+
+    _, err, status =
+      run_audit.call("x86_64-linux-gnu", "GLIBC_2.28", "GLIBC_2.17")
+    refute status.success?
+    assert_includes err,
+                    "engine/libmini_racer_v8.so requires GLIBC_2.28 (max allowed: GLIBC_2.27)"
+
+    _, _, status =
+      run_audit.call(
+        "x86_64-linux-gnu",
+        "GLIBC_2.27",
+        "GLIBC_2.17 GLIBC_PRIVATE"
+      )
+    refute status.success?
+
+    _, _, status = run_audit.call("x86_64-linux-musl", "", "GLIBC_2.17")
+    refute status.success?
   end
 end

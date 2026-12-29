@@ -1,6 +1,7 @@
 #!/bin/bash
 # Run on the target architecture, against the installed files, not build paths.
 set -euo pipefail
+max_glibc=GLIBC_2.27
 lib=$(ruby -e 'puts Gem::Specification.find_by_name("mini_racer").full_gem_path')/lib/mini_racer
 if [[ $OSTYPE == darwin* ]]; then
   engine=$lib/engine/libmini_racer_v8.dylib
@@ -18,14 +19,22 @@ else
     deps=$(readelf -dW "$file")
     echo "$deps"
     ! grep -Eq 'libruby|RPATH|RUNPATH|libstdc\+\+|libc\+\+' <<<"$deps" || exit 1
-    versions=$(readelf -VW "$file" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu || true)
+    versions_raw=$(readelf -VW "$file")
+    versions=$(grep -oE 'GLIBC_[0-9.]+' <<<"$versions_raw" | sort -Vu || true)
     if [[ $EXPECTED_PLATFORM == *musl ]]; then
       [[ -z $versions ]]
+      ! grep -q GLIBC_ <<<"$versions_raw" || exit 1
       ! grep -Eq 'libc.so.6|libgcc_s\.so' <<<"$deps" || exit 1
       relocs=$(readelf -rW "$file")
       ! grep -q IRELATIVE <<<"$relocs" || exit 1
     else
-      echo "${file##*/} requires $(tail -1 <<<"$versions")"
+      ! grep -q GLIBC_PRIVATE <<<"$versions_raw" || exit 1
+      required=$(tail -1 <<<"$versions")
+      echo "${file#"$lib/"} requires $required"
+      if [[ -z $required || $(printf '%s\n%s\n' "$max_glibc" "$required" | sort -V | tail -1) != "$max_glibc" ]]; then
+        echo "${file#"$lib/"} requires ${required:-unknown GLIBC} (max allowed: $max_glibc)" >&2
+        exit 1
+      fi
     fi
   done
 fi

@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# Cross-compile the Ruby C adapters for one target platform using digest-pinned
+# rake-compiler-dock images.
+#
+# musl and darwin use 1.13.0 directly (keeps musl 1.2.5 and macOS 13 floors).
+# Linux gnu stays on 1.12.0 (Ubuntu 20.04) and overlays only Ruby 4.1's
+# cross-ruby tree from 1.13.0, because 1.13.0 moved to Ubuntu 22.04 and raises
+# gnu adapters to GLIBC_2.34, above our glibc 2.27 floor.
+set -euo pipefail
+
+platform=${1:?Usage: $0 PLATFORM}
+registry=ghcr.io/rake-compiler/rake-compiler-dock-image
+ruby41=4.1.0
+
+case "$platform" in
+  x86_64-linux-gnu)
+    image="$registry:1.12.0-mri-x86_64-linux-gnu@sha256:2f7eabb005362054f71343bce19534a9c6f9d1ed085c66d773bb8fb67935703c"
+    ruby41_image="$registry:1.13.0-mri-x86_64-linux-gnu@sha256:278fd124f8c3686c09a949e7255dad6a8355c630549e29045a7bf16b5e058b95"
+    ;;
+  aarch64-linux-gnu)
+    image="$registry:1.12.0-mri-aarch64-linux-gnu@sha256:44e791710b2c4d78c1d2fb41a70ec8c63d421518df9b5142bfb6cafffc3e075b"
+    ruby41_image="$registry:1.13.0-mri-aarch64-linux-gnu@sha256:ae643f477c083fcea51295dad81bebbd9712c3707c014b78a7b1447e82d25824"
+    ;;
+  x86_64-linux-musl)
+    image="$registry:1.13.0-mri-x86_64-linux-musl@sha256:75c76bc6b66d438a6729debfd9203818ef65b7f47e2f3870587ad9e50d83df52"
+    ruby41_image=""
+    ;;
+  aarch64-linux-musl)
+    image="$registry:1.13.0-mri-aarch64-linux-musl@sha256:b6cd260e464376317cacbd1b3827d0ea91d5ac0e97bf509c083ff16d0950ac57"
+    ruby41_image=""
+    ;;
+  arm64-darwin)
+    image="$registry:1.13.0-mri-arm64-darwin@sha256:f43b680414e7610135b089add6000e0ce819b2a50015489e639267770ae95afd"
+    ruby41_image=""
+    ;;
+  x86_64-darwin)
+    image="$registry:1.13.0-mri-x86_64-darwin@sha256:84e822921fc160aa83605293fc7c8b8618d3bbb3e23d288dc2a8c116a183b76a"
+    ruby41_image=""
+    ;;
+  *)
+    echo "Unknown platform: $platform" >&2
+    exit 1
+    ;;
+esac
+
+docker_args=(
+  --rm
+  -v "$PWD:/work"
+  -w /work
+  -e "UID=$(id -u)"
+  -e "GID=$(id -g)"
+  -e "USER=rcdbuilder"
+  -e "GROUP=rcdbuilder"
+)
+
+if [[ -n $ruby41_image ]]; then
+  overlay=$(mktemp -d)
+  trap 'rm -rf "$overlay"' EXIT
+  ruby_dir="/usr/local/rake-compiler/ruby/$platform/ruby-$ruby41"
+  rbconfig="$ruby_dir/lib/ruby/$ruby41/$platform/rbconfig.rb"
+  docker run --rm --entrypoint sh "$ruby41_image" \
+    -c "tar -C /usr/local/rake-compiler/ruby/$platform -cf - ruby-$ruby41" |
+    tar --no-same-owner -C "$overlay" -xf -
+  docker run "${docker_args[@]}" \
+    -v "$overlay/ruby-$ruby41:$ruby_dir:ro" \
+    "$image" \
+    bash -ec '
+      printf "rbconfig-%s-%s: \"%s\"\n" "$1" "$2" "$3" >> /usr/local/rake-compiler/config.yml
+      exec runas bash -ec "RUBY_CC_VERSION=\"\$2:\$RUBY_CC_VERSION\" RCD_PLATFORM=\"\$1\" rake -f tools/v8/adapters.rake cross compile" _ "$1" "$2"
+    ' _ "$platform" "$ruby41" "$rbconfig"
+else
+  docker run "${docker_args[@]}" \
+    "$image" \
+    runas bash -ec 'RCD_PLATFORM="$1" rake -f tools/v8/adapters.rake cross compile' _ "$platform"
+fi

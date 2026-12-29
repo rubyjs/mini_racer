@@ -681,17 +681,29 @@ class MiniRacerSingleThreadedTest < Minitest::Test
     assert_single_threaded_script <<~'RUBY'
       context = MiniRacer::Context.new
       context.stop
-      thread = Thread.new do
-        context.eval("while (true) {}")
-      rescue MiniRacer::ScriptTerminatedError
-        :stopped
+      raise "idle stop affected eval" unless context.eval("1 + 1") == 2
+    RUBY
+  end
+
+  def test_stop_during_eval_before_javascript_starts
+    assert_single_threaded_script <<~'RUBY'
+      200.times do |i|
+        context = MiniRacer::Context.new
+        thread = Thread.new do
+          context.eval("while (true) {}")
+        rescue MiniRacer::ScriptTerminatedError
+          :stopped
+        end
+        wait_for_block(thread, "eval")
+        context.stop
+        unless thread.join(5)
+          warn "stop #{i} was ignored"
+          exit! 1 # exit would wait for the thread
+        end
+        raise "bad result #{i}: #{thread.value.inspect}" unless thread.value == :stopped
+        raise "context #{i} is unusable" unless context.eval("1 + 1") == 2
+        context.dispose
       end
-      unless thread.join(5)
-        warn "stop was ignored"
-        exit! 1 # exit would wait for the thread
-      end
-      raise "bad result: #{thread.value}" unless thread.value == :stopped
-      raise "context is unusable" unless context.eval("1 + 1") == 2
     RUBY
   end
 end

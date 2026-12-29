@@ -129,6 +129,7 @@ typedef struct Context
     struct Operation *calls;
     int in_callback;     // innermost call waits for a ruby callback, protected by |mtx|
     int ending;          // a thread is ending the innermost call, protected by |mtx|
+    bool stopped;        // Context#stop was called during the current call stack, protected by |mtx|
     int dispatch_depth; // dispatch thread only
     bool warning_active; // dispatch thread only
     int initialized;
@@ -231,6 +232,9 @@ static VALUE js_function_class;
 
 static rb_encoding *latin1_encoding;  // see load_encodings
 static rb_encoding *utf16le_encoding; // see load_encodings
+static int utf8_enc_idx;
+static int usascii_enc_idx;
+static ID id_compare_by_identity_p;
 
 static pthread_mutex_t flags_mtx = PTHREAD_MUTEX_INITIALIZER;
 static Buf flags; // protected by |flags_mtx|
@@ -1400,11 +1404,15 @@ static void add_string(Ser *s, VALUE v)
     rb_encoding *e;
     const void *p;
     size_t n;
+    int idx;
 
     Check_Type(v, T_STRING);
-    e = rb_enc_get(v);
     p = RSTRING_PTR(v);
     n = RSTRING_LEN(v);
+    idx = RB_ENCODING_GET_INLINED(v);
+    if (idx == utf8_enc_idx || idx == usascii_enc_idx)
+        return ser_string(s, p, n);
+    e = rb_enc_get(v);
     if (e == latin1_encoding)
         return ser_string8(s, p, n);
     if (e == utf16le_encoding) {
@@ -1525,6 +1533,77 @@ static VALUE str_scrub_utf8(VALUE v)
     return rb_funcall(v, rb_intern("scrub"), 0);
 }
 
+static VALUE plain_utf8_string(VALUE v)
+{
+    return CLASS_OF(v) == rb_cString
+        ? v : rb_utf8_str_new(RSTRING_PTR(v), RSTRING_LEN(v));
+}
+
+static inline bool fast_utf8_or_ascii_str(VALUE str)
+{
+    int idx = RB_ENCODING_GET_INLINED(str);
+    if (idx != utf8_enc_idx && idx != usascii_enc_idx)
+        return false;
+    enum ruby_coderange_type cr = RB_ENC_CODERANGE(str);
+    if (RB_ENC_CODERANGE_CLEAN_P(cr))
+        return true;
+    if (cr == RUBY_ENC_CODERANGE_BROKEN)
+        return false;
+    return rb_enc_str_coderange(str) != ENC_CODERANGE_BROKEN;
+}
+
+static bool hash_compare_by_identity_p(VALUE h, bool basic_cbi)
+{
+    if (CLASS_OF(h) == rb_cHash && basic_cbi)
+        return RTEST(rb_funcall(h, id_compare_by_identity_p, 0));
+    return true;
+}
+
+struct hash_collect
+{
+    VALUE ary;
+    unsigned key_kinds;
+    bool as_object;
+    bool needs_dedup;
+};
+
+static int collect_hash(VALUE k, VALUE v, VALUE arg)
+{
+    struct hash_collect *hc = (struct hash_collect *)arg;
+
+    rb_ary_push(hc->ary, k);
+    rb_ary_push(hc->ary, v);
+    if (hc->as_object) {
+        switch (TYPE(k)) {
+        case T_STRING:
+            hc->key_kinds |= 1;
+            if (!hc->needs_dedup &&
+                (CLASS_OF(k) != rb_cString || !fast_utf8_or_ascii_str(k)))
+                hc->needs_dedup = true;
+            break;
+        case T_SYMBOL:
+            hc->key_kinds |= 2;
+            if (!hc->needs_dedup && !fast_utf8_or_ascii_str(rb_sym2str(k)))
+                hc->needs_dedup = true;
+            break;
+        case T_FIXNUM:
+            {
+                int64_t iv = FIX2LONG(k);
+                if (iv > INT64_MIN/1024 && iv <= INT64_MAX/1024) {
+                    hc->key_kinds |= 4;
+                    break;
+                }
+            }
+            hc->as_object = false;
+            break;
+        default:
+            hc->as_object = false;
+            break;
+        }
+    }
+    return ST_CONTINUE;
+}
+
 // Normalizes a Ruby String key to match the JS String value V8 produces after
 // deserialization, so duplicate canonical Map keys can be collapsed before
 // emitting V8's JSMap wire format (which forbids duplicate keys).
@@ -1546,7 +1625,7 @@ static int canonical_map_key_string(Ser *s, VALUE v, VALUE *out)
             ser_reset(s);
             rb_jump_tag(state);
         }
-        *out = utf8;
+        *out = plain_utf8_string(utf8);
         return 0;
     }
     if (e == utf16le_encoding) {
@@ -1555,13 +1634,14 @@ static int canonical_map_key_string(Ser *s, VALUE v, VALUE *out)
             return bail(&s->err, "invalid UTF-16LE string");
         utf8 = rb_protect(str_to_utf8, v, &state);
         if (!state) {
-            *out = utf8;
+            *out = plain_utf8_string(utf8);
             return 0;
         }
         VALUE err = rb_errinfo();
         if (RB_TYPE_P(err, T_OBJECT) && rb_obj_is_kind_of(err, rb_eEncodingError)) {
             rb_set_errinfo(Qnil);
-            *out = v; // unpaired surrogate: stays UTF-16LE, cannot match any valid UTF-8
+            *out = CLASS_OF(v) == rb_cString
+                ? v : rb_enc_str_new(RSTRING_PTR(v), RSTRING_LEN(v), utf16le_encoding);
             return 0;
         }
         ser_reset(s);
@@ -1570,7 +1650,8 @@ static int canonical_map_key_string(Ser *s, VALUE v, VALUE *out)
     if (!e || e == rb_utf8_encoding() || e == rb_usascii_encoding() ||
         e == rb_ascii8bit_encoding()) {
         VALUE u;
-        if ((e == rb_utf8_encoding() || e == rb_usascii_encoding()) &&
+        if (CLASS_OF(v) == rb_cString &&
+            (e == rb_utf8_encoding() || e == rb_usascii_encoding()) &&
             rb_enc_str_coderange(v) != ENC_CODERANGE_BROKEN) {
             *out = v;
             return 0;
@@ -1596,7 +1677,7 @@ static int canonical_map_key_string(Ser *s, VALUE v, VALUE *out)
         ser_reset(s);
         rb_jump_tag(state);
     }
-    *out = utf8;
+    *out = plain_utf8_string(utf8);
     return 0;
 }
 
@@ -1686,7 +1767,26 @@ static int canonical_map_key(Ser *s, VALUE *kp, VALUE nan_key, VALUE *out, bool 
     }
 }
 
-static int serialize1(Ser *s, VALUE refs, VALUE v, int depth)
+static int canonical_object_key(Ser *s, VALUE k, VALUE *out)
+{
+    switch (TYPE(k)) {
+    case T_SYMBOL:
+        return canonical_map_key_string(s, rb_sym2str(k), out);
+    case T_STRING:
+        return canonical_map_key_string(s, k, out);
+    case T_FIXNUM:
+        {
+            char buf[32];
+            int len = snprintf(buf, sizeof(buf), "%lld", (long long)FIX2LONG(k));
+            *out = rb_utf8_str_new(buf, len);
+            return 0;
+        }
+    default:
+        return bail(&s->err, "unexpected object key type");
+    }
+}
+
+static int serialize1(Ser *s, VALUE refs, VALUE v, int depth, bool basic_cbi)
 {
     VALUE a, t, id;
     size_t i, n;
@@ -1705,7 +1805,7 @@ static int serialize1(Ser *s, VALUE refs, VALUE v, int depth)
                 rb_hash_aset(refs, obj_id, LONG2FIX(s->next_id));
                 ser_array_begin(s, n);
                 for (i = 0; i < n; i++)
-                    if (serialize1(s, refs, rb_ary_entry(v, i), depth + 1))
+                    if (serialize1(s, refs, rb_ary_entry(v, i), depth + 1, basic_cbi))
                         return -1;
                 ser_array_end(s, n);
             } else {
@@ -1718,39 +1818,90 @@ static int serialize1(Ser *s, VALUE refs, VALUE v, int depth)
             VALUE obj_id = rb_obj_id(v);
             id = rb_hash_lookup(refs, obj_id);
             if (NIL_P(id)) {
-                bool as_object = true;
-                a = rb_ary_new();
+                struct hash_collect hc;
                 n = rb_hash_size_num(v);
-                rb_hash_aset(refs, obj_id, LONG2FIX(s->next_id));
-                rb_hash_foreach(v, collect, a);
-                for (i = 0; i < 2*n; i += 2) {
-                    t = rb_ary_entry(a, i);
-                    switch (TYPE(t)) {
-                    case T_STRING:
-                    case T_SYMBOL:
-                        continue;
-                    case T_FIXNUM:
-                        {
-                            int64_t iv = FIX2LONG(t);
-                            if (iv > INT64_MIN/1024 && iv <= INT64_MAX/1024)
-                                continue;
-                        }
-                        break;
-                    }
-                    as_object = false;
+                if (n == 0) {
+                    rb_hash_aset(refs, obj_id, LONG2FIX(s->next_id));
+                    ser_object_begin(s);
+                    ser_object_end(s, 0);
                     break;
                 }
-                if (as_object) {
-                    if (n > UINT32_MAX)
-                        return bail(&s->err, "hash too big");
-                    ser_object_begin(s);
-                    for (i = 0; i < 2*n; i += 2) {
-                        if (serialize1(s, refs, rb_ary_entry(a, i+0), depth + 1))
-                            return -1;
-                        if (serialize1(s, refs, rb_ary_entry(a, i+1), depth + 1))
-                            return -1;
+                if (n > UINT32_MAX || n > (size_t)(LONG_MAX / 2))
+                    return bail(&s->err, "hash too big");
+                a = rb_ary_new_capa((long)(2*n));
+                rb_hash_aset(refs, obj_id, LONG2FIX(s->next_id));
+                hc.ary = a;
+                hc.key_kinds = 0;
+                hc.as_object = true;
+                hc.needs_dedup = false;
+                rb_hash_foreach(v, collect_hash, (VALUE)&hc);
+                if (hc.as_object) {
+                    if (n > 1) {
+                        if ((hc.key_kinds & (hc.key_kinds - 1)) != 0 ||
+                            (!hc.needs_dedup && hc.key_kinds == 1 &&
+                             hash_compare_by_identity_p(v, basic_cbi)))
+                            hc.needs_dedup = true;
+                    } else {
+                        hc.needs_dedup = false;
                     }
-                    ser_object_end(s, (uint32_t)n);
+                    if (!hc.needs_dedup) {
+                        if (depth + 1 > SERIALIZE_MAX_DEPTH)
+                            return bail(&s->err, "max depth exceeded");
+                        ser_object_begin(s);
+                        if (hc.key_kinds == 1 && n > 1) {
+                            for (i = 0; i < 2*n; i += 2) {
+                                VALUE k = rb_ary_entry(a, i+0);
+                                ser_string(s, RSTRING_PTR(k), RSTRING_LEN(k));
+                                if (serialize1(s, refs, rb_ary_entry(a, i+1), depth + 1, basic_cbi))
+                                    return -1;
+                            }
+                        } else if (hc.key_kinds == 2 && n > 1) {
+                            for (i = 0; i < 2*n; i += 2) {
+                                VALUE ks = rb_sym2str(rb_ary_entry(a, i+0));
+                                ser_string(s, RSTRING_PTR(ks), RSTRING_LEN(ks));
+                                if (serialize1(s, refs, rb_ary_entry(a, i+1), depth + 1, basic_cbi))
+                                    return -1;
+                            }
+                        } else {
+                            for (i = 0; i < 2*n; i += 2) {
+                                if (serialize1(s, refs, rb_ary_entry(a, i+0), depth + 1, basic_cbi))
+                                    return -1;
+                                if (serialize1(s, refs, rb_ary_entry(a, i+1), depth + 1, basic_cbi))
+                                    return -1;
+                            }
+                        }
+                        ser_object_end(s, (uint32_t)n);
+                    } else {
+                        VALUE seen = rb_hash_new();
+                        VALUE dedup = rb_ary_new_capa((long)(2*n));
+                        size_t out_n = 0;
+
+                        for (i = 0; i < 2*n; i += 2) {
+                            VALUE k = rb_ary_entry(a, i+0);
+                            VALUE val = rb_ary_entry(a, i+1);
+                            VALUE ckey;
+                            VALUE slot;
+                            if (canonical_object_key(s, k, &ckey))
+                                return -1;
+                            slot = rb_hash_lookup(seen, ckey);
+                            if (!NIL_P(slot)) {
+                                rb_ary_store(dedup, FIX2LONG(slot) + 1, val);
+                                continue;
+                            }
+                            rb_hash_aset(seen, ckey, LONG2FIX(2*out_n));
+                            rb_ary_push(dedup, k);
+                            rb_ary_push(dedup, val);
+                            out_n++;
+                        }
+                        ser_object_begin(s);
+                        for (i = 0; i < 2*out_n; i += 2) {
+                            if (serialize1(s, refs, rb_ary_entry(dedup, i+0), depth + 1, basic_cbi))
+                                return -1;
+                            if (serialize1(s, refs, rb_ary_entry(dedup, i+1), depth + 1, basic_cbi))
+                                return -1;
+                        }
+                        ser_object_end(s, (uint32_t)out_n);
+                    }
                 } else {
                     // V8's ValueDeserializer::ReadJSMap assumes serialized Map
                     // keys are already canonical and duplicate-free. Collapse
@@ -1791,10 +1942,10 @@ static int serialize1(Ser *s, VALUE refs, VALUE v, int depth)
                         // Map key is not 0.0 (neither +0.0 nor -0.0); emit Smi 0.
                         if (RB_TYPE_P(t, T_FLOAT) && RFLOAT_VALUE(t) == 0.0) {
                             ser_int(s, 0);
-                        } else if (serialize1(s, refs, t, depth + 1)) {
+                        } else if (serialize1(s, refs, t, depth + 1, basic_cbi)) {
                             return -1;
                         }
-                        if (serialize1(s, refs, rb_ary_entry(dedup, i+1), depth + 1))
+                        if (serialize1(s, refs, rb_ary_entry(dedup, i+1), depth + 1, basic_cbi))
                             return -1;
                     }
                     ser_map_end(s, (uint32_t)out_n);
@@ -1882,7 +2033,8 @@ static int serialize1(Ser *s, VALUE refs, VALUE v, int depth)
 
 static int serialize(Ser *s, VALUE v)
 {
-    return serialize1(s, rb_hash_new(), v, 0);
+    bool basic_cbi = rb_method_basic_definition_p(rb_cHash, id_compare_by_identity_p);
+    return serialize1(s, rb_hash_new(), v, 0, basic_cbi);
 }
 
 static struct timespec deadline_ms(int ms)
@@ -1979,8 +2131,6 @@ static void wakeup_wait(Context *c, Wakeup *w, const struct timespec *deadline)
         w->misses++;
     w->skip = (1u << w->misses) - 1;
 }
-
-enum Warning { WARN_BAD_REQUEST, WARN_RECURSION };
 
 static bool is_too_big(const Buf *b)
 {
@@ -2433,13 +2583,21 @@ static bool call_is_active(const struct rendezvous_nogvl *a)
     return atomic_load(&a->op->context) != NULL && a->op->pid == getpid();
 }
 
-// called after rb_protect caught something; jumps out on non-exceptions or inactive calls
+static bool exception_catchable_by_js(VALUE exception)
+{
+    return RB_TYPE_P(exception, T_OBJECT) &&
+        (rb_obj_is_kind_of(exception, rb_eStandardError) ||
+         rb_obj_is_kind_of(exception, rb_eScriptError) ||
+         rb_obj_is_kind_of(exception, rb_eNoMemError) ||
+         rb_obj_is_kind_of(exception, rb_eSysStackError));
+}
+
+// called after rb_protect caught something; jumps out on interrupts, non-exceptions, or inactive calls
 static VALUE callback_exception(struct rendezvous_nogvl *a, int state)
 {
     VALUE exception = rb_errinfo();
 
-    if (!call_is_active(a) ||
-        !(RB_TYPE_P(exception, T_OBJECT) && rb_obj_is_kind_of(exception, rb_eException)))
+    if (!call_is_active(a) || !exception_catchable_by_js(exception))
         rb_jump_tag(state);
     rb_set_errinfo(Qnil);
     return exception;
@@ -2461,14 +2619,21 @@ static void log_warning(Buf *b)
     VALUE message;
     int value;
 
-    assert(b->len == 2 + sizeof(value));
-    memcpy(&value, b->buf+2, sizeof(value));
+    if (b->len < 2)
+        rb_raise(internal_error, "bad warning");
     switch (b->buf[1]) {
     case WARN_BAD_REQUEST:
+        assert(b->len == 2 + sizeof(value));
+        memcpy(&value, b->buf+2, sizeof(value));
         message = rb_sprintf("mini_racer: bad request %02x", value);
         break;
     case WARN_RECURSION:
+        assert(b->len == 2 + sizeof(value));
+        memcpy(&value, b->buf+2, sizeof(value));
         message = rb_sprintf("mini_racer: deep js->ruby->js recursion, depth=%d", value);
+        break;
+    case WARN_MESSAGE:
+        message = rb_utf8_str_new((const char *)b->buf + 2, b->len - 2);
         break;
     default:
         rb_raise(internal_error, "bad warning type");
@@ -2789,6 +2954,11 @@ static void context_pop_call(Context *c)
     c->calls = op->outer;
     operation_detach(op);
     c->in_callback = c->calls != NULL;
+    if (!c->calls && c->stopped) {
+        c->stopped = false;
+        if (!atomic_load(&c->quit) && c->pst)
+            engine_api.v8_cancel_watchdog_termination(c->pst);
+    }
     context_wake_waiter(c);
 }
 
@@ -3173,6 +3343,29 @@ static void *rendezvous_cancel_nogvl(void *arg)
     return NULL;
 }
 
+// Claim the context before releasing the GVL when it is immediately available,
+// so a concurrent Context#stop sees the call as soon as Ruby has entered it,
+// even before the nogvl thread acquires |c->mtx| or wakes V8.
+static void context_try_begin_call(Context *c, struct rendezvous_nogvl *a)
+{
+    Operation *owner;
+
+    pthread_mutex_lock(&c->mtx);
+    if (!atomic_load(&c->quit) && !c->ending) {
+        owner = context_owner(c);
+        if (owner == c->calls &&
+            (!owner || (owner->thread == a->op->thread && c->in_callback))) {
+            a->op->outer = c->calls;
+            a->op->v8_pending = 0;
+            c->calls = a->op;
+            atomic_store(&a->op->context, c);
+            c->in_callback = 0;
+            a->started = 1;
+        }
+    }
+    pthread_mutex_unlock(&c->mtx);
+}
+
 static VALUE rendezvous_no_des_body1(VALUE arg)
 {
     struct rendezvous_nogvl *a = (void *)arg;
@@ -3187,6 +3380,7 @@ static VALUE rendezvous_no_des_body1(VALUE arg)
     gate_enter(a->op, /*ends_others*/0);
     if ((err = context_fork_error(a->context)))
         rb_raise(fork_error, "%s", err);
+    context_try_begin_call(a->context, a);
     for (;;) {
         // Let the UBF wake this wait without deciding why Ruby interrupted it.
         // Back under the GVL, rb_thread_check_ints() runs signal traps and
@@ -3622,6 +3816,7 @@ static void context_clear_calls(Context *c)
     }
     c->calls = NULL;
     c->in_callback = 0;
+    c->stopped = false;
 }
 
 static void *context_free_do(void *arg)
@@ -3966,8 +4161,10 @@ static VALUE context_stop(VALUE self)
         rb_raise(fork_error, "%s", err);
     // can't deadlock: the v8 thread doesn't hold |mtx| while it runs JS
     pthread_mutex_lock(&c->mtx);
-    if (c->pst)
-        engine_api.v8_terminate_execution(c->pst);
+    if (!atomic_load(&c->quit) && c->calls && c->pst) {
+        c->stopped = true;
+        engine_api.v8_terminate_watchdog(c->pst);
+    }
     pthread_mutex_unlock(&c->mtx);
     return Qnil;
 }
@@ -4032,21 +4229,28 @@ static VALUE context_call_await(int argc, VALUE *argv, VALUE self)
 static __attribute__((noinline))
 VALUE context_eval_common(int argc, VALUE *argv, VALUE self, char op)
 {
+    static ID kw_ids[2];
+    VALUE kw_vals[2];
     VALUE a, e, source, filename, orig_filename, kwargs, prepared;
     struct source_map_args sm = { Qnil, Qnil, Qnil, Qnil, 0 };
     bool is_module;
     Context *c;
     Ser s;
 
+    if (!kw_ids[0]) {
+        kw_ids[0] = rb_intern("filename");
+        kw_ids[1] = rb_intern("module");
+    }
     TypedData_Get_Struct(self, Context, &context_type, c);
     filename = Qnil;
     is_module = false;
     rb_scan_args(argc, argv, "1:", &source, &kwargs);
+    rb_get_kwargs(kwargs, kw_ids, 0, 2, kw_vals);
+    if (kw_vals[0] != Qundef)
+        filename = kw_vals[0];
+    if (kw_vals[1] != Qundef)
+        is_module = RTEST(kw_vals[1]);
     Check_Type(source, T_STRING);
-    if (!NIL_P(kwargs)) {
-        filename = rb_hash_aref(kwargs, rb_id2sym(rb_intern("filename")));
-        is_module = RTEST(rb_hash_aref(kwargs, rb_id2sym(rb_intern("module"))));
-    }
     if (is_module && op != 'F')
         rb_raise(rb_eArgError, "module: true requires eval_await");
     if (NIL_P(filename)) {
@@ -4408,9 +4612,9 @@ struct context_init_body_arg
     Context *c;
     Operation *op;
     VALUE op_holder;
-    long idle_gc;
-    long max_memory;
-    long timeout;
+    int64_t idle_gc;
+    int64_t max_memory;
+    int64_t timeout;
     int options;
     bool source_maps;
     VALUE snapshot_blob;
@@ -4503,13 +4707,61 @@ static VALUE context_initialize_body(VALUE arg)
     return Qnil;
 }
 
+static int64_t parse_nonneg_int_option(VALUE v, int64_t max, const char *name)
+{
+    int64_t n;
+    uint64_t mag = 0;
+    int sign;
+
+    if (v == Qundef || NIL_P(v))
+        return 0;
+    if (!RB_INTEGER_TYPE_P(v))
+        Check_Type(v, T_FIXNUM);
+    if (FIXNUM_P(v)) {
+        n = FIX2LONG(v);
+        if (n < 0 || n > max)
+            rb_raise(rb_eArgError, "bad %s", name);
+        return n;
+    }
+    sign = rb_integer_pack(v, &mag, 1, sizeof(mag), 0,
+                           INTEGER_PACK_NATIVE_BYTE_ORDER);
+    if (sign != 1 || mag > (uint64_t)max)
+        rb_raise(rb_eArgError, "bad %s", name);
+    return (int64_t)mag;
+}
+
 static VALUE context_initialize(int argc, VALUE *argv, VALUE self)
 {
+    enum {
+        KW_ENSURE_GC_AFTER_IDLE,
+        KW_MAX_MEMORY,
+        KW_MARSHAL_STACK_DEPTH,
+        KW_TIMEOUT,
+        KW_SNAPSHOT,
+        KW_VERBOSE_EXCEPTIONS,
+        KW_RAISE_ON_UNHANDLED_REJECTION,
+        KW_CAPTURE_ERROR_VALUES,
+        KW_SOURCE_MAPS,
+        KW_COUNT,
+    };
+    static ID kw_ids[KW_COUNT];
+    VALUE kw_vals[KW_COUNT];
     struct context_init_body_arg arg;
-    VALUE kwargs, a, k, v;
+    VALUE kwargs, v;
     Snapshot *ss;
     Context *c;
-    char *s;
+
+    if (!kw_ids[0]) {
+        kw_ids[KW_ENSURE_GC_AFTER_IDLE] = rb_intern("ensure_gc_after_idle");
+        kw_ids[KW_MAX_MEMORY] = rb_intern("max_memory");
+        kw_ids[KW_MARSHAL_STACK_DEPTH] = rb_intern("marshal_stack_depth");
+        kw_ids[KW_TIMEOUT] = rb_intern("timeout");
+        kw_ids[KW_SNAPSHOT] = rb_intern("snapshot");
+        kw_ids[KW_VERBOSE_EXCEPTIONS] = rb_intern("verbose_exceptions");
+        kw_ids[KW_RAISE_ON_UNHANDLED_REJECTION] = rb_intern("raise_on_unhandled_rejection");
+        kw_ids[KW_CAPTURE_ERROR_VALUES] = rb_intern("capture_error_values");
+        kw_ids[KW_SOURCE_MAPS] = rb_intern("source_maps");
+    }
 
     TypedData_Get_Struct(self, Context, &context_type, c);
     if (c->initialized || c->initializing)
@@ -4523,54 +4775,46 @@ static VALUE context_initialize(int argc, VALUE *argv, VALUE self)
     arg.snapshot_blob = Qnil;
     arg.maps = Qnil;
     rb_scan_args(argc, argv, ":", &kwargs);
-    if (!NIL_P(kwargs)) {
-        a = rb_ary_new();
-        rb_hash_foreach(kwargs, collect, a);
-        while (RARRAY_LENINT(a)) {
-            v = rb_ary_pop(a);
-            k = rb_ary_pop(a);
-            Check_Type(k, T_SYMBOL); // Context.new(**{"timeout" => 1}) is valid ruby
-            k = rb_sym2str(k);
-            s = RSTRING_PTR(k);
-            if (!strcmp(s, "ensure_gc_after_idle")) {
-                Check_Type(v, T_FIXNUM);
-                arg.idle_gc = FIX2LONG(v);
-                if (arg.idle_gc < 0 || arg.idle_gc > INT32_MAX)
-                    rb_raise(rb_eArgError, "bad ensure_gc_after_idle");
-            } else if (!strcmp(s, "max_memory")) {
-                Check_Type(v, T_FIXNUM);
-                arg.max_memory = FIX2LONG(v);
-                if (arg.max_memory < 0 || arg.max_memory >= UINT32_MAX)
-                    rb_raise(rb_eArgError, "bad max_memory");
-            } else if (!strcmp(s, "marshal_stack_depth")) { // backcompat, ignored
-                Check_Type(v, T_FIXNUM);
-            } else if (!strcmp(s, "timeout")) {
-                Check_Type(v, T_FIXNUM);
-                arg.timeout = FIX2LONG(v);
-                if (arg.timeout < 0 || arg.timeout > INT32_MAX)
-                    rb_raise(rb_eArgError, "bad timeout");
-            } else if (!strcmp(s, "snapshot")) {
-                if (NIL_P(v))
-                    continue;
-                TypedData_Get_Struct(v, Snapshot, &snapshot_type, ss);
-                arg.snapshot_blob = ss->blob;
-            } else if (!strcmp(s, "verbose_exceptions")) {
-                if (RTEST(v)) arg.options |= MINI_RACER_VERBOSE_EXCEPTIONS;
-            } else if (!strcmp(s, "raise_on_unhandled_rejection")) {
-                if (RTEST(v)) arg.options |= MINI_RACER_RAISE_ON_UNHANDLED_REJECTION;
-            } else if (!strcmp(s, "capture_error_values")) {
-                if (v != Qtrue && v != Qfalse)
-                    rb_raise(rb_eArgError, "capture_error_values must be true or false");
-                if (v == Qtrue) arg.options |= MINI_RACER_CAPTURE_ERROR_VALUES;
-            } else if (!strcmp(s, "source_maps")) {
-                if (v != Qtrue && v != Qfalse)
-                    rb_raise(rb_eArgError, "source_maps must be true or false");
-                arg.source_maps = (v == Qtrue);
-            } else {
-                rb_raise(runtime_error, "bad keyword: %s", s);
-            }
-        }
+    rb_get_kwargs(kwargs, kw_ids, 0, KW_COUNT, kw_vals);
+
+    arg.idle_gc = parse_nonneg_int_option(kw_vals[KW_ENSURE_GC_AFTER_IDLE],
+                                          INT32_MAX, "ensure_gc_after_idle");
+    arg.max_memory = parse_nonneg_int_option(kw_vals[KW_MAX_MEMORY],
+                                             (int64_t)UINT32_MAX - 1, "max_memory");
+    v = kw_vals[KW_MARSHAL_STACK_DEPTH]; // backcompat, ignored
+    if (v != Qundef && !NIL_P(v)) {
+        if (!RB_INTEGER_TYPE_P(v))
+            Check_Type(v, T_FIXNUM);
+        if (!FIXNUM_P(v))
+            rb_raise(rb_eArgError, "bad marshal_stack_depth");
     }
+    arg.timeout = parse_nonneg_int_option(kw_vals[KW_TIMEOUT],
+                                          INT32_MAX, "timeout");
+    v = kw_vals[KW_SNAPSHOT];
+    if (v != Qundef && !NIL_P(v)) {
+        TypedData_Get_Struct(v, Snapshot, &snapshot_type, ss);
+        arg.snapshot_blob = ss->blob;
+    }
+    v = kw_vals[KW_VERBOSE_EXCEPTIONS];
+    if (v != Qundef && RTEST(v))
+        arg.options |= MINI_RACER_VERBOSE_EXCEPTIONS;
+    v = kw_vals[KW_RAISE_ON_UNHANDLED_REJECTION];
+    if (v != Qundef && RTEST(v))
+        arg.options |= MINI_RACER_RAISE_ON_UNHANDLED_REJECTION;
+    v = kw_vals[KW_CAPTURE_ERROR_VALUES];
+    if (v != Qundef) {
+        if (v != Qtrue && v != Qfalse)
+            rb_raise(rb_eArgError, "capture_error_values must be true or false");
+        if (v == Qtrue)
+            arg.options |= MINI_RACER_CAPTURE_ERROR_VALUES;
+    }
+    v = kw_vals[KW_SOURCE_MAPS];
+    if (v != Qundef) {
+        if (v != Qtrue && v != Qfalse)
+            rb_raise(rb_eArgError, "source_maps must be true or false");
+        arg.source_maps = (v == Qtrue);
+    }
+
     if (c->initialized || c->initializing)
         rb_raise(mini_racer_error, "context already initialized");
     if (atomic_load(&c->quit))
@@ -4596,6 +4840,19 @@ static VALUE snapshot_alloc(VALUE klass)
     ss->blob = blob;
     self = TypedData_Wrap_Struct(klass, &snapshot_type, ss);
     RB_GC_GUARD(blob); // see context_alloc
+    return self;
+}
+
+static VALUE snapshot_initialize_copy(VALUE self, VALUE orig)
+{
+    Snapshot *ss, *orig_ss;
+
+    if (self == orig)
+        return self;
+    rb_check_frozen(self);
+    TypedData_Get_Struct(self, Snapshot, &snapshot_type, ss);
+    TypedData_Get_Struct(orig, Snapshot, &snapshot_type, orig_ss);
+    ss->blob = rb_str_dup(orig_ss->blob);
     return self;
 }
 
@@ -5068,11 +5325,16 @@ void Init_mini_racer_extension(void)
 
     c = snapshot_class = rb_define_class_under(m, "Snapshot", rb_cObject);
     rb_define_method(c, "initialize", snapshot_initialize, -1);
+    rb_define_private_method(c, "initialize_copy", snapshot_initialize_copy, 1);
     rb_define_method(c, "warmup!", snapshot_warmup, 1);
     rb_define_method(c, "dump", snapshot_dump, 0);
     rb_define_method(c, "size", snapshot_size0, 0);
     rb_define_singleton_method(c, "load", snapshot_load, 1);
     rb_define_alloc_func(c, snapshot_alloc);
+
+    utf8_enc_idx = rb_utf8_encindex();
+    usascii_enc_idx = rb_usascii_encindex();
+    id_compare_by_identity_p = rb_intern("compare_by_identity?");
 
     c = rb_define_class_under(m, "Platform", rb_cObject);
     rb_define_singleton_method(c, "set_flags!", platform_set_flags, -1);

@@ -101,4 +101,21 @@ class V8MatrixTest < Minitest::Test
         end
     end
   end
+
+  def test_installed_matrix_covers_all_supported_rubies_on_every_runner
+    tests = matrix("verify").fetch("tests")
+    abis = V8Build::MATRIX.fetch("ruby")
+    assert_includes abis, "4.1"
+    by_runner =
+      tests.group_by do |entry|
+        [entry.fetch("platform"), entry.fetch("runner")]
+      end
+    assert_equal V8Build::MATRIX.fetch("platforms").sort,
+                 by_runner.keys.map(&:first).uniq.sort
+    by_runner.each do |(platform, runner), entries|
+      assert_equal abis,
+                   entries.map { |e| e.fetch("ruby") },
+                   "#{platform} on #{runner}"
+    end
+  end
 end

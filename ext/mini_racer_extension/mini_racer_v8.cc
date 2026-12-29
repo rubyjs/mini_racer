@@ -9,6 +9,7 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <utility>
 #include <vector>
 #include <cassert>
@@ -151,6 +152,8 @@ struct State
     int pump_depth;               // call_depth() of the innermost pump, or 0
     v8::Global<v8::Value> pump_exception; // what that pump's task threw
     bool has_message_listener;
+    bool warning_active;
+    bool defer_warnings;
     size_t replaced_functions;    // since the last collect_replaced_callbacks()
     bool verbose_exceptions;
     bool capture_error_values;
@@ -173,6 +176,7 @@ struct State
     std::mutex snapshot_isolate_mtx;
     v8::Isolate *snapshot_isolate;
     std::vector<Callback*> callbacks;
+    std::vector<std::string> pending_warnings;
     // Destroyed after the isolate and before the external-memory atomics above.
     std::unique_ptr<v8::ArrayBuffer::Allocator> allocator;
     inline ~State();
@@ -571,6 +575,12 @@ bool serialize_reply(State& st, v8::Local<v8::Value> v, Serialized *out)
             *out = Serialized(st, v);
     }
     if (out->data) return true;
+    if (!try_catch.HasTerminated() &&
+        (st.terminate_requested.load() || st.isolate->IsExecutionTerminating())) {
+        if (st.terminate_requested.load())
+            st.isolate->TerminateExecution();
+        return false;
+    }
     try_catch.ReThrow();
     return false;
 }
@@ -709,19 +719,21 @@ v8::Local<v8::Value> to_error(State& st, v8::TryCatch *try_catch, int cause,
         return string_from_bytes(st.isolate, buf);
     } else if (cause == PARSE_ERROR) {
         auto message = try_catch->Message();
-        v8::String::Utf8Value s(st.isolate, message->Get());
-        v8::String::Utf8Value name(st.isolate, message->GetScriptResourceName());
-        if (*s && *name) {
-            buf.push_back(static_cast<char>(cause));
-            append_utf8(buf, s);
-            append_literal(buf, " at ");
-            append_utf8(buf, name);
-            auto line = message->GetLineNumber(st.context).FromMaybe(0);
-            auto column = message->GetStartColumn(st.context).FromMaybe(0);
-            append_format(buf, ":%d:%d", line, column);
-        } else {
-            set_fallback_error(st, try_catch, cause, buf);
+        if (!message.IsEmpty()) {
+            v8::String::Utf8Value s(st.isolate, message->Get());
+            v8::String::Utf8Value name(st.isolate, message->GetScriptResourceName());
+            if (*s && *name) {
+                buf.push_back(static_cast<char>(cause));
+                append_utf8(buf, s);
+                append_literal(buf, " at ");
+                append_utf8(buf, name);
+                auto line = message->GetLineNumber(st.context).FromMaybe(0);
+                auto column = message->GetStartColumn(st.context).FromMaybe(0);
+                append_format(buf, ":%d:%d", line, column);
+                return string_from_bytes(st.isolate, buf);
+            }
         }
+        set_fallback_error(st, try_catch, cause, buf);
     } else {
         v8::Local<v8::Value> t;
         if (try_catch->StackTrace(st.context).ToLocal(&t)) {
@@ -1027,13 +1039,16 @@ constexpr int kSnapshotRestoreSlot = 1;
 v8::Local<v8::Context> new_context(v8::Isolate *isolate)
 {
     auto context = v8::Context::New(isolate);
+    if (context.IsEmpty()) return context;
     if (context->GetNumberOfEmbedderDataFields() > kSnapshotRestoreSlot) {
         // The caller's scope can last as long as the context.
         v8::HandleScope handle_scope(isolate);
         auto undefined = v8::Undefined(isolate);
         auto restore = context->GetEmbedderDataV2(kSnapshotRestoreSlot).As<v8::Function>();
         // Can't throw: V8 adds these properties as configurable ones.
-        (void)restore->Call(context, undefined, 0, nullptr);
+        // Execution can still be terminated (for example during Snapshot#warmup!).
+        if (restore->Call(context, undefined, 0, nullptr).IsEmpty())
+            return {};
         // Let go of it, because it keeps the script's versions alive.
         context->SetEmbedderDataV2(kSnapshotRestoreSlot, undefined);
     }
@@ -1107,6 +1122,11 @@ v8::MaybeLocal<v8::Context> get_safe_context(State& st)
 {
     if (!st.safe_context.IsEmpty()) return st.safe_context.Get(st.isolate);
     auto context = new_safe_context(st.isolate, st.snapshot_blob);
+    if (st.terminate_requested.load() || st.isolate->IsExecutionTerminating()) {
+        if (st.terminate_requested.load())
+            st.isolate->TerminateExecution();
+        return {};
+    }
     if (context.IsEmpty()) {
         // V8 runs a script for flags like --expose-gc, but doesn't throw if it fails.
         auto message = v8::String::NewFromUtf8Literal(
@@ -1277,6 +1297,27 @@ extern "C" State *v8_thread_init(Context *c, const uint8_t *snapshot_buf,
     return nullptr;
 }
 
+// Public v8::Isolate::TerminateExecution() only schedules a stack-guard
+// interrupt. When returning from an API callback on an interrupt, trigger a
+// stack-guard check right away so the uncatchable termination exception is
+// already pending and straight-line JS or try/catch cannot run after it.
+void terminate_now(State& st)
+{
+    st.isolate->TerminateExecution();
+    if (st.isolate->IsExecutionTerminating()) return;
+    v8::HandleScope handle_scope(st.isolate);
+    auto ctx = st.context.IsEmpty() ? st.isolate->GetCurrentContext() : st.context;
+    if (ctx.IsEmpty()) return;
+    auto gap = v8::String::NewFromUtf8Literal(st.isolate, " ");
+    if (!v8::JSON::Stringify(ctx, v8::Null(st.isolate), gap).IsEmpty() &&
+        !st.isolate->IsExecutionTerminating()) {
+        v8::Local<v8::Script> script;
+        auto source = v8::String::NewFromUtf8Literal(st.isolate, "for(;;);");
+        if (v8::Script::Compile(ctx, source).ToLocal(&script))
+            (void)script->Run(ctx);
+    }
+}
+
 // Fails with a RangeError if that leaves hardly any stack for what comes next. A
 // callback can use this context, and V8 needs stack to serialize the response,
 // even if that's just an error.
@@ -1319,6 +1360,10 @@ void v8_api_callback(const v8::FunctionCallbackInfo<v8::Value>& info)
             return;
         }
         if (*p == 'e') { // ruby exception pending
+            if (st.terminate_requested.load() & INTERRUPT_TERMINATION) {
+                terminate_now(st);
+                return;
+            }
             v8::Local<v8::String> message;
             auto type = v8::NewStringType::kNormal;
             if (n - 1 > static_cast<size_t>(std::numeric_limits<int>::max()) ||
@@ -1371,6 +1416,7 @@ struct JavascriptCallScope
         // or termination.
         st.rejected_promises.clear();
         st.handled_rejections = 0;
+        st.pending_warnings.clear();
     }
 };
 
@@ -1423,14 +1469,41 @@ void throw_nested_await_call(State& st)
     st.isolate->ThrowException(v8::Exception::Error(message));
 }
 
+void ensure_message_listener(State& st);
+bool flush_pending_warnings(State& st);
+
+struct DeferWarningsScope
+{
+    State& st;
+    bool prev;
+
+    explicit DeferWarningsScope(State& st) : st(st), prev(st.defer_warnings)
+    {
+        st.defer_warnings = true;
+    }
+
+    ~DeferWarningsScope()
+    {
+        st.defer_warnings = prev;
+    }
+};
+
 // awaits |*result| if it's a promise; false means an exception is pending
 bool await_promise(State& st, v8::Local<v8::Value> *result)
 {
     if (!(*result)->IsPromise()) return true;
+    if (!st.verbose_exceptions)
+        ensure_message_listener(st);
     auto promise = result->As<v8::Promise>();
     for (;;) {
-        if (!st.terminate_requested.load() && !st.isolate->IsExecutionTerminating())
-            v8::MicrotasksScope::PerformCheckpoint(st.isolate);
+        if (!st.terminate_requested.load() && !st.isolate->IsExecutionTerminating()) {
+            {
+                DeferWarningsScope defer(st);
+                v8::MicrotasksScope::PerformCheckpoint(st.isolate);
+            }
+            if (!st.pending_warnings.empty() && !flush_pending_warnings(st))
+                return false;
+        }
         switch (promise->State()) {
         case v8::Promise::kFulfilled:
             *result = promise->Result();
@@ -1455,10 +1528,15 @@ bool await_promise(State& st, v8::Local<v8::Value> *result)
         }
         // blocks until the next task; a concurrent v8_terminate_execution
         // observes waiting_for_task and posts one to end the wait
-        v8::platform::PumpMessageLoop(
-            platform, st.isolate,
-            v8::platform::MessageLoopBehavior::kWaitForWork);
+        {
+            DeferWarningsScope defer(st);
+            v8::platform::PumpMessageLoop(
+                platform, st.isolate,
+                v8::platform::MessageLoopBehavior::kWaitForWork);
+        }
         st.waiting_for_task.store(false);
+        if (!st.pending_warnings.empty() && !flush_pending_warnings(st))
+            return false;
     }
 }
 
@@ -2208,6 +2286,61 @@ bool reply_unhandled_rejection(State& st, v8::TryCatch *try_catch, bool nested)
     return true;
 }
 
+void warn_message(State& st, const char *msg, size_t len)
+{
+    constexpr size_t kMaxWarningLen = 4096;
+    if (len > kMaxWarningLen) {
+        len = kMaxWarningLen;
+        while (len > 0 && (static_cast<uint8_t>(msg[len]) & 0xC0) == 0x80)
+            len--;
+    }
+    if (st.warning_active || call_depth(st) == 0 ||
+        st.terminate_requested.load() || st.isolate->IsExecutionTerminating()) {
+        return;
+    }
+    struct WarningScope
+    {
+        State& st;
+        explicit WarningScope(State& st) : st(st) { st.warning_active = true; }
+        ~WarningScope() { st.warning_active = false; }
+    } warning_scope(st);
+    st.waiting_for_task.store(false);
+    std::vector<uint8_t> payload;
+    payload.reserve(2 + len);
+    payload.push_back(static_cast<uint8_t>('w'));
+    payload.push_back(static_cast<uint8_t>(WARN_MESSAGE));
+    payload.insert(payload.end(),
+                   reinterpret_cast<const uint8_t*>(msg),
+                   reinterpret_cast<const uint8_t*>(msg) + len);
+    v8_reply(st.ruby_context, payload.data(), payload.size());
+    const uint8_t *p;
+    size_t n;
+    for (;;) {
+        v8_roundtrip(st.ruby_context, &p, &n);
+        if (*p == 'c' || *p == 'e' || *p == TOO_BIG)
+            break;
+        v8_dispatch(st.ruby_context);
+    }
+}
+
+bool flush_pending_warnings(State& st)
+{
+    while (!st.pending_warnings.empty()) {
+        std::vector<std::string> warnings;
+        warnings.swap(st.pending_warnings);
+        for (const auto& msg : warnings) {
+            if (st.terminate_requested.load() ||
+                st.isolate->IsExecutionTerminating()) {
+                st.pending_warnings.clear();
+                return false;
+            }
+            warn_message(st, msg.data(), msg.size());
+        }
+    }
+    return !st.terminate_requested.load() &&
+           !st.isolate->IsExecutionTerminating();
+}
+
 // V8 runs FinalizationRegistry callbacks in a task that reports exceptions here instead of
 // passing them on. Other exceptions only get here with verbose_exceptions.
 void message_listener(v8::Local<v8::Message> message, v8::Local<v8::Value> exception)
@@ -2219,11 +2352,52 @@ void message_listener(v8::Local<v8::Message> message, v8::Local<v8::Value> excep
         st.pump_exception.Reset(isolate, exception);
         if (!st.verbose_exceptions) return;
     }
-    // What V8 does if there is no listener.
-    v8::String::Utf8Value text(isolate, message->Get());
-    v8::String::Utf8Value name(isolate, message->GetScriptResourceName());
-    printf("%s:%d: %s\n", *name ? *name : "<unknown>", message->GetStartPosition(),
-           *text ? *text : "");
+    if (st.verbose_exceptions) {
+        // What V8 does if there is no listener.
+        if (message.IsEmpty()) {
+            printf("<unknown>:0: \n");
+            return;
+        }
+        v8::String::Utf8Value text(isolate, message->Get());
+        v8::String::Utf8Value name(isolate, message->GetScriptResourceName());
+        printf("%s:%d: %s\n", *name ? *name : "<unknown>", message->GetStartPosition(),
+               *text ? *text : "");
+        return;
+    }
+    std::vector<char> buf;
+    append_literal(buf, "mini_racer: uncaught exception: ");
+    if (!message.IsEmpty()) {
+        v8::String::Utf8Value text(isolate, message->Get());
+        v8::String::Utf8Value name(isolate, message->GetScriptResourceName());
+        append_literal(buf, *name ? *name : "<unknown>");
+        auto ctx = st.context.IsEmpty() ? isolate->GetCurrentContext() : st.context;
+        int line = 0;
+        int col = 0;
+        if (!ctx.IsEmpty() &&
+            message->GetLineNumber(ctx).To(&line) &&
+            message->GetStartColumn(ctx).To(&col)) {
+            append_format(buf, ":%d:%d: ", line, col);
+        } else {
+            append_format(buf, ":%d: ", message->GetStartPosition());
+        }
+        if (*text)
+            append_utf8(buf, text);
+    } else {
+        append_literal(buf, "<unknown>");
+    }
+    if (st.defer_warnings) {
+        constexpr size_t kMaxPendingWarnings = 64;
+        if (st.pending_warnings.size() < kMaxPendingWarnings)
+            st.pending_warnings.emplace_back(buf.data(), buf.size());
+        return;
+    }
+    warn_message(st, buf.data(), buf.size());
+}
+
+void ensure_message_listener(State& st)
+{
+    if (!st.has_message_listener)
+        st.has_message_listener = st.isolate->AddMessageListener(message_listener);
 }
 
 struct PumpScope
@@ -2236,8 +2410,7 @@ struct PumpScope
         : st(st), depth(st.pump_depth), exception(std::move(st.pump_exception))
     {
         st.pump_depth = call_depth(st);
-        if (!st.has_message_listener)
-            st.has_message_listener = st.isolate->AddMessageListener(message_listener);
+        ensure_message_listener(st);
     }
 
     ~PumpScope()
@@ -2593,6 +2766,11 @@ int run_snapshot_script(State& st, v8::Isolate *isolate, v8::Local<v8::Context> 
         v8::Local<v8::Script> script;
         if (v8::Script::Compile(context, source, &origin).ToLocal(&script)) {
             cause = RUNTIME_ERROR;
+            if (oom_state->oom) return MEMORY_ERROR;
+            if (st.terminate_requested.load() || isolate->IsExecutionTerminating() ||
+                try_catch->HasTerminated()) {
+                return TERMINATED_ERROR;
+            }
             if (!script->Run(context).IsEmpty()) return NO_ERROR;
         }
     }
@@ -2690,7 +2868,8 @@ int snapshot(State& st, bool is_warmup,
             isolate->CancelTerminateExecution();
             return MEMORY_ERROR;
         }
-        if (st.terminate_requested.load() || isolate->IsExecutionTerminating()) {
+        if (st.terminate_requested.load() || isolate->IsExecutionTerminating() ||
+            try_catch.HasTerminated()) {
             isolate->CancelTerminateExecution();
             return TERMINATED_ERROR;
         }
@@ -2707,6 +2886,7 @@ int snapshot(State& st, bool is_warmup,
             if (int tc = terminated_cause()) return tc;
             return fail(INTERNAL_ERROR, "failed to create safe context");
         }
+        if (int tc = terminated_cause()) return tc;
         size_t index = snapshot_creator.AddContext(context);
         assert(index == kSafeContextIndex);
         (void)index;
@@ -2726,6 +2906,7 @@ int snapshot(State& st, bool is_warmup,
             if (int tc = terminated_cause()) return tc;
             return fail(INTERNAL_ERROR, "failed to create context");
         }
+        if (int tc = terminated_cause()) return tc;
         v8::Context::Scope context_scope(context);
         // Warmup doesn't need the guard because its context isn't kept.
         v8::Local<v8::Function> finish_guard;
@@ -2734,6 +2915,7 @@ int snapshot(State& st, bool is_warmup,
             if (int tc = terminated_cause()) return tc;
             return fail(INTERNAL_ERROR, "failed to initialize snapshot guard");
         }
+        if (int tc = terminated_cause()) return tc;
         int cause = run_snapshot_script(st, isolate, context, &try_catch, filename,
                                         code, errbuf, &oom_state);
         if (cause) {
@@ -2752,12 +2934,14 @@ int snapshot(State& st, bool is_warmup,
                 return fail(RUNTIME_ERROR, "Registering garbage from every FinalizationRegistry "
                                            "callback is not supported in Snapshot.new scripts");
             }
+            if (int tc = terminated_cause()) return tc;
             auto recv = v8::Undefined(isolate);
             v8::Local<v8::Value> outcome;
             if (!finish_guard->Call(context, recv, 0, nullptr).ToLocal(&outcome)) {
                 if (int tc = terminated_cause()) return tc;
                 return fail(INTERNAL_ERROR, "failed to finish snapshot guard");
             }
+            if (int tc = terminated_cause()) return tc;
             if (outcome->IsString())
                 return fail(RUNTIME_ERROR, *v8::String::Utf8Value(isolate, outcome));
             context->SetEmbedderDataV2(kSnapshotRestoreSlot, outcome);
@@ -2845,6 +3029,7 @@ extern "C" void v8_snapshot(State *pst, const uint8_t *p, size_t n)
         if (!des.ReadValue(st.context).ToLocal(&code_v)) goto fail;
         v8::String::Utf8Value code(st.isolate, code_v);
         if (!*code) goto fail;
+        if (st.terminate_requested.load() || st.isolate->IsExecutionTerminating()) goto fail;
         v8::StartupData init{nullptr, 0};
         cause = snapshot(st, /*is_warmup*/false, code, init, &blob, &errbuf);
     }
@@ -2883,6 +3068,7 @@ extern "C" void v8_warmup(State *pst, const uint8_t *p, size_t n)
         if (!request->Get(st.context, 1).ToLocal(&code_v)) goto fail;
         v8::String::Utf8Value code(st.isolate, code_v);
         if (!*code) goto fail;
+        if (st.terminate_requested.load() || st.isolate->IsExecutionTerminating()) goto fail;
         auto data = reinterpret_cast<const char*>(storage.data());
         auto size = static_cast<int>(storage.size());
         v8::StartupData init{data, size};

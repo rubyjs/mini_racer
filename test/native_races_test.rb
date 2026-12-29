@@ -122,6 +122,44 @@ class MiniRacerNativeRacesTest < Minitest::Test
       RUBY
   end
 
+  def test_stop_after_reply_does_not_terminate_next_call
+    [nil, 60_000].each { |timeout| run_fixture(<<~RUBY) }
+        context = MiniRacer::Context.new(timeout: #{timeout.inspect})
+        context.hold_next_reply(false)
+        stopper = Thread.new do
+          Thread.pass until context.reply_blocked?
+          context.stop
+          context.release_reply
+        end
+        abort "unexpected eval result" unless context.eval("6 * 7") == 42
+        stopper.value
+        abort "late stop leaked to next eval" unless context.eval("1 + 1") == 2
+        context.dispose
+      RUBY
+  end
+
+  def test_stop_before_v8_runs_terminates_active_call
+    run_fixture(<<~'RUBY')
+      context = MiniRacer::Context.new
+      context.eval("var ran = false")
+      context.hold_before_next_eval
+      stopper = Thread.new do
+        Thread.pass until context.pre_eval_blocked?
+        context.stop
+        context.release_pre_eval
+      end
+      begin
+        context.eval("ran = true; while (true) {}")
+        abort "expected ScriptTerminatedError"
+      rescue MiniRacer::ScriptTerminatedError
+      end
+      stopper.value
+      abort "JavaScript ran despite stop before entry" if context.eval("ran")
+      abort "stale termination" unless context.eval("1 + 1") == 2
+      context.dispose
+    RUBY
+  end
+
   def self.fixture_dir
     @fixture_dir ||=
       begin

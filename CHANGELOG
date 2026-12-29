@@ -1,3 +1,23 @@
+- 0.23.0.pre9 - 29-12-2026
+  - Make `Context#stop` a no-op on CRuby when no call is in progress on the context, matching TruffleRuby, so a late `stop` no longer terminates the next call
+  - Stop JavaScript immediately on CRuby when a Ruby callback raises a default `Timeout`, `Interrupt` (Ctrl-C), `SignalException` or `SystemExit` so `try`/`catch` and promise handlers cannot catch it (`StandardError`, `ScriptError`, `NoMemoryError` and `SystemStackError` stay catchable)
+  - Raise `ArgumentError` for unknown or non-Symbol keyword arguments in `Context.new`, `Context#eval` and (on CRuby) `Context#eval_await` and for out-of-range `Integer` option values, and accept `nil` as unset for `timeout:`, `max_memory:`, `ensure_gc_after_idle:` and `marshal_stack_depth:`
+  - Send uncaught `FinalizationRegistry` callback errors during `eval_await`/`call_await` on CRuby to `MiniRacer.logger` instead of stdout (`verbose_exceptions: true` keeps its existing output)
+  - Raise `MiniRacer::ContextDisposedError` for `Context#stop` on a disposed context on TruffleRuby, matching CRuby
+  - Warn once per process through `MiniRacer.logger` when a non-zero `max_memory:` is passed on TruffleRuby
+  - Add CRuby 4.1 support to the native gems
+  - Add an "Upgrading from 0.22" guide in `README.md` (https://github.com/rubyjs/mini_racer#upgrading-from-022)
+  - Document TruffleRuby support as experimental along with its differences from CRuby in `README.md`
+  - Document in `README.md` that repeated rescued `MiniRacer::V8OutOfMemoryError`s on CRuby can still abort the process if a script keeps allocating; dispose such a context instead of reusing it
+  - Collapse Ruby `Hash` keys that map to the same JavaScript property name (such as `{a: 1, "a" => 2}` or `{1 => 1, "1" => 2}`) with last-write-wins on CRuby instead of raising `MiniRacer::InternalError`
+  - Make `Snapshot#dup` and `Snapshot#clone` copy the snapshot blob on CRuby instead of producing an empty snapshot
+  - Fix a race on CRuby where interrupting `Snapshot.new` or `Snapshot#warmup!` early could lose the termination and hang
+  - Keep `source_maps: true` errors inside Ruby signal (`trap`) handlers as `MiniRacer::RuntimeError` on CRuby instead of `ThreadError`, and don't permanently disable a source map if its first parse is interrupted
+  - Fix `Context#attach` on TruffleRuby wiping sibling properties and built-ins such as `Math.max` when attaching dotted names
+  - Fix caught Ruby callback exceptions on TruffleRuby poisoning later JavaScript errors, and detach translated JavaScript errors so they stay safe across threads and after `dispose`
+  - Support nested `eval`, `call` and `attach` inside Ruby callbacks on TruffleRuby, and raise `MiniRacer::RuntimeError` if `dispose` is called inside a callback
+  - Convert JavaScript `BigInt`, `Set`, `RegExp`, `ArrayBuffer`, `DataView`, typed arrays, boxed primitives and cyclic/shared objects on TruffleRuby to match CRuby, and pass Ruby `Integer`s beyond `Number.MAX_SAFE_INTEGER` as `BigInt`
+
 - 0.23.0.pre8 - 27-12-2026
   - Raise `MiniRacer::V8OutOfMemoryError` on CRuby when V8 reaches its heap limit (or `MiniRacer::SnapshotError` during `Snapshot.new` and `Snapshot#warmup!`), instead of aborting the process. Enforce `max_memory:` for single large pure-heap allocations, oversized `MiniRacer::Binary` arguments, and limits above 1 GiB (raising V8's old-generation limit up to 3 GiB), while bounding further heap growth after an OOM until memory is freed
   - Enforce `timeout:` on CRuby during `Context#attach` (when getters or setters run JavaScript), `Context#perform_microtask_checkpoint` and `Context#pump_message_loop`, and enforce `max_memory:` in `Context#perform_microtask_checkpoint` and `Context#pump_message_loop`. Fix `Context#pump_message_loop` hanging after a rescued nested timeout

@@ -31,7 +31,7 @@ MiniRacer has an adapter for [execjs](https://github.com/rails/execjs) so it can
 
 ## Supported Platforms
 
-The native gem supports CRuby 3.3, 3.4 and 4.0 on:
+The native gem supports CRuby 3.3, 3.4, 4.0 and 4.1 on:
 
 | Platform | Architectures | Minimum version |
 | --- | --- | --- |
@@ -43,12 +43,22 @@ CI runs the full test suite on the current Debian and Alpine Ruby images, and
 on macOS 15 and 26. Older versions down to the minimum should work, but CI
 doesn't cover them.
 
-TruffleRuby is supported on Linux and macOS, and uses GraalJS instead of V8.
+TruffleRuby support on Linux and macOS is experimental (not covered by future API stability promises) and uses GraalJS instead of V8. It requires the TruffleRuby JVM standalone with the GraalVM `js` component (`truffleruby-polyglot-get js`).
 JRuby and native Windows (MinGW) are not supported.
+
+### TruffleRuby differences
+
+Compared to CRuby with V8, the experimental TruffleRuby/GraalJS backend has the following differences:
+
+* **Missing methods and constants:** `Context#heap_snapshot` (so `Context#write_heap_snapshot` raises `NoMethodError`), `Context#pump_message_loop`, `Context#perform_microtask_checkpoint`, `MiniRacer.pause` (so `MiniRacer.install_fork_hooks!` raises `NotImplementedError`), `Snapshot.load`, `Snapshot#dump`, `Snapshot#size`, `MiniRacer::V8_VERSION`, `MiniRacer::V8_BUILD_ID`, and `MiniRacer::InternalError` are not defined. `Context#eval_await` and `Context#call_await` raise `MiniRacer::Error`. `Snapshot.new` and `Snapshot#warmup!` replay the snapshot source before the first call instead of capturing a binary heap snapshot.
+* **Zeroed `heap_stats`:** `Context#heap_stats` returns a hash with all metrics set to `0`.
+* **Unsupported and ignored options:** `raise_on_unhandled_rejection: true`, `capture_error_values: true`, `source_maps: true`, and `verbose_exceptions: true` raise `MiniRacer::Error`. `max_memory:` is accepted for compatibility, not enforced, and logs a warning once per process through `MiniRacer.logger` when set to a non-zero value. `marshal_stack_depth:` is accepted and ignored (as on CRuby). `MiniRacer::Platform.set_flags!` only applies `--use_strict` (`:use_strict`) and ignores other V8 flags.
+* **Contexts cannot be reused after `stop` or `timeout:`:** `Context#stop` on an idle context does nothing (and raises `MiniRacer::ContextDisposedError` when disposed), matching CRuby. Once `stop` or `timeout:` terminates a running script, however, `Polyglot::InnerContext#stop` permanently closes the inner context because GraalVM's `TruffleContext` API has no non-closing interrupt; later `eval`, `call`, or `attach` calls raise `MiniRacer::RuntimeError`.
+* **Conversion and runtime differences:** JavaScript `Symbol` converts to a Ruby `Symbol` (`:foo`, or `:undefined` for `Symbol()`) rather than a `String` or `nil`; `Map#entries()` returns `[key, value]` pairs instead of a flat array; Ruby `Hash`es with non-object keys convert keys via `to_s` into a plain JavaScript object instead of a `Map`; unmatched UTF-16 surrogates remain UTF-8 rather than `UTF-16LE`; and forking is not supported.
 
 ## Supported Ruby Versions & Troubleshooting
 
-MiniRacer only supports non-EOL versions of Ruby. See [Ruby Maintenance Branches](https://www.ruby-lang.org/en/downloads/branches/) for the list of non-EOL Rubies. If you require support for older versions of Ruby install an older version of the gem. [TruffleRuby](https://github.com/oracle/truffleruby) is also supported.
+MiniRacer only supports non-EOL versions of Ruby. See [Ruby Maintenance Branches](https://www.ruby-lang.org/en/downloads/branches/) for the list of non-EOL Rubies. If you require support for older versions of Ruby install an older version of the gem. Experimental [TruffleRuby](https://github.com/oracle/truffleruby) support is also available (see [TruffleRuby differences](#truffleruby-differences)).
 
 Versions before 0.23.0 use `libv8-node` instead of bundling V8. To try a
 prerelease, name it in your Gemfile, e.g. `gem "mini_racer", "~> 0.23.0.pre1"`.
@@ -59,6 +69,118 @@ If Bundler selects the `ruby` source gem instead of a native gem:
 * Check `bundle config get force_ruby_platform` and remove that setting unless you want a source build.
 * Include deployment platforms in `Gemfile.lock`, e.g. `bundle lock --add-platform x86_64-linux-gnu aarch64-linux-musl`, then `bundle update mini_racer`.
 * Once other applications no longer need `libv8-node`, it can be removed like any unused gem. MiniRacer does not remove other gems.
+
+## Upgrading from 0.22
+
+MiniRacer 0.23 replaces `libv8-node` with a bundled build of upstream V8 15.6 on
+CRuby and tightens several runtime, option and conversion behaviours.
+
+* **Bundled V8 engine and platforms:** `libv8-node` is no longer a dependency.
+  Native gems bundle upstream V8 (Chrome's Extended Stable branch) with
+  precompiled adapters for CRuby 3.3, 3.4, 4.0 and 4.1 on six platforms: Linux
+  glibc 2.27+ (x86-64, ARM64), Linux musl 1.2.5+ / Alpine 3.20+ (x86-64, ARM64)
+  and macOS 13+ (Intel, Apple Silicon). Other platforms and older Ruby versions
+  are no longer supported. TruffleRuby remains on GraalJS and is experimental
+  (see [TruffleRuby differences](#truffleruby-differences)). Once nothing else
+  in your bundle needs `libv8-node`, it can be removed.
+* **Source gem installs:** Installing the `ruby` source gem (or a Git
+  dependency) on CRuby does not download or build V8 automatically. Set
+  `MINI_RACER_DOWNLOAD_ENGINE=1` to opt into a checksum-verified engine
+  download, or set `MINI_RACER_ENGINE_DIR` to a trusted local engine directory.
+* **Version constants:** `MiniRacer::LIBV8_NODE_VERSION` has been removed. On
+  CRuby, use `MiniRacer::V8_VERSION` and `MiniRacer::V8_BUILD_ID` instead.
+* **Persisted snapshots:** Rebuild any snapshots saved with `Snapshot#dump`.
+  Snapshots from 0.22 are incompatible with V8 15.6 and raise
+  `MiniRacer::SnapshotError` in `Snapshot.load`. Key snapshot caches by
+  `MiniRacer::V8_BUILD_ID`, platform, V8 flags and script contents.
+  `Snapshot.new` also now rejects scripts with `MiniRacer::SnapshotError`
+  (instead of aborting) if they use `Intl`, make `globalThis`, `Error`,
+  `Iterator` or `Iterator.prototype` non-extensible, define
+  `Error.stackTraceLimit` or newer `Iterator` methods as non-configurable, loop
+  in `FinalizationRegistry` callbacks, or allocate an `ArrayBuffer` of 4 GiB or
+  more.
+* **`timeout:` and `max_memory:` scope:** `timeout:` now applies to every
+  `Context#attach` call, not only `eval` and `call`, as well as
+  `Context#perform_microtask_checkpoint` and `Context#pump_message_loop` on
+  CRuby. `max_memory:` applies to those calls too.
+* **Idle `Context#stop`:** Calling `Context#stop` when no call is in progress on
+  the context is now a no-op instead of terminating the next call. Calls already
+  entered from Ruby are still terminated, and `stop` on a disposed context still
+  raises `MiniRacer::ContextDisposedError`.
+* **Option errors:** Unknown or non-Symbol keyword arguments to `Context.new`,
+  `Context#eval` and (on CRuby) `Context#eval_await`, and out-of-range integer
+  option values (such as negative values or `1 << 70`), now raise
+  `ArgumentError`. Pass `nil` or `0` to leave `timeout:`, `max_memory:`,
+  `ensure_gc_after_idle:` or `marshal_stack_depth:` unset.
+* **Interrupts in Ruby callbacks:** On CRuby, default `Timeout.timeout`,
+  `Interrupt` (Ctrl-C), `SignalException`, `SystemExit`, `Thread#kill`, and
+  `throw`/`return` out of an attached callback stop JavaScript immediately and
+  cannot be caught by `try`/`catch` or promise handlers. `StandardError`,
+  `ScriptError`, `NoMemoryError` and `SystemStackError` stay catchable (so an
+  explicit `Timeout.timeout(n, SomeStandardError)` or
+  `Thread#raise(StandardError)` remains catchable).
+* **Value conversions and `Context#load`:**
+  * Typed arrays and `DataView`s that view part of an `ArrayBuffer` now return
+    only the view's bytes on CRuby instead of the whole underlying buffer.
+  * Ruby `Hash`es with non-object keys (such as floats, integers outside
+    `Number.MIN_SAFE_INTEGER..Number.MAX_SAFE_INTEGER`, booleans, `nil`, arrays
+    or hashes) now serialize as JavaScript `Map`s on CRuby instead of failing;
+    duplicate keys that map to the same JavaScript property name or canonical
+    `Map` key collapse with last-write-wins instead of raising
+    `MiniRacer::InternalError`.
+  * Ruby `Date` values (including nested values and callback return values) and
+    `Time` subclasses now convert to JavaScript `Date` objects on CRuby (via
+    `to_time` for `Date`, representing midnight in Ruby's local timezone)
+    instead of `"Undefined Conversion"`, and return to Ruby as `Time` when
+    passed back from JavaScript. `Date` and `DateTime` also work when
+    `require "date"` runs after context creation.
+  * Arbitrary Ruby string encodings (such as `Shift_JIS` and `UTF-16BE`) are
+    supported on CRuby, and odd-length `UTF-16LE` strings now raise
+    `MiniRacer::RuntimeError` instead of being truncated.
+  * `Context#load` now discards the script's completion value and returns `nil`
+    instead of converting the last expression.
+* **Immediate `Context#dispose`:** On CRuby, `Context#dispose` now frees V8's
+  memory, stops its native thread and releases attached Ruby callbacks before
+  returning, instead of waiting for Ruby's garbage collector.
+* **`V8OutOfMemoryError` and `max_memory:` limits:** On CRuby, reaching V8's
+  heap limit now raises `MiniRacer::V8OutOfMemoryError` (or
+  `MiniRacer::SnapshotError` in `Snapshot.new` and `Snapshot#warmup!`) instead
+  of aborting the process. `max_memory:` also counts external buffers
+  (`ArrayBuffer`, `TypedArray`, fixed `SharedArrayBuffer` and
+  `WebAssembly.Memory`), enforces single large heap allocations, and raises V8's
+  old-generation limit up to 3 GiB when set above 1 GiB. It remains a soft
+  limit: a single `ArrayBuffer`, `TypedArray` or `SharedArrayBuffer` larger than
+  `max_memory:` throws a JavaScript `RangeError` (`MiniRacer::RuntimeError`),
+  growable `SharedArrayBuffer`s are not tracked cumulatively, and V8's
+  near-heap-limit recovery is bounded (four headroom bumps), so a script that
+  keeps allocating after repeated rescued `V8OutOfMemoryError`s can still abort
+  the process — dispose such a context instead of reusing it.
+* **Forking (`MiniRacer::ForkError`):** On CRuby, using a context or snapshot in
+  a forked child after the parent initialized V8's default platform now raises
+  `MiniRacer::ForkError` instead of crashing or hanging. A `:single_threaded`
+  context that was in use during a fork raises `MiniRacer::ForkError` too
+  (previously `MiniRacer::RuntimeError` or a hang). Pre-fork applications that
+  use MiniRacer in both parent and child should call
+  `MiniRacer::Platform.set_flags!(:single_threaded)` and
+  `MiniRacer.install_fork_hooks!` (or `MiniRacer.pause`) before creating any
+  context or snapshot (see [Fork Safety](#fork-safety)).
+* **Hot numeric loops:** MiniRacer disables V8's `--turboshaft-loop-unrolling`
+  by default on CRuby so allocating loops cannot ignore `timeout:`,
+  `Context#stop` or `max_memory:` (a small ~4–10% difference on tight numeric
+  loops; `:turboshaft_loop_unrolling` re-enables it at the cost of that V8 bug).
+  Separately, because the bundled V8 enables pointer compression (cutting V8
+  heap memory roughly in half compared to `libv8-node`, but using 31-bit signed
+  Smis instead of 32-bit), hot loops whose 32-bit `| 0` integer accumulator
+  exceeds `2**30 - 1` (`1,073,741,823`) across an on-stack-replacement (OSR)
+  entry or an untyped function parameter box to a `HeapNumber` and fall back to
+  `Float64` addition and `Int32` truncation per iteration in V8's TurboFan
+  (about 10× slower on a 100M-iteration integer sum). To avoid that fallback,
+  keep the accumulator in a local variable initialized to `0` inside the inner
+  loop or a helper function, or coerce an integer parameter with `s |= 0` at the
+  start of a reusable function. `MiniRacer::Platform.set_flags!(:turbolev)` also
+  avoids the OSR fallback, but enables V8's non-default Turbolev tier and slowed
+  down some repeatedly called functions in our benchmarks, so measure your own
+  workload first.
 
 ## Features
 
@@ -189,6 +311,15 @@ the JavaScript arguments, but not `this`. Use a `proc` if callers may leave out
 arguments or add extra ones, as JavaScript allows. A lambda or method raises
 `ArgumentError` instead.
 
+On CRuby, `StandardError`, `ScriptError`, `NoMemoryError` and `SystemStackError`
+raised by a callback can be caught by JavaScript, and propagate back to Ruby if
+uncaught. Interrupts such as default `Timeout.timeout`, `Interrupt` (Ctrl-C),
+`SignalException` and `SystemExit` stop JavaScript immediately and cannot be
+caught by `try`/`catch` or promise handlers. An explicit
+`Timeout.timeout(n, SomeStandardError)` or `Thread#raise(StandardError)` cannot
+be distinguished from the callback's own errors and stays catchable by
+JavaScript.
+
 ### Converting values between Ruby and JavaScript
 
 Values are copied, so changing one side doesn't affect the other. On CRuby:
@@ -201,7 +332,8 @@ Values are copied, so changing one side doesn't affect the other. On CRuby:
 | `Float` | number |
 | `String`, `Symbol` | string |
 | `Array` | `Array` |
-| `Hash` with string, symbol or integer keys | object |
+| `Hash` with string, symbol or safe integer keys | object |
+| `Hash` with other keys | `Map` |
 | `Time`, `DateTime`, `Date` | `Date` |
 | [`MiniRacer::Binary`](#return-binary-data-from-ruby-to-javascript) | `Uint8Array` |
 
@@ -217,7 +349,7 @@ Values are copied, so changing one side doesn't affect the other. On CRuby:
 | other objects | `Hash` with string keys |
 | `Date` | `Time` |
 | `RegExp` | its source as a `String` |
-| `ArrayBuffer`, typed arrays | binary `String` |
+| `ArrayBuffer`, typed arrays, `DataView` | binary `String` (view bytes only) |
 | `Error` | `MiniRacer::ScriptError` |
 | [function](#functions-and-symbols) | `MiniRacer::JavaScriptFunction`, a placeholder |
 | [`Symbol`](#functions-and-symbols) | its description as a `String` |
@@ -301,20 +433,26 @@ Thread.new do
   context.stop
 end
 context.eval("while(true){}")
-# => exception is raised
+# => MiniRacer::ScriptTerminatedError is raised
 ```
 
 This allows you to execute multiple scripts in parallel.
 
+`Context#stop` terminates a call that is currently in progress on the context (including nested calls inside Ruby callbacks) and does nothing if the context is idle. A late watchdog thread like the one above will therefore not affect a later unrelated call if the script finishes first. If another thread is waiting to use the context, `stop` applies only to the call currently owning it. On a disposed context, `stop` still raises `MiniRacer::ContextDisposedError`.
+
 ### Timeout Support
 
-Contexts can specify a default timeout for scripts
+Contexts can specify a default timeout for scripts (in milliseconds):
 
 ```ruby
 context = MiniRacer::Context.new(timeout: 1000)
 context.eval("while(true){}")
 # => exception is raised after 1 second (1000 ms)
 ```
+
+`timeout:` applies to `eval`, `call`, `load` and every `attach` call, and on CRuby also to `eval_await`, `call_await`, `perform_microtask_checkpoint` and `pump_message_loop`.
+
+Pass `nil` or `0` (or omit the option) to leave `timeout:`, `max_memory:`, `ensure_gc_after_idle:` or `marshal_stack_depth:` unset. Unknown keyword arguments to `Context.new`, `eval` and (on CRuby) `eval_await`, and out-of-range integer option values, raise `ArgumentError`.
 
 ### Memory softlimit Support
 
@@ -329,7 +467,7 @@ context.eval("var a = new Array(10000); while(true) {a = a.concat(new Array(1000
 
 On CRuby, `max_memory` also counts external memory for fixed and resizable `ArrayBuffer`, `TypedArray`, fixed `SharedArrayBuffer`, and both shared and non-shared `WebAssembly.Memory`. A single `ArrayBuffer`, `TypedArray`, or `SharedArrayBuffer` allocation larger than `max_memory` fails with a JavaScript `RangeError` (`MiniRacer::RuntimeError`). Oversized `WebAssembly.Memory` allocations and cumulative or combined heap-plus-external overflows raise `MiniRacer::V8OutOfMemoryError`, including when JavaScript catches the allocation `RangeError` and continues.
 
-This is a soft limit. V8 may round the size of a grown WebAssembly memory up to the next power of two. Overlapping counters mean that mixing fixed `SharedArrayBuffer` and resizable `ArrayBuffer` can use up to roughly twice the limit. Growable `SharedArrayBuffer` allocations are not tracked cumulatively.
+This is a soft limit. V8 may round the size of a grown WebAssembly memory up to the next power of two. Overlapping counters mean that mixing fixed `SharedArrayBuffer` and resizable `ArrayBuffer` can use up to roughly twice the limit. Growable `SharedArrayBuffer` allocations are not tracked cumulatively. A script that keeps allocating after repeated rescued `MiniRacer::V8OutOfMemoryError`s can still exhaust V8's heap limit and abort the process; dispose such a context instead of reusing it.
 
 ### Logging
 
@@ -718,41 +856,16 @@ Without `drain()` the order would be `["before", "after", "microtask"]` because 
 
 ## Performance
 
-The `bench` folder contains benchmark.
+The [`benchmark`](benchmark/README.md) directory contains the maintained
+serialization/deserialization and transpilation benchmarks:
 
-### Benchmark minification of Discourse application.js (both minified and non-minified)
-
-MiniRacer outperforms node when minifying assets via execjs.
-
-* MiniRacer version 0.1.9
-* node version 6.10
-* therubyracer version 0.12.2
-
-```terminal
-$ bundle exec ruby bench.rb mini_racer
-Benching with mini_racer
-mini_racer minify discourse_app.js 9292.72063ms
-mini_racer minify discourse_app_minified.js 11799.850171ms
-mini_racer minify discourse_app.js twice (2 threads) 10269.570797ms
-
-sam@ubuntu exec_js_uglify % bundle exec ruby bench.rb node
-Benching with node
-node minify discourse_app.js 13302.715484ms
-node minify discourse_app_minified.js 18100.761243ms
-node minify discourse_app.js twice (2 threads) 14383.600207000001ms
-
-sam@ubuntu exec_js_uglify % bundle exec ruby bench.rb therubyracer
-Benching with therubyracer
-therubyracer minify discourse_app.js 171683.01867700001ms
-therubyracer minify discourse_app_minified.js 143138.88492ms
-therubyracer minify discourse_app.js twice (2 threads) NEVER FINISH
-
-Killed: 9
+```sh
+bundle exec ruby benchmark/run.rb --tags all
 ```
 
-These historical results used the engine versions listed above. The two-thread
-example illustrates how releasing Ruby's global interpreter lock lets separate
-contexts run JavaScript in parallel.
+Because MiniRacer releases Ruby's Global VM Lock (GVL) while V8 executes
+JavaScript, separate contexts can run JavaScript in parallel across Ruby
+threads.
 
 ## Source Maps
 

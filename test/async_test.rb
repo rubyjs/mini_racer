@@ -872,11 +872,8 @@ class MiniRacerAsyncTest < Minitest::Test
   def test_stop_before_perform_microtask_checkpoint
     context = MiniRacer::Context.new
     context.stop
-    assert_raises(MiniRacer::ScriptTerminatedError) do
-      context.perform_microtask_checkpoint
-    end
-    assert_equal 2, context.eval("1 + 1")
     assert_nil context.perform_microtask_checkpoint
+    assert_equal 2, context.eval("1 + 1")
   end
 
   # In a subprocess, because the scripts never end if this doesn't work.
@@ -1128,5 +1125,190 @@ class MiniRacerAsyncTest < Minitest::Test
         )
       assert status.success?, "#{mode} platform: #{stderr}"
     end
+  end
+
+  def test_eval_await_finalizer_errors_log_via_mini_racer_logger
+    script = <<~'RUBY'
+      require "mini_racer"
+      require "timeout"
+
+      Thread.new { sleep 20; warn "timed out"; exit! 1 }
+      mode, scenario = ARGV
+      MiniRacer::Platform.set_flags!(:single_threaded) if mode == "single"
+
+      def run_finalizer_in_eval_await(context, callback_body)
+        context.eval(<<~JS, filename: "finalizer_case.js")
+          globalThis._resolve = null;
+          globalThis._p = new Promise((r) => { globalThis._resolve = r; });
+          globalThis._reg = new FinalizationRegistry(() => {
+            globalThis._resolve("resolved");
+            #{callback_body}
+          });
+          (() => { globalThis._reg.register({}, 1); })();
+          0;
+        JS
+        context.low_memory_notification
+        context.eval_await("globalThis._p")
+      end
+
+      case scenario
+      when "custom_logger"
+        warnings = []
+        MiniRacer.logger = Struct.new(:warnings) do
+          def warn(msg)
+            warnings << msg
+          end
+        end.new(warnings)
+
+        context = MiniRacer::Context.new
+        res = run_finalizer_in_eval_await(context, 'throw new TypeError("boom in await")')
+        abort "expected resolved, got #{res.inspect}" unless res == "resolved"
+        abort "expected warning, got #{warnings.inspect}" unless warnings.size == 1 &&
+          warnings.first.include?("mini_racer: uncaught exception:") &&
+          warnings.first.include?("finalizer_case.js") &&
+          warnings.first.include?("TypeError: boom in await")
+        abort "context unusable" unless context.eval("1 + 1") == 2
+        context.dispose
+
+      when "nil_logger"
+        MiniRacer.logger = nil
+        context = MiniRacer::Context.new
+        res = run_finalizer_in_eval_await(context, 'throw new TypeError("silenced")')
+        abort "expected resolved, got #{res.inspect}" unless res == "resolved"
+        abort "context unusable" unless context.eval("1 + 1") == 2
+        context.dispose
+
+      when "raising_standard_error_logger"
+        MiniRacer.logger = Object.new.tap do |obj|
+          obj.define_singleton_method(:warn) { |_msg| raise RuntimeError, "logger broke" }
+        end
+        context = MiniRacer::Context.new
+        res = run_finalizer_in_eval_await(context, 'throw new TypeError("fallback warn")')
+        abort "expected resolved, got #{res.inspect}" unless res == "resolved"
+        abort "context unusable" unless context.eval("1 + 1") == 2
+        context.dispose
+
+      when "raising_interrupt_and_throw_logger"
+        context = MiniRacer::Context.new
+        MiniRacer.logger = Object.new.tap do |obj|
+          obj.define_singleton_method(:warn) { |_msg| raise Interrupt, "stop logger" }
+        end
+        begin
+          run_finalizer_in_eval_await(context, 'throw new TypeError("interrupt logger")')
+          abort "expected Interrupt"
+        rescue Interrupt
+        end
+        abort "context unusable after logger Interrupt" unless context.eval("1 + 1") == 2
+
+        MiniRacer.logger = Object.new.tap do |obj|
+          obj.define_singleton_method(:warn) { |_msg| throw :abort_log, :thrown }
+        end
+        caught = catch(:abort_log) do
+          run_finalizer_in_eval_await(context, 'throw new TypeError("throw logger")')
+          :not_thrown
+        end
+        abort "expected :thrown, got #{caught.inspect}" unless caught == :thrown
+        abort "context unusable after logger throw" unless context.eval("2 + 3") == 5
+        context.dispose
+
+      when "reentrant_logger_and_nested_finalizer"
+        context = MiniRacer::Context.new
+        observed = []
+        MiniRacer.logger = Object.new.tap do |obj|
+          obj.define_singleton_method(:warn) do |msg|
+            observed << msg
+            v = context.eval("20 + 22")
+            abort "reentrant eval failed: #{v.inspect}" unless v == 42
+            context.pump_message_loop
+            begin
+              context.eval("throw new Error('nested logger err')")
+            rescue MiniRacer::RuntimeError => e
+              observed << e.message
+            end
+          end
+        end
+
+        nested_val = nil
+        context.attach("nestedEval", proc { nested_val = context.eval("6 * 7") })
+        res = run_finalizer_in_eval_await(context, 'nestedEval(); throw new TypeError("after nested")')
+        abort "expected resolved, got #{res.inspect}" unless res == "resolved"
+        abort "nested callback failed: #{nested_val.inspect}" unless nested_val == 42
+        abort "bad observed: #{observed.inspect}" unless observed.size == 2 &&
+          observed[0].include?("TypeError: after nested") &&
+          observed[1].include?("Error: nested logger err")
+        abort "context unusable" unless context.eval("3 + 4") == 7
+        context.dispose
+
+      when "reentrant_logger_uncaught_js_error"
+        context = MiniRacer::Context.new
+        MiniRacer.logger = Object.new.tap do |obj|
+          obj.define_singleton_method(:warn) do |_msg|
+            context.eval("throw new Error('uncaught inside logger')")
+          end
+        end
+
+        res = run_finalizer_in_eval_await(context, 'throw new TypeError("reentrant uncaught")')
+        abort "expected resolved, got #{res.inspect}" unless res == "resolved"
+        abort "context unusable" unless context.eval("1 + 1") == 2
+        context.dispose
+
+      when "verbose_exceptions"
+        warnings = []
+        MiniRacer.logger = Struct.new(:warnings) do
+          def warn(msg)
+            warnings << msg
+          end
+        end.new(warnings)
+
+        context = MiniRacer::Context.new(verbose_exceptions: true)
+        res = run_finalizer_in_eval_await(context, 'throw new TypeError("verbose boom")')
+        abort "expected resolved, got #{res.inspect}" unless res == "resolved"
+        abort "verbose_exceptions must not log via MiniRacer.logger: #{warnings.inspect}" unless warnings.empty?
+        context.dispose
+      else
+        abort "unknown scenario #{scenario}"
+      end
+    RUBY
+
+    scenarios = %w[
+      custom_logger
+      nil_logger
+      raising_standard_error_logger
+      raising_interrupt_and_throw_logger
+      reentrant_logger_and_nested_finalizer
+      reentrant_logger_uncaught_js_error
+      verbose_exceptions
+    ]
+
+    %w[default single]
+      .product(scenarios)
+      .each do |mode, scenario|
+        stdout, stderr, status =
+          Open3.capture3(
+            RbConfig.ruby,
+            "-I#{File.expand_path("../lib", __dir__)}",
+            "-e",
+            script,
+            mode,
+            scenario
+          )
+        assert status.success?, "#{mode}/#{scenario}: #{stderr}"
+
+        case scenario
+        when "custom_logger", "nil_logger",
+             "raising_interrupt_and_throw_logger",
+             "reentrant_logger_and_nested_finalizer"
+          assert_equal "", stdout, "#{mode}/#{scenario} printed to stdout"
+          assert_equal "", stderr, "#{mode}/#{scenario} printed to stderr"
+        when "raising_standard_error_logger"
+          assert_equal "", stdout, "#{mode}/#{scenario} printed to stdout"
+          assert_includes stderr, "TypeError: fallback warn"
+        when "reentrant_logger_uncaught_js_error"
+          assert_equal "", stdout, "#{mode}/#{scenario} printed to stdout"
+          assert_includes stderr, "TypeError: reentrant uncaught"
+        when "verbose_exceptions"
+          assert_includes stdout, "TypeError: verbose boom"
+        end
+      end
   end
 end
