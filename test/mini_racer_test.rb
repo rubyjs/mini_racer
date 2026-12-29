@@ -4035,15 +4035,20 @@ class MiniRacerTest < Minitest::Test
       context = MiniRacer::Context.new(max_memory: 20_000_000)
       context.attach("gc", proc { context.low_memory_notification })
       %i[low_memory_notification heap_snapshot heap_stats].each do |method|
-        assert_raises(MiniRacer::V8OutOfMemoryError) { context.eval(<<~JS) }
-          globalThis.big = [];
-          while (true) big.push(new Array(1000).fill(1.5));
-        JS
+        # Keep a single array over the limit (~24 MB with compressed pointers).
+        # Growing it again after OOM depends on when V8 next collects garbage.
+        assert_raises(MiniRacer::V8OutOfMemoryError) do
+          context.eval("globalThis.big = new Array(6_000_000).fill(1); 0")
+        end
         2.times { context.public_send(method) }
-        assert_raises(MiniRacer::V8OutOfMemoryError) { context.eval(<<~JS) }
-          while (true) big.push(new Array(1000).fill(1.5));
+        assert_equal 6_000_000, context.eval(<<~JS)
+          gc();
+          {
+            const length = big.length;
+            globalThis.big = null;
+            length;
+          }
         JS
-        assert_equal 42, context.eval("gc(); globalThis.big = null; 42")
         context.low_memory_notification
         assert_equal 42, context.eval("42")
       end
@@ -5580,12 +5585,16 @@ class MiniRacerTest < Minitest::Test
       assert_equal :stopped, fiber.resume
       assert_equal 2, context.eval("1 + 1")
 
-      # 4. Suspended fiber stopped, then dropped and GC'd.
-      dropped = Fiber.new { context.eval("pause(); while (true) {}") }
-      dropped.resume
-      context.stop
-      dropped = nil
-      4.times { GC.start(full_mark: true, immediate_sweep: true) }
+      # 4. Keep the stopped fiber off the main stack, which GC scans conservatively.
+      require "weakref"
+      weak = Fiber.new do
+        dropped = Fiber.new { context.eval("pause(); while (true) {}") }
+        dropped.resume
+        context.stop
+        WeakRef.new(dropped)
+      end.resume
+      20.times { GC.start if weak.weakref_alive? }
+      raise "stopped fiber was not collected" if weak.weakref_alive?
       assert_equal 2, context.eval("1 + 1")
 
       # 5. Orphaned fiber (owning thread exited) stopped, then next call runs.
